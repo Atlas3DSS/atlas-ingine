@@ -170,7 +170,7 @@ __device__ __forceinline__ uint32_t ld_kv4(const void* ptr) {
   asm volatile("ld.global" INGINE_L1_NO_ALLOCATE ".u32 %0, [%1];" : "=r"(v) : "l"(ptr) : "memory");
   return v;
 #else
-  return *static_cast<const uint32_t*>(ptr);
+  return ingine::gpu::ld_mut(static_cast<const uint32_t*>(ptr));
 #endif
 }
 
@@ -198,7 +198,7 @@ __device__ __forceinline__ uint4 ld_kv(const void* ptr, std::uint64_t pol) {
   return v;
 #else
   static_cast<void>(pol);
-  return *static_cast<const uint4*>(ptr);
+  return ingine::gpu::ld_mut(static_cast<const uint4*>(ptr));
 #endif
 }
 
@@ -215,7 +215,7 @@ __device__ __forceinline__ uint2 ld_kv8(const void* ptr, std::uint64_t pol) {
   return v;
 #else
   static_cast<void>(pol);
-  return *static_cast<const uint2*>(ptr);
+  return ingine::gpu::ld_mut(static_cast<const uint2*>(ptr));
 #endif
 }
 
@@ -416,7 +416,7 @@ __global__ void __launch_bounds__(NT, 2) batched_attn_kernel(const BatchedAttnKe
       const float r = *ra * sm.u.stage.rs[i * DREL + c];
       float y = bf16r(r * clip_factor(hsum16(r * r), CLIP_REL));
       if (p.log_scaling) y = bf16r(y * tau);
-      __syncwarp();
+      ingine::gpu::wave_lds_sync();
       if (half == 0) *ra = y;
     }
   }
@@ -679,17 +679,18 @@ __global__ void __launch_bounds__(NT, 2) batched_attn_kernel(const BatchedAttnKe
         const float4 a = reinterpret_cast<const float4*>(sm.u.red.o + w * D)[d4];
         o.x += a.x * f, o.y += a.y * f, o.z += a.z * f, o.w += a.w * f;
       }
-      reinterpret_cast<float4*>(part + row * PSTR)[d4] = o;
-      if (d4 == 0) *reinterpret_cast<float2*>(part + row * PSTR + D) = make_float2(mx, l);
+      ingine::gpu::st_mut(reinterpret_cast<float4*>(part + row * PSTR) + d4, o);
+      if (d4 == 0) ingine::gpu::st_mut(reinterpret_cast<float2*>(part + row * PSTR + D), make_float2(mx, l));
     }
     if (owner) {
       ActT* dst_nkv = p.saved_nkv + std::size_t(b * HKV + g) * 2 * D;
       for (int idx = tid; idx < 2 * 16; idx += NT) {
         const int kv = idx / 16, c8 = idx % 16;
-        reinterpret_cast<uint4*>(dst_nkv + kv * D)[c8] = reinterpret_cast<const uint4*>(&sm.nkv[kv][0])[c8];
+        ingine::gpu::st_mut(reinterpret_cast<uint4*>(dst_nkv + kv * D) + c8,
+                            reinterpret_cast<const uint4*>(&sm.nkv[kv][0])[c8]);
       }
       float* dst_nst = p.saved_nst + std::size_t(b * HKV + g) * 3 * 2 * D;
-      for (int idx = tid; idx < 3 * 2 * D; idx += NT) dst_nst[idx] = sm.nst[idx];
+      for (int idx = tid; idx < 3 * 2 * D; idx += NT) ingine::gpu::st_mut(dst_nst + idx, sm.nst[idx]);
     }
   } else {
     // ---- Non-split single-launch finish: match split-reduce 2-step warp->sink merge for 0-ULP invariance!
@@ -732,24 +733,29 @@ __global__ void __launch_bounds__(NT, 2) batched_attn_kernel(const BatchedAttnKe
       if constexpr (V4) {  // (FP4 V: the row's values are already E2M1-exact)
         float f[8];
         unpack8(u, f);
-        if (kv) reinterpret_cast<uint32_t*>(static_cast<uint8_t*>(p.v_full_pool) + dst_off / 2)[c8] = pack_fp4x8(f);
-        else reinterpret_cast<uint2*>(dst)[c8] = make_uint2(pack_e4m3x2(f[0], f[1]) | (pack_e4m3x2(f[2], f[3]) << 16),
-                                                            pack_e4m3x2(f[4], f[5]) | (pack_e4m3x2(f[6], f[7]) << 16));
+        if (kv)
+          ingine::gpu::st_mut(reinterpret_cast<uint32_t*>(static_cast<uint8_t*>(p.v_full_pool) + dst_off / 2) + c8,
+                              pack_fp4x8(f));
+        else
+          ingine::gpu::st_mut(reinterpret_cast<uint2*>(dst) + c8,
+                              make_uint2(pack_e4m3x2(f[0], f[1]) | (pack_e4m3x2(f[2], f[3]) << 16),
+                                         pack_e4m3x2(f[4], f[5]) | (pack_e4m3x2(f[6], f[7]) << 16)));
       } else if constexpr (F8) {
         float f[8];
         unpack8(u, f);
-        reinterpret_cast<uint2*>(dst)[c8] = make_uint2(pack_e4m3x2(f[0], f[1]) | (pack_e4m3x2(f[2], f[3]) << 16),
-                                                       pack_e4m3x2(f[4], f[5]) | (pack_e4m3x2(f[6], f[7]) << 16));
+        ingine::gpu::st_mut(reinterpret_cast<uint2*>(dst) + c8,
+                            make_uint2(pack_e4m3x2(f[0], f[1]) | (pack_e4m3x2(f[2], f[3]) << 16),
+                                       pack_e4m3x2(f[4], f[5]) | (pack_e4m3x2(f[6], f[7]) << 16)));
       } else {
-        reinterpret_cast<uint4*>(dst)[c8] = u;
+        ingine::gpu::st_mut(reinterpret_cast<uint4*>(dst) + c8, u);
       }
     }
     for (int idx = tid; idx < 3 * 2 * D; idx += NT) {
       const int i = idx / (2 * D), kv = (idx / D) & 1, ch = idx % D;
-      (kv ? conv_v_slot : conv_k_slot)[i * CONV_C + g * D + ch] = sm.nst[idx];
+      ingine::gpu::st_mut((kv ? conv_v_slot : conv_k_slot) + i * CONV_C + g * D + ch, sm.nst[idx]);
     }
     if (!FULL && g == 0 && tid == 0) {
-      kpos_slot[p0 & (WIN - 1)] = p0;
+      ingine::gpu::st_mut(kpos_slot + (p0 & (WIN - 1)), std::int64_t(p0));
     }
   }
 }
@@ -784,16 +790,16 @@ __global__ void __launch_bounds__(NT) batched_attn_reduce_kernel(const BatchedAt
     const float sink = load_proj_val<PROJ_FP32>(p.proj, proj_base + OFF_SINK + g * GQA + row) * LOG2E;
     float mx = sink;
     for (int q = 0; q < p.splits; ++q) {
-      const float2 ml = *reinterpret_cast<const float2*>(base_part + (q * GQA + row) * PSTR + D);
+      const float2 ml = ingine::gpu::ld_mut(reinterpret_cast<const float2*>(base_part + (q * GQA + row) * PSTR + D));
       mx = fmaxf(mx, ml.x);
     }
     float l = exp2f(sink - mx), a = 0.f;
     for (int q = 0; q < p.splits; ++q) {
       const float* pr = base_part + (q * GQA + row) * PSTR;
-      const float2 ml = *reinterpret_cast<const float2*>(pr + D);
+      const float2 ml = ingine::gpu::ld_mut(reinterpret_cast<const float2*>(pr + D));
       const float f = exp2f(ml.x - mx);
       l += ml.y * f;
-      a += pr[dim] * f;
+      a += ingine::gpu::ld_mut(pr + dim) * f;
     }
     const float gate_in = load_proj_val<PROJ_FP32>(p.proj, proj_base + OFF_GATE + (g * GQA + row) * D + dim);
     const float gate = 1.f / (1.f + expf(-gate_in));
@@ -819,10 +825,10 @@ __global__ void __launch_bounds__(NT) batched_attn_reduce_kernel(const BatchedAt
   const ActT* src_nkv = p.saved_nkv + std::size_t(b * HKV + g) * 2 * D;
   for (int idx = tid; idx < 2 * 16; idx += NT) {
     const int kv = idx / 16, c8 = idx % 16;
-    const uint4 u = reinterpret_cast<const uint4*>(src_nkv + kv * D)[c8];
+    const uint4 u = ingine::gpu::ld_mut(reinterpret_cast<const uint4*>(src_nkv + kv * D) + c8);
     std::size_t dst_off;
     if constexpr (FULL) {
-      const int phys = pt_slot[p0 >> kPageShift];
+      const int phys = ingine::gpu::ld_mut(pt_slot + (p0 >> kPageShift));
       dst_off = ((((std::size_t(phys) * NUM_FULL_VISITS + p.full_visit_idx) * kPageSize + (p0 & kPageMask)) * HKV + g) * D);
     } else {
       dst_off = (std::size_t(p0 & (WIN - 1)) * HKV + g) * D;
@@ -831,25 +837,30 @@ __global__ void __launch_bounds__(NT) batched_attn_reduce_kernel(const BatchedAt
     if constexpr (V4) {
       float f[8];
       unpack8(u, f);
-      if (kv) reinterpret_cast<uint32_t*>(static_cast<uint8_t*>(p.v_full_pool) + dst_off / 2)[c8] = pack_fp4x8(f);
-      else reinterpret_cast<uint2*>(dst)[c8] = make_uint2(pack_e4m3x2(f[0], f[1]) | (pack_e4m3x2(f[2], f[3]) << 16),
-                                                          pack_e4m3x2(f[4], f[5]) | (pack_e4m3x2(f[6], f[7]) << 16));
+      if (kv)
+        ingine::gpu::st_mut(reinterpret_cast<uint32_t*>(static_cast<uint8_t*>(p.v_full_pool) + dst_off / 2) + c8,
+                            pack_fp4x8(f));
+      else
+        ingine::gpu::st_mut(reinterpret_cast<uint2*>(dst) + c8,
+                            make_uint2(pack_e4m3x2(f[0], f[1]) | (pack_e4m3x2(f[2], f[3]) << 16),
+                                       pack_e4m3x2(f[4], f[5]) | (pack_e4m3x2(f[6], f[7]) << 16)));
     } else if constexpr (F8) {
       float f[8];
       unpack8(u, f);
-      reinterpret_cast<uint2*>(dst)[c8] = make_uint2(pack_e4m3x2(f[0], f[1]) | (pack_e4m3x2(f[2], f[3]) << 16),
-                                                     pack_e4m3x2(f[4], f[5]) | (pack_e4m3x2(f[6], f[7]) << 16));
+      ingine::gpu::st_mut(reinterpret_cast<uint2*>(dst) + c8,
+                          make_uint2(pack_e4m3x2(f[0], f[1]) | (pack_e4m3x2(f[2], f[3]) << 16),
+                                     pack_e4m3x2(f[4], f[5]) | (pack_e4m3x2(f[6], f[7]) << 16)));
     } else {
-      reinterpret_cast<uint4*>(dst)[c8] = u;
+      ingine::gpu::st_mut(reinterpret_cast<uint4*>(dst) + c8, u);
     }
   }
   const float* src_nst = p.saved_nst + std::size_t(b * HKV + g) * 3 * 2 * D;
   for (int idx = tid; idx < 3 * 2 * D; idx += NT) {
     const int i = idx / (2 * D), kv = (idx / D) & 1, ch = idx % D;
-    (kv ? conv_v_slot : conv_k_slot)[i * CONV_C + g * D + ch] = src_nst[idx];
+    ingine::gpu::st_mut((kv ? conv_v_slot : conv_k_slot) + i * CONV_C + g * D + ch, ingine::gpu::ld_mut(src_nst + idx));
   }
   if (!FULL && g == 0 && tid == 0) {
-    kpos_slot[p0 & (WIN - 1)] = p0;
+    ingine::gpu::st_mut(kpos_slot + (p0 & (WIN - 1)), std::int64_t(p0));
   }
 }
 
@@ -900,7 +911,7 @@ __global__ void paged_full_kv_transfer_kernel(const void* __restrict__ scratch_k
   const int fi = fi0 + blockIdx.y;
   if (t >= T) return;
   const int pos = pos0 + t;
-  const int phys = page_table[std::size_t(slot) * max_pages_per_slot + (pos >> kPageShift)];
+  const int phys = ingine::gpu::ld_mut(page_table + std::size_t(slot) * max_pages_per_slot + (pos >> kPageShift));
   const int off_in_page = pos & kPageMask;
 
   constexpr int EPT = 4;  // 4 elements per thread
@@ -916,35 +927,37 @@ __global__ void paged_full_kv_transfer_kernel(const void* __restrict__ scratch_k
     uint8_t* sk = static_cast<uint8_t*>(const_cast<void*>(scratch_k));
     uint8_t* sv = static_cast<uint8_t*>(const_cast<void*>(scratch_v));
     if constexpr (SCATTER) {
-      *reinterpret_cast<uint32_t*>(pk + pool_off) = *reinterpret_cast<const uint32_t*>(sk + scratch_off);
-      *pv = uint16_t(fp8x4_to_fp4x4(*reinterpret_cast<const uint32_t*>(sv + scratch_off)));
+      ingine::gpu::st_mut(reinterpret_cast<uint32_t*>(pk + pool_off),
+                          ingine::gpu::ld_mut(reinterpret_cast<const uint32_t*>(sk + scratch_off)));
+      ingine::gpu::st_mut(pv, uint16_t(fp8x4_to_fp4x4(ingine::gpu::ld_mut(reinterpret_cast<const uint32_t*>(sv + scratch_off)))));
     } else {
-      *reinterpret_cast<uint32_t*>(sk + scratch_off) = *reinterpret_cast<const uint32_t*>(pk + pool_off);
-      *reinterpret_cast<uint32_t*>(sv + scratch_off) = fp4x4_to_fp8x4(*pv);
+      ingine::gpu::st_mut(reinterpret_cast<uint32_t*>(sk + scratch_off),
+                          ingine::gpu::ld_mut(reinterpret_cast<const uint32_t*>(pk + pool_off)));
+      ingine::gpu::st_mut(reinterpret_cast<uint32_t*>(sv + scratch_off), fp4x4_to_fp8x4(ingine::gpu::ld_mut(pv)));
     }
   } else if constexpr (F8) {
     if constexpr (SCATTER) {
-      *reinterpret_cast<uint32_t*>(static_cast<uint8_t*>(pool_k) + pool_off) =
-          *reinterpret_cast<const uint32_t*>(static_cast<const uint8_t*>(scratch_k) + scratch_off);
-      *reinterpret_cast<uint32_t*>(static_cast<uint8_t*>(pool_v) + pool_off) =
-          *reinterpret_cast<const uint32_t*>(static_cast<const uint8_t*>(scratch_v) + scratch_off);
+      ingine::gpu::st_mut(reinterpret_cast<uint32_t*>(static_cast<uint8_t*>(pool_k) + pool_off),
+                          ingine::gpu::ld_mut(reinterpret_cast<const uint32_t*>(static_cast<const uint8_t*>(scratch_k) + scratch_off)));
+      ingine::gpu::st_mut(reinterpret_cast<uint32_t*>(static_cast<uint8_t*>(pool_v) + pool_off),
+                          ingine::gpu::ld_mut(reinterpret_cast<const uint32_t*>(static_cast<const uint8_t*>(scratch_v) + scratch_off)));
     } else {
-      *reinterpret_cast<uint32_t*>(static_cast<uint8_t*>(const_cast<void*>(scratch_k)) + scratch_off) =
-          *reinterpret_cast<const uint32_t*>(static_cast<const uint8_t*>(pool_k) + pool_off);
-      *reinterpret_cast<uint32_t*>(static_cast<uint8_t*>(const_cast<void*>(scratch_v)) + scratch_off) =
-          *reinterpret_cast<const uint32_t*>(static_cast<const uint8_t*>(pool_v) + pool_off);
+      ingine::gpu::st_mut(reinterpret_cast<uint32_t*>(static_cast<uint8_t*>(const_cast<void*>(scratch_k)) + scratch_off),
+                          ingine::gpu::ld_mut(reinterpret_cast<const uint32_t*>(static_cast<const uint8_t*>(pool_k) + pool_off)));
+      ingine::gpu::st_mut(reinterpret_cast<uint32_t*>(static_cast<uint8_t*>(const_cast<void*>(scratch_v)) + scratch_off),
+                          ingine::gpu::ld_mut(reinterpret_cast<const uint32_t*>(static_cast<const uint8_t*>(pool_v) + pool_off)));
     }
   } else {
     if constexpr (SCATTER) {
-      *reinterpret_cast<uint2*>(static_cast<ActT*>(pool_k) + pool_off) =
-          *reinterpret_cast<const uint2*>(static_cast<const ActT*>(scratch_k) + scratch_off);
-      *reinterpret_cast<uint2*>(static_cast<ActT*>(pool_v) + pool_off) =
-          *reinterpret_cast<const uint2*>(static_cast<const ActT*>(scratch_v) + scratch_off);
+      ingine::gpu::st_mut(reinterpret_cast<uint2*>(static_cast<ActT*>(pool_k) + pool_off),
+                          ingine::gpu::ld_mut(reinterpret_cast<const uint2*>(static_cast<const ActT*>(scratch_k) + scratch_off)));
+      ingine::gpu::st_mut(reinterpret_cast<uint2*>(static_cast<ActT*>(pool_v) + pool_off),
+                          ingine::gpu::ld_mut(reinterpret_cast<const uint2*>(static_cast<const ActT*>(scratch_v) + scratch_off)));
     } else {
-      *reinterpret_cast<uint2*>(static_cast<ActT*>(const_cast<void*>(scratch_k)) + scratch_off) =
-          *reinterpret_cast<const uint2*>(static_cast<const ActT*>(pool_k) + pool_off);
-      *reinterpret_cast<uint2*>(static_cast<ActT*>(const_cast<void*>(scratch_v)) + scratch_off) =
-          *reinterpret_cast<const uint2*>(static_cast<const ActT*>(pool_v) + pool_off);
+      ingine::gpu::st_mut(reinterpret_cast<uint2*>(static_cast<ActT*>(const_cast<void*>(scratch_k)) + scratch_off),
+                          ingine::gpu::ld_mut(reinterpret_cast<const uint2*>(static_cast<const ActT*>(pool_k) + pool_off)));
+      ingine::gpu::st_mut(reinterpret_cast<uint2*>(static_cast<ActT*>(const_cast<void*>(scratch_v)) + scratch_off),
+                          ingine::gpu::ld_mut(reinterpret_cast<const uint2*>(static_cast<const ActT*>(pool_v) + pool_off)));
     }
   }
 }
@@ -964,27 +977,27 @@ __global__ void tail_kv_scratch_kernel(const void* __restrict__ scratch_k, const
   const std::size_t tail_off = (std::size_t(fi) * tail_tokens + t) * CONV_C + ch;
   if constexpr (F8) {
     if constexpr (TO_TAIL) {
-      *reinterpret_cast<uint32_t*>(static_cast<uint8_t*>(tail_k) + tail_off) =
-          *reinterpret_cast<const uint32_t*>(static_cast<const uint8_t*>(scratch_k) + scratch_off);
-      *reinterpret_cast<uint32_t*>(static_cast<uint8_t*>(tail_v) + tail_off) =
-          *reinterpret_cast<const uint32_t*>(static_cast<const uint8_t*>(scratch_v) + scratch_off);
+      ingine::gpu::st_mut(reinterpret_cast<uint32_t*>(static_cast<uint8_t*>(tail_k) + tail_off),
+                          ingine::gpu::ld_mut(reinterpret_cast<const uint32_t*>(static_cast<const uint8_t*>(scratch_k) + scratch_off)));
+      ingine::gpu::st_mut(reinterpret_cast<uint32_t*>(static_cast<uint8_t*>(tail_v) + tail_off),
+                          ingine::gpu::ld_mut(reinterpret_cast<const uint32_t*>(static_cast<const uint8_t*>(scratch_v) + scratch_off)));
     } else {
-      *reinterpret_cast<uint32_t*>(static_cast<uint8_t*>(const_cast<void*>(scratch_k)) + scratch_off) =
-          *reinterpret_cast<const uint32_t*>(static_cast<const uint8_t*>(tail_k) + tail_off);
-      *reinterpret_cast<uint32_t*>(static_cast<uint8_t*>(const_cast<void*>(scratch_v)) + scratch_off) =
-          *reinterpret_cast<const uint32_t*>(static_cast<const uint8_t*>(tail_v) + tail_off);
+      ingine::gpu::st_mut(reinterpret_cast<uint32_t*>(static_cast<uint8_t*>(const_cast<void*>(scratch_k)) + scratch_off),
+                          ingine::gpu::ld_mut(reinterpret_cast<const uint32_t*>(static_cast<const uint8_t*>(tail_k) + tail_off)));
+      ingine::gpu::st_mut(reinterpret_cast<uint32_t*>(static_cast<uint8_t*>(const_cast<void*>(scratch_v)) + scratch_off),
+                          ingine::gpu::ld_mut(reinterpret_cast<const uint32_t*>(static_cast<const uint8_t*>(tail_v) + tail_off)));
     }
   } else {
     if constexpr (TO_TAIL) {
-      *reinterpret_cast<uint2*>(static_cast<ActT*>(tail_k) + tail_off) =
-          *reinterpret_cast<const uint2*>(static_cast<const ActT*>(scratch_k) + scratch_off);
-      *reinterpret_cast<uint2*>(static_cast<ActT*>(tail_v) + tail_off) =
-          *reinterpret_cast<const uint2*>(static_cast<const ActT*>(scratch_v) + scratch_off);
+      ingine::gpu::st_mut(reinterpret_cast<uint2*>(static_cast<ActT*>(tail_k) + tail_off),
+                          ingine::gpu::ld_mut(reinterpret_cast<const uint2*>(static_cast<const ActT*>(scratch_k) + scratch_off)));
+      ingine::gpu::st_mut(reinterpret_cast<uint2*>(static_cast<ActT*>(tail_v) + tail_off),
+                          ingine::gpu::ld_mut(reinterpret_cast<const uint2*>(static_cast<const ActT*>(scratch_v) + scratch_off)));
     } else {
-      *reinterpret_cast<uint2*>(static_cast<ActT*>(const_cast<void*>(scratch_k)) + scratch_off) =
-          *reinterpret_cast<const uint2*>(static_cast<const ActT*>(tail_k) + tail_off);
-      *reinterpret_cast<uint2*>(static_cast<ActT*>(const_cast<void*>(scratch_v)) + scratch_off) =
-          *reinterpret_cast<const uint2*>(static_cast<const ActT*>(tail_v) + tail_off);
+      ingine::gpu::st_mut(reinterpret_cast<uint2*>(static_cast<ActT*>(const_cast<void*>(scratch_k)) + scratch_off),
+                          ingine::gpu::ld_mut(reinterpret_cast<const uint2*>(static_cast<const ActT*>(tail_k) + tail_off)));
+      ingine::gpu::st_mut(reinterpret_cast<uint2*>(static_cast<ActT*>(const_cast<void*>(scratch_v)) + scratch_off),
+                          ingine::gpu::ld_mut(reinterpret_cast<const uint2*>(static_cast<const ActT*>(tail_v) + tail_off)));
     }
   }
 }
@@ -1000,20 +1013,20 @@ __global__ void tail_kv_to_pool_page_kernel(const void* __restrict__ tail_k, con
   const std::size_t tail_off = (std::size_t(fi) * tail_tokens + t) * CONV_C + ch;
   const std::size_t pool_off = (((std::size_t(phys_page) * NUM_FULL_VISITS + fi) * kPageSize + t) * CONV_C) + ch;
   if constexpr (KVF == 2) {
-    *reinterpret_cast<uint32_t*>(static_cast<uint8_t*>(pool_k) + pool_off) =
-        *reinterpret_cast<const uint32_t*>(static_cast<const uint8_t*>(tail_k) + tail_off);
-    *reinterpret_cast<uint16_t*>(static_cast<uint8_t*>(pool_v) + pool_off / 2) =
-        uint16_t(fp8x4_to_fp4x4(*reinterpret_cast<const uint32_t*>(static_cast<const uint8_t*>(tail_v) + tail_off)));
+    ingine::gpu::st_mut(reinterpret_cast<uint32_t*>(static_cast<uint8_t*>(pool_k) + pool_off),
+                        ingine::gpu::ld_mut(reinterpret_cast<const uint32_t*>(static_cast<const uint8_t*>(tail_k) + tail_off)));
+    ingine::gpu::st_mut(reinterpret_cast<uint16_t*>(static_cast<uint8_t*>(pool_v) + pool_off / 2),
+                        uint16_t(fp8x4_to_fp4x4(ingine::gpu::ld_mut(reinterpret_cast<const uint32_t*>(static_cast<const uint8_t*>(tail_v) + tail_off)))));
   } else if constexpr (KVF == 1) {
-    *reinterpret_cast<uint32_t*>(static_cast<uint8_t*>(pool_k) + pool_off) =
-        *reinterpret_cast<const uint32_t*>(static_cast<const uint8_t*>(tail_k) + tail_off);
-    *reinterpret_cast<uint32_t*>(static_cast<uint8_t*>(pool_v) + pool_off) =
-        *reinterpret_cast<const uint32_t*>(static_cast<const uint8_t*>(tail_v) + tail_off);
+    ingine::gpu::st_mut(reinterpret_cast<uint32_t*>(static_cast<uint8_t*>(pool_k) + pool_off),
+                        ingine::gpu::ld_mut(reinterpret_cast<const uint32_t*>(static_cast<const uint8_t*>(tail_k) + tail_off)));
+    ingine::gpu::st_mut(reinterpret_cast<uint32_t*>(static_cast<uint8_t*>(pool_v) + pool_off),
+                        ingine::gpu::ld_mut(reinterpret_cast<const uint32_t*>(static_cast<const uint8_t*>(tail_v) + tail_off)));
   } else {
-    *reinterpret_cast<uint2*>(static_cast<ActT*>(pool_k) + pool_off) =
-        *reinterpret_cast<const uint2*>(static_cast<const ActT*>(tail_k) + tail_off);
-    *reinterpret_cast<uint2*>(static_cast<ActT*>(pool_v) + pool_off) =
-        *reinterpret_cast<const uint2*>(static_cast<const ActT*>(tail_v) + tail_off);
+    ingine::gpu::st_mut(reinterpret_cast<uint2*>(static_cast<ActT*>(pool_k) + pool_off),
+                        ingine::gpu::ld_mut(reinterpret_cast<const uint2*>(static_cast<const ActT*>(tail_k) + tail_off)));
+    ingine::gpu::st_mut(reinterpret_cast<uint2*>(static_cast<ActT*>(pool_v) + pool_off),
+                        ingine::gpu::ld_mut(reinterpret_cast<const uint2*>(static_cast<const ActT*>(tail_v) + tail_off)));
   }
 }
 
@@ -1028,20 +1041,20 @@ __global__ void tail_kv_from_pool_page_kernel(const void* __restrict__ pool_k, c
   const std::size_t tail_off = (std::size_t(fi) * tail_tokens + t) * CONV_C + ch;
   const std::size_t pool_off = (((std::size_t(phys_page) * NUM_FULL_VISITS + fi) * kPageSize + t) * CONV_C) + ch;
   if constexpr (KVF == 2) {
-    *reinterpret_cast<uint32_t*>(static_cast<uint8_t*>(tail_k) + tail_off) =
-        *reinterpret_cast<const uint32_t*>(static_cast<const uint8_t*>(pool_k) + pool_off);
-    *reinterpret_cast<uint32_t*>(static_cast<uint8_t*>(tail_v) + tail_off) =
-        fp4x4_to_fp8x4(*reinterpret_cast<const uint16_t*>(static_cast<const uint8_t*>(pool_v) + pool_off / 2));
+    ingine::gpu::st_mut(reinterpret_cast<uint32_t*>(static_cast<uint8_t*>(tail_k) + tail_off),
+                        ingine::gpu::ld_mut(reinterpret_cast<const uint32_t*>(static_cast<const uint8_t*>(pool_k) + pool_off)));
+    ingine::gpu::st_mut(reinterpret_cast<uint32_t*>(static_cast<uint8_t*>(tail_v) + tail_off),
+                        fp4x4_to_fp8x4(ingine::gpu::ld_mut(reinterpret_cast<const uint16_t*>(static_cast<const uint8_t*>(pool_v) + pool_off / 2))));
   } else if constexpr (KVF == 1) {
-    *reinterpret_cast<uint32_t*>(static_cast<uint8_t*>(tail_k) + tail_off) =
-        *reinterpret_cast<const uint32_t*>(static_cast<const uint8_t*>(pool_k) + pool_off);
-    *reinterpret_cast<uint32_t*>(static_cast<uint8_t*>(tail_v) + tail_off) =
-        *reinterpret_cast<const uint32_t*>(static_cast<const uint8_t*>(pool_v) + pool_off);
+    ingine::gpu::st_mut(reinterpret_cast<uint32_t*>(static_cast<uint8_t*>(tail_k) + tail_off),
+                        ingine::gpu::ld_mut(reinterpret_cast<const uint32_t*>(static_cast<const uint8_t*>(pool_k) + pool_off)));
+    ingine::gpu::st_mut(reinterpret_cast<uint32_t*>(static_cast<uint8_t*>(tail_v) + tail_off),
+                        ingine::gpu::ld_mut(reinterpret_cast<const uint32_t*>(static_cast<const uint8_t*>(pool_v) + pool_off)));
   } else {
-    *reinterpret_cast<uint2*>(static_cast<ActT*>(tail_k) + tail_off) =
-        *reinterpret_cast<const uint2*>(static_cast<const ActT*>(pool_k) + pool_off);
-    *reinterpret_cast<uint2*>(static_cast<ActT*>(tail_v) + tail_off) =
-        *reinterpret_cast<const uint2*>(static_cast<const ActT*>(pool_v) + pool_off);
+    ingine::gpu::st_mut(reinterpret_cast<uint2*>(static_cast<ActT*>(tail_k) + tail_off),
+                        ingine::gpu::ld_mut(reinterpret_cast<const uint2*>(static_cast<const ActT*>(pool_k) + pool_off)));
+    ingine::gpu::st_mut(reinterpret_cast<uint2*>(static_cast<ActT*>(tail_v) + tail_off),
+                        ingine::gpu::ld_mut(reinterpret_cast<const uint2*>(static_cast<const ActT*>(pool_v) + pool_off)));
   }
 }
 
@@ -1112,7 +1125,7 @@ __global__ void __launch_bounds__(256) batched_router_logits_kernel(const ActT* 
     const int m = k / (H_DIM / 8);
     const int c8 = k % (H_DIM / 8);
     reinterpret_cast<uint4*>(&xs[m][0])[c8] =
-        __ldg(reinterpret_cast<const uint4*>(x + std::size_t(m0 + m) * H_DIM) + c8);
+        ingine::gpu::ld_mut(reinterpret_cast<const uint4*>(x + std::size_t(m0 + m) * H_DIM) + c8);
   }
   const ActT* wr = w + std::size_t(row) * H_DIM;
   uint4 wv[CH];
@@ -1159,7 +1172,7 @@ __global__ void __launch_bounds__(32) batched_router_logits_m1_kernel(const ActT
   for (int i = 0; i < CH; ++i) {
     const int col = (i * 32 + lane) * 8;
     wv[i] = __ldg(reinterpret_cast<const uint4*>(wr + col));
-    xv[i] = __ldg(reinterpret_cast<const uint4*>(x + col));
+    xv[i] = ingine::gpu::ld_mut(reinterpret_cast<const uint4*>(x + col));
   }
   float acc = 0.f;
 #pragma unroll
@@ -1243,7 +1256,7 @@ __global__ void __launch_bounds__(256) batched_gate_down_kernel(const ActT* __re
     const int m = k / (2 * H_DIM / 8);
     const int c8 = k % (2 * H_DIM / 8);
     reinterpret_cast<uint4*>(&xs[m][0])[c8] =
-        __ldg(reinterpret_cast<const uint4*>(gbase + std::size_t(m) * (2 * H_DIM)) + c8);
+        ingine::gpu::ld_mut(reinterpret_cast<const uint4*>(gbase + std::size_t(m) * (2 * H_DIM)) + c8);
   }
   const ActT* wr = w_down + (std::size_t(g) * RANK + rank * RPC + rl) * (2 * H_DIM) + half * H_DIM;
   uint4 wv[CH];
