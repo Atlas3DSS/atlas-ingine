@@ -226,6 +226,7 @@ void Glm5LiveSession::reset_for_namespace(std::string cache_namespace) {
 void Glm5LiveSession::set_identity_namespace(std::string cache_namespace) {
   std::lock_guard<std::recursive_mutex> lock(mu_);
   if (identity_.cache_namespace != cache_namespace) {
+    committed_tokens_.clear();
     checkpoints_.clear();
     pinned_root_len_.reset();
     identity_.cache_namespace = std::move(cache_namespace);
@@ -270,13 +271,6 @@ void Glm5LiveSession::sync_committed_from_runner() {
   std::lock_guard<std::recursive_mutex> lock(mu_);
   if (runner_ == nullptr) return;
   const auto live = runner_->committed_tokens_slot(slot_);
-  if (live.size() >= committed_tokens_.size() && !committed_tokens_.empty() &&
-      committed_tokens_.back() == live[committed_tokens_.size() - 1] &&
-      committed_tokens_.front() == live.front()) {
-    committed_tokens_.insert(committed_tokens_.end(),
-                             live.begin() + static_cast<std::ptrdiff_t>(committed_tokens_.size()), live.end());
-    return;
-  }
   committed_tokens_.assign(live.begin(), live.end());
 }
 
@@ -1082,6 +1076,12 @@ ingine::model::GenerateStats Glm5RuntimeBackend::generate(
 
 ingine::model::GenerateStats Glm5RuntimeBackend::generate(
     const ingine::model::Prompt& prompt, int max_new_tokens, const ingine::model::Sampling& sampling,
+    std::span<const std::int32_t> stop_ids, const std::function<bool(std::span<const std::int32_t>)>& on_tokens) {
+  return generate(prompt, max_new_tokens, sampling, stop_ids, on_tokens, ingine::model::PrefillCallback{});
+}
+
+ingine::model::GenerateStats Glm5RuntimeBackend::generate(
+    const ingine::model::Prompt& prompt, int max_new_tokens, const ingine::model::Sampling& sampling,
     std::span<const std::int32_t> stop_ids, const std::function<bool(std::span<const std::int32_t>)>& on_tokens,
     const ingine::model::PrefillCallback& on_prefill) {
   ingine::model::BackendRequest req;
@@ -1157,6 +1157,9 @@ ingine::model::GenerateStats Glm5RuntimeBackend::generate_request(
 
     if (parked_len > live_len) {
       reused = restore_slot_from_parked(0, req_id, lookup_span, stats);
+      // Clear stale live-session checkpoints/metadata (including same-namespace checkpoints from
+      // the evicted conversation) before re-syncing committed tokens from the restored slot.
+      session_->clear_metadata();
       session_->set_identity_namespace(effective_ns);
       session_->sync_committed_from_runner();
     } else if (live_res.hit) {

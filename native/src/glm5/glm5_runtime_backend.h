@@ -135,6 +135,11 @@ class Glm5RuntimeBackend final : public ingine::model::ModelBackend {
   ingine::model::GenerateStats generate(
       const ingine::model::Prompt& prompt, int max_new_tokens, const ingine::model::Sampling& sampling,
       std::span<const std::int32_t> stop_ids,
+      const std::function<bool(std::span<const std::int32_t>)>& on_tokens) override;
+
+  ingine::model::GenerateStats generate(
+      const ingine::model::Prompt& prompt, int max_new_tokens, const ingine::model::Sampling& sampling,
+      std::span<const std::int32_t> stop_ids,
       const std::function<bool(std::span<const std::int32_t>)>& on_tokens,
       const ingine::model::PrefillCallback& on_prefill) override;
 

@@ -792,6 +792,73 @@ void test_thermal_kv_q4_compaction_and_registry(const SyntheticCheckpoint& sc) {
       check(c4_ptr->live_session().committed_tokens().empty(),
             "begin_slot_prefill on slot 0 cleared Glm5LiveSession metadata");
       c4_ptr->release_slot(s_cross);
+
+      // 4) Regression test: parked-slot restore across namespaces must NOT retain stale middle tokens
+      // in Glm5LiveSession::committed_tokens_ when live.front()==committed.front() and
+      // live[old_sz-1]==committed.back().
+      {
+        const std::vector<std::int32_t> p_a = {1, 2, 3, 4};
+        (void)c4_ptr->generate(Prompt{p_a, {}, 0, "crit1_ns_A", false}, 1, g, {},
+                               [](std::span<const std::int32_t>) { return true; });
+        const auto committed_a = c4_ptr->live_session().committed_tokens();
+        check(committed_a.size() >= p_a.size(), "parked-restore setup: ns_A committed tokens populated");
+        const std::int32_t tail_tok = committed_a.back();
+        const std::vector<std::int32_t> p_b = {1, 7, 8, tail_tok, 9};
+        (void)c4_ptr->generate(Prompt{p_b, {}, 0, "crit1_ns_B", false}, 1, g, {},
+                               [](std::span<const std::int32_t>) { return true; });
+        // Restore ns_A into live session (committed_tokens_ = [1, 2, 3, 4, tail_tok]) while ns_B stays parked.
+        (void)c4_ptr->generate(Prompt{p_a, {}, 0, "crit1_ns_A", false}, 1, g, {},
+                               [](std::span<const std::int32_t>) { return true; });
+        // Extend ns_B from parked cache: parked_len > live_len triggers restore_slot_from_parked + sync_committed.
+        std::vector<std::int32_t> p_b_ext = p_b;
+        p_b_ext.push_back(10);
+        const auto st_restore = c4_ptr->generate(Prompt{p_b_ext, {}, 0, "crit1_ns_B", false}, 1, g, {},
+                                                 [](std::span<const std::int32_t>) { return true; });
+        const auto committed_b = c4_ptr->live_session().committed_tokens();
+        check(st_restore.reused_tokens >= static_cast<int>(p_b.size()),
+              "parked-restore setup: ns_B restored from parked cache across namespaces");
+        check(committed_b.size() >= p_b_ext.size() &&
+                  std::equal(p_b_ext.begin(), p_b_ext.end(), committed_b.begin()),
+              "parked-restore sync_committed_from_runner preserves exact ns_B middle tokens");
+        check(c4_ptr->live_session().identity().cache_namespace == "crit1_ns_B",
+              "5-arg generate(Prompt) preserves cache_namespace on live session");
+      }
+
+      // 5) Regression test: parked-slot restore within the SAME namespace must also clear stale
+      // live-session checkpoints from the evicted conversation and preserve exact middle tokens.
+      {
+        const std::vector<std::int32_t> p_same_a = {1, 20, 21, 22};
+        // Probe deterministic greedy next token for p_same_a in an isolated namespace so p_same_a is
+        // not yet parked in "same_ns_park" when we later save its root checkpoint at len 3.
+        (void)c4_ptr->generate(Prompt{p_same_a, {}, 0, "same_ns_park_probe", false}, 1, g, {},
+                               [](std::span<const std::int32_t>) { return true; });
+        const auto probe_a = c4_ptr->live_session().committed_tokens();
+        check(probe_a.size() >= p_same_a.size(), "same-ns parked-restore setup: probe conv A committed");
+        const std::int32_t tail_tok = probe_a.back();
+        const std::vector<std::int32_t> p_same_b = {1, 30, 31, tail_tok, 32};
+        // Park conv B in "same_ns_park".
+        (void)c4_ptr->generate(Prompt{p_same_b, {}, 0, "same_ns_park", false}, 1, g, {},
+                               [](std::span<const std::int32_t>) { return true; });
+        // Run fresh conv A in "same_ns_park" with root_prefix_tokens=3 so a live checkpoint is saved at len 3
+        // (live_len=1 on BOS < root_pos=3 -> need_root_ckpt=true) while conv B remains parked.
+        (void)c4_ptr->generate(Prompt{p_same_a, {}, 3, "same_ns_park", false}, 1, g, {},
+                               [](std::span<const std::int32_t>) { return true; });
+        check(c4_ptr->live_session().restorable_prefix_len(3) == 3,
+              "same-ns parked-restore setup: conv A checkpoint saved at len 3");
+        // Extend conv B from parked cache in the same namespace (live front==1 and live[4]==tail_tok match conv A).
+        std::vector<std::int32_t> p_same_b_ext = p_same_b;
+        p_same_b_ext.push_back(33);
+        const auto st_b = c4_ptr->generate(Prompt{p_same_b_ext, {}, 0, "same_ns_park", false}, 1, g, {},
+                                           [](std::span<const std::int32_t>) { return true; });
+        const auto committed_b = c4_ptr->live_session().committed_tokens();
+        check(st_b.reused_tokens >= static_cast<int>(p_same_b.size()),
+              "same-ns parked-restore: conv B restored from parked cache");
+        check(committed_b.size() >= p_same_b_ext.size() &&
+                  std::equal(p_same_b_ext.begin(), p_same_b_ext.end(), committed_b.begin()),
+              "same-ns parked-restore: committed_tokens_ matches exact conv B middle tokens");
+        check(c4_ptr->live_session().restorable_prefix_len(3) == 0,
+              "same-ns parked-restore: stale conv A checkpoint at len 3 cleared on parked restore");
+      }
     }
   }
 }
