@@ -201,7 +201,15 @@ int main() {
         const std::uint64_t off = (tensor.offset + 4095u) & ~std::uint64_t(4095u);
         if (::fsync(sf.fd()) != 0) return false;
         if (::posix_fadvise(sf.fd(), 0, 0, POSIX_FADV_DONTNEED) != 0) return false;
-        return count_resident_pages(sf.fd(), off, 65536u) == 0u;
+        if (count_resident_pages(sf.fd(), off, 65536u) != 0u) return false;
+        // Also verify that a clean aligned O_DIRECT read leaves page cache unpopulated:
+        // compressed/CoW filesystems (e.g. compressed Btrfs) accept O_DIRECT opens and
+        // evict on DONTNEED, yet silently fall back to kernel buffered reads on I/O.
+        const std::uint64_t probe_off = off + 262144u;
+        AlignedBuffer probe_dst(16384u);
+        sf.read_range_direct(probe_off, 16384u, probe_dst.ptr);
+        const bool clean_bypass = (count_resident_pages(sf.fd(), probe_off, 16384u) == 0u);
+        return clean_bypass;
     };
 
     // Try system temp dir first; fall back to CWD if /tmp lacks O_DIRECT or is non-evictable
@@ -223,7 +231,8 @@ int main() {
 
     auto probe_file = std::make_unique<SafetensorsFile>(path);
     probe_file->configure_random_access(true);
-    if (!is_evictable_odirect(*probe_file)) {
+    bool evictable_page_cache = is_evictable_odirect(*probe_file);
+    if (!evictable_page_cache) {
         std::string templ = (std::filesystem::current_path() / "ingine-odirect-XXXXXX").string();
         if (::mkdtemp(templ.data()) != nullptr) {
             cleanup_cwd.dir    = templ;
@@ -232,8 +241,10 @@ int main() {
             write_safetensors(cwd_path, tensors, {{"case", "odirect-efault"}});
             auto cwd_file = std::make_unique<SafetensorsFile>(cwd_path);
             cwd_file->configure_random_access(true);
-            if (is_evictable_odirect(*cwd_file) || (!probe_file->has_direct_fd() && cwd_file->has_direct_fd())) {
-                probe_file = std::move(cwd_file);
+            const bool cwd_evictable = is_evictable_odirect(*cwd_file);
+            if (cwd_evictable || (!probe_file->has_direct_fd() && cwd_file->has_direct_fd())) {
+                probe_file           = std::move(cwd_file);
+                evictable_page_cache = cwd_evictable;
             }
         }
     }
@@ -242,7 +253,7 @@ int main() {
         std::printf("SKIP core_safetensors_odirect_efault (filesystem does not support O_DIRECT)\n");
         return 77;
     }
-    const bool evictable_page_cache = is_evictable_odirect(*probe_file);
+    probe_file->reset_direct_io_stats();
 
     SafetensorsFile& f = *probe_file;
     const auto& t      = f.at("slab.u8");
@@ -287,7 +298,7 @@ int main() {
             const std::size_t pre_res = count_resident_pages(f.fd(), aligned_off, kLen);
             ODIR_CHECK(pre_res == 0u);
         } else {
-            std::printf("NOTE core_safetensors_odirect_efault: backing fs retains pages across DONTNEED; skipping mincore checks\n");
+            std::printf("NOTE core_safetensors_odirect_efault: backing fs retains pages across DONTNEED or buffers O_DIRECT in kernel; skipping mincore checks\n");
         }
 
         f.reset_direct_io_stats();

@@ -458,9 +458,10 @@ __global__ void __launch_bounds__(BW) embed_kernel(const int64_t* __restrict__ t
   for (int k = 0; k < PER; ++k) {
     if (t + k * BW < NV) {
       const float4 x = v[k], w = g[k];
-      *reinterpret_cast<float4*>(o + 4 * (t + k * BW)) =
+      ingine::gpu::st_mut(
+          reinterpret_cast<float4*>(o + 4 * (t + k * BW)),
           make_float4(round_bf16(__fmul_rn(__fmul_rn(x.x, rinv), w.x)), round_bf16(__fmul_rn(__fmul_rn(x.y, rinv), w.y)),
-                      round_bf16(__fmul_rn(__fmul_rn(x.z, rinv), w.z)), round_bf16(__fmul_rn(__fmul_rn(x.w, rinv), w.w)));
+                      round_bf16(__fmul_rn(__fmul_rn(x.z, rinv), w.z)), round_bf16(__fmul_rn(__fmul_rn(x.w, rinv), w.w))));
     }
   }
 }
@@ -524,9 +525,10 @@ __global__ void __launch_bounds__(BW) embed_q8_kernel(const int64_t* __restrict_
   for (int k = 0; k < PER; ++k) {
     if (t + k * BW < NV) {
       const float4 x = v[k], w = g[k];
-      *reinterpret_cast<float4*>(o + 4 * (t + k * BW)) =
+      ingine::gpu::st_mut(
+          reinterpret_cast<float4*>(o + 4 * (t + k * BW)),
           make_float4(round_bf16(__fmul_rn(__fmul_rn(x.x, rinv), w.x)), round_bf16(__fmul_rn(__fmul_rn(x.y, rinv), w.y)),
-                      round_bf16(__fmul_rn(__fmul_rn(x.z, rinv), w.z)), round_bf16(__fmul_rn(__fmul_rn(x.w, rinv), w.w)));
+                      round_bf16(__fmul_rn(__fmul_rn(x.z, rinv), w.z)), round_bf16(__fmul_rn(__fmul_rn(x.w, rinv), w.w))));
     }
   }
 }
@@ -627,9 +629,10 @@ __global__ void __launch_bounds__(BW) embed_q4_kernel(const int64_t* __restrict_
   for (int k = 0; k < PER; ++k) {
     if (t + k * BW < NV) {
       const float4 x = v[k], w = g[k];
-      *reinterpret_cast<float4*>(o + 4 * (t + k * BW)) =
+      ingine::gpu::st_mut(
+          reinterpret_cast<float4*>(o + 4 * (t + k * BW)),
           make_float4(round_bf16(__fmul_rn(__fmul_rn(x.x, rinv), w.x)), round_bf16(__fmul_rn(__fmul_rn(x.y, rinv), w.y)),
-                      round_bf16(__fmul_rn(__fmul_rn(x.z, rinv), w.z)), round_bf16(__fmul_rn(__fmul_rn(x.w, rinv), w.w)));
+                      round_bf16(__fmul_rn(__fmul_rn(x.z, rinv), w.z)), round_bf16(__fmul_rn(__fmul_rn(x.w, rinv), w.w))));
     }
   }
 }

@@ -372,8 +372,8 @@ __global__ void __launch_bounds__((GateCfg<CL, FG32>::NT)) gates_sm8x_down_kerne
       if (m < M) {
 #pragma unroll
         for (int k = 0; k < XPT; ++k) {
-          xh[j][k] = hg[size_t(m) * H + k * C::NT + t];
-          xm[j][k] = mg[size_t(m) * H + k * C::NT + t];
+          xh[j][k] = ingine::gpu::ld_mut(hg + size_t(m) * H + k * C::NT + t);
+          xm[j][k] = ingine::gpu::ld_mut(mg + size_t(m) * H + k * C::NT + t);
           sh = fmaf(xh[j][k], xh[j][k], sh);
           sm = fmaf(xm[j][k], xm[j][k], sm);
         }
@@ -473,8 +473,8 @@ __global__ void __launch_bounds__((GateCfg<CL, FG32>::NT)) gates_sm8x_fg_norm_ke
   if (own) {
 #pragma unroll
     for (int m = 0; m < M; ++m) {
-      hv[m] = hg[size_t(m) * H + c];
-      mv[m] = mg[size_t(m) * H + c];
+      hv[m] = ingine::gpu::ld_mut(hg + size_t(m) * H + c);
+      mv[m] = ingine::gpu::ld_mut(mg + size_t(m) * H + c);
     }
   }
   if constexpr (STAGE_FG) copy::wait_all();
@@ -520,7 +520,7 @@ __global__ void __launch_bounds__((GateCfg<CL, FG32>::NT)) gates_sm8x_fg_norm_ke
       sq[m] = hv[m] * hv[m];
       const size_t idx_out = (size_t(g) * M + m) * H + c;
       __stcg(&gated_buf[idx_out], hv[m]);
-      if (a.out_f32) a.out_f32[idx_out] = hv[m];
+      if (a.out_f32) ingine::gpu::st_mut(a.out_f32 + idx_out, hv[m]);
     }
   }
   block_sum_bcast<M, C::NW>(sq, red);
@@ -550,7 +550,7 @@ __global__ void __launch_bounds__((GateCfg<CL, FG32>::NT)) gates_sm8x_fg_norm_ke
 #pragma unroll
     for (int m = 0; m < M; ++m) {
       const size_t idx_out = (size_t(g) * M + m) * H + ch;
-      a.out_bf16[idx_out] = act::from_float(__ldcg(&gated_buf[idx_out]) * rinv[m] * nw);
+      ingine::gpu::st_mut(a.out_bf16 + idx_out, act::from_float(__ldcg(&gated_buf[idx_out]) * rinv[m] * nw));
     }
   }
 }
@@ -573,7 +573,7 @@ __global__ void __launch_bounds__(256) gates_sm8x_norm_kernel(const float* __res
 #pragma unroll
     for (int d = 0; d < CL; ++d) ss += __ldcg(&ssall_in[(size_t(g) * CL + d) * M + m]);
     const size_t idx_out = (size_t(g) * M + m) * H + c;
-    out_bf16[idx_out] = act::from_float(__ldcg(&gated_in[idx_out]) * rsqrtf(ss / H + EPS) * nw);
+    ingine::gpu::st_mut(out_bf16 + idx_out, act::from_float(__ldcg(&gated_in[idx_out]) * rsqrtf(ss / H + EPS) * nw));
   }
 }
 
