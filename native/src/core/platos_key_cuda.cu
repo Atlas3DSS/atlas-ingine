@@ -11,6 +11,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <list>
 #include <map>
 #include <mutex>
 #include <stdexcept>
@@ -411,7 +412,19 @@ struct PlatosKeyGpu::Impl {
   mutable std::size_t x_bf16_cap = 0;
   mutable float* d_x_f32 = nullptr;
   mutable std::size_t x_f32_cap = 0;
+  mutable std::list<void*> orphaned_x_bufs;
   mutable std::map<int, LtPlan> lt_plans;
+
+  void retry_orphaned_x_noexcept() const noexcept {
+    for (auto it = orphaned_x_bufs.begin(); it != orphaned_x_bufs.end();) {
+      if (cudaFree(*it) == cudaSuccess) {
+        it = orphaned_x_bufs.erase(it);
+      } else {
+        (void)cudaGetLastError();
+        ++it;
+      }
+    }
+  }
 
   ~Impl() {
     for (auto& [b, p] : lt_plans) {
@@ -421,6 +434,7 @@ struct PlatosKeyGpu::Impl {
       if (p.op) cublasLtMatmulDescDestroy(p.op);
     }
     lt_plans.clear();
+    retry_orphaned_x_noexcept();
     if (d_rt_f16) cudaFree(d_rt_f16);
     if (d_rt_bf16) cudaFree(d_rt_bf16);
     if (d_rt_f32) cudaFree(d_rt_f32);
@@ -523,6 +537,13 @@ PlatosKeyPrecision PlatosKeyGpu::precision() const noexcept { return impl_->prec
 
 std::size_t PlatosKeyGpu::device_bytes() const noexcept { return impl_->dev_bytes; }
 
+void platos_cuda_check(cudaError_t err, const char* what) {
+  if (err != cudaSuccess) {
+    (void)cudaGetLastError();
+    throw std::runtime_error(std::string("PlatosKeyGpu CUDA ") + what + " failed: " + cudaGetErrorString(err));
+  }
+}
+
 void PlatosKeyGpu::project(const float* d_in_x, int batch, float* d_out_y, bool l2_normalize,
                            void* cuda_stream) const {
   if (batch <= 0) return;
@@ -577,7 +598,7 @@ void PlatosKeyGpu::project(const float* d_in_x, int batch, float* d_out_y, bool 
             impl_->mask_coord, y_ptr);
       }
     }
-    CUDA_CHECK(cudaGetLastError());
+    platos_cuda_check(cudaGetLastError(), "small_batch launch");
   };
 
   if (batch <= 8) {
@@ -592,8 +613,17 @@ void PlatosKeyGpu::project(const float* d_in_x, int batch, float* d_out_y, bool 
     std::lock_guard<std::mutex> lk(impl_->cublas_mu);
     if (!impl_->lt_handle) {
       cublas_check(cublasLtCreate(&impl_->lt_handle), "create");
-      impl_->lt_ws_bytes = 4u << 20;
-      CUDA_CHECK(cudaMalloc(&impl_->lt_ws, impl_->lt_ws_bytes));
+      const std::size_t ws_bytes = 4u << 20;
+      void* ws_ptr = nullptr;
+      const cudaError_t merr = cudaMalloc(&ws_ptr, ws_bytes);
+      if (merr != cudaSuccess) {
+        (void)cudaGetLastError();
+        (void)cublasLtDestroy(impl_->lt_handle);
+        impl_->lt_handle = nullptr;
+        throw std::runtime_error(std::string("PlatosKeyGpu CUDA workspace malloc failed: ") + cudaGetErrorString(merr));
+      }
+      impl_->lt_ws = ws_ptr;
+      impl_->lt_ws_bytes = ws_bytes;
     }
 
     const cudaDataType_t mat_dtype = (prec == PlatosKeyPrecision::Fp32)   ? CUDA_R_32F
@@ -661,37 +691,80 @@ void PlatosKeyGpu::project(const float* d_in_x, int batch, float* d_out_y, bool 
       const int c_blocks = static_cast<int>((need + threads - 1) / threads);
       const void* a_ptr = nullptr;
       const void* b_ptr = nullptr;
+      impl_->retry_orphaned_x_noexcept();
       if (prec == PlatosKeyPrecision::Fp32) {
         if (impl_->x_f32_cap < need) {
-          if (impl_->d_x_f32) cudaFree(impl_->d_x_f32);
-          CUDA_CHECK(cudaMalloc(&impl_->d_x_f32, need * sizeof(float)));
+          std::list<void*> rollback_node(1u, nullptr);
+          float* next_x = nullptr;
+          platos_cuda_check(cudaMalloc(&next_x, need * sizeof(float)), "x_f32 malloc");
+          if (impl_->d_x_f32) {
+            const cudaError_t ferr = cudaFree(impl_->d_x_f32);
+            if (ferr != cudaSuccess) {
+              (void)cudaGetLastError();
+              if (cudaFree(next_x) != cudaSuccess) {
+                (void)cudaGetLastError();
+                rollback_node.front() = static_cast<void*>(next_x);
+                impl_->orphaned_x_bufs.splice(impl_->orphaned_x_bufs.end(), rollback_node);
+              }
+              throw std::runtime_error(std::string("PlatosKeyGpu CUDA x_f32 free failed: ") + cudaGetErrorString(ferr));
+            }
+          }
+          impl_->d_x_f32 = next_x;
           impl_->x_f32_cap = need;
         }
         center_to_f32_kernel<<<c_blocks, threads, 0, stream>>>(d_in_x, impl_->d_donor_mean, batch, d_in,
                                                                impl_->mask_coord, impl_->d_x_f32);
-        CUDA_CHECK(cudaGetLastError());
+        platos_cuda_check(cudaGetLastError(), "center_to_f32 launch");
         a_ptr = impl_->d_rt_f32;
         b_ptr = impl_->d_x_f32;
       } else if (prec == PlatosKeyPrecision::Bf16) {
         if (impl_->x_bf16_cap < need) {
-          if (impl_->d_x_bf16) cudaFree(impl_->d_x_bf16);
-          CUDA_CHECK(cudaMalloc(&impl_->d_x_bf16, need * sizeof(std::uint16_t)));
+          std::list<void*> rollback_node(1u, nullptr);
+          std::uint16_t* next_x = nullptr;
+          platos_cuda_check(cudaMalloc(&next_x, need * sizeof(std::uint16_t)), "x_bf16 malloc");
+          if (impl_->d_x_bf16) {
+            const cudaError_t ferr = cudaFree(impl_->d_x_bf16);
+            if (ferr != cudaSuccess) {
+              (void)cudaGetLastError();
+              if (cudaFree(next_x) != cudaSuccess) {
+                (void)cudaGetLastError();
+                rollback_node.front() = static_cast<void*>(next_x);
+                impl_->orphaned_x_bufs.splice(impl_->orphaned_x_bufs.end(), rollback_node);
+              }
+              throw std::runtime_error(std::string("PlatosKeyGpu CUDA x_bf16 free failed: ") + cudaGetErrorString(ferr));
+            }
+          }
+          impl_->d_x_bf16 = next_x;
           impl_->x_bf16_cap = need;
         }
         center_to_bf16_kernel<<<c_blocks, threads, 0, stream>>>(d_in_x, impl_->d_donor_mean, batch, d_in,
                                                                 impl_->mask_coord, impl_->d_x_bf16);
-        CUDA_CHECK(cudaGetLastError());
+        platos_cuda_check(cudaGetLastError(), "center_to_bf16 launch");
         a_ptr = impl_->d_rt_bf16;
         b_ptr = impl_->d_x_bf16;
       } else {
         if (impl_->x_f16_cap < need) {
-          if (impl_->d_x_f16) cudaFree(impl_->d_x_f16);
-          CUDA_CHECK(cudaMalloc(&impl_->d_x_f16, need * sizeof(__half)));
+          std::list<void*> rollback_node(1u, nullptr);
+          __half* next_x = nullptr;
+          platos_cuda_check(cudaMalloc(&next_x, need * sizeof(__half)), "x_f16 malloc");
+          if (impl_->d_x_f16) {
+            const cudaError_t ferr = cudaFree(impl_->d_x_f16);
+            if (ferr != cudaSuccess) {
+              (void)cudaGetLastError();
+              if (cudaFree(next_x) != cudaSuccess) {
+                (void)cudaGetLastError();
+                rollback_node.front() = static_cast<void*>(next_x);
+                impl_->orphaned_x_bufs.splice(impl_->orphaned_x_bufs.end(), rollback_node);
+              }
+              throw std::runtime_error(std::string("PlatosKeyGpu CUDA x_f16 free failed: ") + cudaGetErrorString(ferr));
+            }
+          }
+          impl_->d_x_f16 = next_x;
           impl_->x_f16_cap = need;
         }
         center_to_f16_kernel<<<c_blocks, threads, 0, stream>>>(d_in_x, impl_->d_donor_mean, batch, d_in,
                                                                impl_->mask_coord, impl_->d_x_f16);
-        CUDA_CHECK(cudaGetLastError());
+        platos_cuda_check(cudaGetLastError(), "center_to_f16 launch");
         a_ptr = impl_->d_rt_f16;
         b_ptr = impl_->d_x_f16;
       }
@@ -706,7 +779,7 @@ void PlatosKeyGpu::project(const float* d_in_x, int batch, float* d_out_y, bool 
       const int o_blocks = static_cast<int>((out_total + threads - 1) / threads);
       scale_add_target_mean_kernel<<<o_blocks, threads, 0, stream>>>(d_out_y, impl_->d_target_mean, impl_->scale, batch,
                                                                      d_out);
-      CUDA_CHECK(cudaGetLastError());
+      platos_cuda_check(cudaGetLastError(), "scale_add_target_mean launch");
     }
   }
 
@@ -722,7 +795,7 @@ void embed_pool_f32_cuda(const float* d_hidden, const std::int32_t* d_seq_offset
   const int threads = 256;
   const dim3 grid((dim + threads - 1) / threads, batch);
   pool_f32_kernel<<<grid, threads, 0, stream>>>(d_hidden, d_seq_offsets, batch, dim, pooling_mode, d_out);
-  CUDA_CHECK(cudaGetLastError());
+  platos_cuda_check(cudaGetLastError(), "embed_pool_f32 launch");
   if (l2_normalize) {
     embed_l2_normalize_f32_cuda(d_out, batch, dim, cuda_stream);
   }
@@ -735,7 +808,7 @@ void embed_pool_act_cuda(const std::uint16_t* d_hidden_act, bool is_fp16, const 
   const int threads = 256;
   const dim3 grid((dim + threads - 1) / threads, batch);
   pool_act_kernel<<<grid, threads, 0, stream>>>(d_hidden_act, is_fp16, d_seq_offsets, batch, dim, pooling_mode, d_out);
-  CUDA_CHECK(cudaGetLastError());
+  platos_cuda_check(cudaGetLastError(), "embed_pool_act launch");
   if (l2_normalize) {
     embed_l2_normalize_f32_cuda(d_out, batch, dim, cuda_stream);
   }
@@ -745,7 +818,7 @@ void embed_l2_normalize_f32_cuda(float* d_data, int batch, int dim, void* cuda_s
   if (batch <= 0 || dim <= 0) return;
   const cudaStream_t stream = static_cast<cudaStream_t>(cuda_stream);
   l2_normalize_rows_kernel<<<batch, 256, 0, stream>>>(d_data, batch, dim);
-  CUDA_CHECK(cudaGetLastError());
+  platos_cuda_check(cudaGetLastError(), "embed_l2_normalize launch");
 }
 
 }  // namespace ingine

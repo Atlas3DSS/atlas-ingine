@@ -4,7 +4,9 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <exception>
 #include <functional>
+#include <mutex>
 #include <numeric>
 #include <stdexcept>
 #include <thread>
@@ -16,6 +18,13 @@ namespace ingine::thermal_multi {
 namespace {
 
 constexpr double kTwoPi = 6.283185307179586476925286766559;
+
+template <typename Vec>
+void reserve_geometric_plus_one(Vec& v) {
+  if (v.size() == v.capacity()) {
+    v.reserve(std::max<std::size_t>(v.size() + 1u, v.capacity() * 2u));
+  }
+}
 
 const std::array<std::uint32_t, 256>& crc32c_table() noexcept {
   static const auto table = [] {
@@ -469,7 +478,7 @@ std::vector<std::int64_t> DeepMetalMultiStore::collect_active_gap_next_starts(
   }
   const int n_act = static_cast<int>(active_logical_pos.size());
   const int sink_start = std::max(0, n_sinks);
-  if (sink_start + 1 >= n_act) return out;
+  if (n_act < 2 || sink_start >= n_act - 1) return out;
 
   std::vector<std::int32_t> uniq_q = query_token_ids;
   std::sort(uniq_q.begin(), uniq_q.end());
@@ -680,16 +689,40 @@ int DeepMetalMultiStore::park_page_pre_rope_f32(std::int64_t logical_start, int 
   if (n_threads <= 1) {
     pack_layer_range(0, L);
   } else {
+    std::mutex err_mu;
+    std::exception_ptr first_err;
     std::vector<std::thread> workers;
     workers.reserve(static_cast<std::size_t>(n_threads - 1));
+    struct WorkerJoinGuard {
+      std::vector<std::thread>* ws = nullptr;
+      ~WorkerJoinGuard() {
+        if (!ws) return;
+        for (auto& w : *ws) {
+          if (w.joinable()) w.join();
+        }
+      }
+    } join_guard{&workers};
+
+    auto run_worker = [&](int l0, int l1) noexcept {
+      try {
+        pack_layer_range(l0, l1);
+      } catch (...) {
+        std::lock_guard<std::mutex> lk(err_mu);
+        if (!first_err) first_err = std::current_exception();
+      }
+    };
+
     const int chunk_l = (L + n_threads - 1) / n_threads;
     for (int ti = 1; ti < n_threads; ++ti) {
       const int l0 = ti * chunk_l;
       const int l1 = std::min(L, l0 + chunk_l);
-      if (l0 < l1) workers.emplace_back(pack_layer_range, l0, l1);
+      if (l0 < l1) workers.emplace_back(run_worker, l0, l1);
     }
-    pack_layer_range(0, std::min(L, chunk_l));
-    for (auto& w : workers) w.join();
+    run_worker(0, std::min(L, chunk_l));
+    for (auto& w : workers) {
+      if (w.joinable()) w.join();
+    }
+    if (first_err) std::rethrow_exception(first_err);
   }
 
   auto page_raw = std::make_unique<MultiParkedPage>();
@@ -710,18 +743,15 @@ int DeepMetalMultiStore::park_page_pre_rope_f32(std::int64_t logical_start, int 
       if (cold_tier_->upload_payload(ext_ptr, packed.data(), total_payload)) {
         auto tier_keep = cold_tier_;
         const std::size_t ext_sz = total_payload;
-        try {
-          page_raw->external_payload = std::shared_ptr<void>(
-              ext_ptr, [tier = std::move(tier_keep), ext_sz](void* p) noexcept {
-                if (p && tier && tier->free_payload) tier->free_payload(p, ext_sz);
-              });
-          page_raw->external_payload_bytes = total_payload;
-          std::vector<std::uint8_t>().swap(packed);
-          placed_external = true;
-        } catch (...) {
-          cold_tier_->free_payload(ext_ptr, total_payload);
-          throw;
-        }
+        // std::shared_ptr(ptr, deleter) invokes deleter(ptr) if control-block allocation throws,
+        // so ownership transfers once without a duplicate catch cleanup.
+        page_raw->external_payload = std::shared_ptr<void>(
+            ext_ptr, [tier = std::move(tier_keep), ext_sz](void* p) noexcept {
+              if (p && tier && tier->free_payload) tier->free_payload(p, ext_sz);
+            });
+        page_raw->external_payload_bytes = total_payload;
+        std::vector<std::uint8_t>().swap(packed);
+        placed_external = true;
       } else {
         cold_tier_->free_payload(ext_ptr, total_payload);
       }
@@ -744,8 +774,6 @@ int DeepMetalMultiStore::park_page_pre_rope_f32(std::int64_t logical_start, int 
     const std::uint16_t* src = page_raw->k_centroid_fp16.data() + static_cast<std::size_t>(sb) * sub_stride;
     for (std::size_t idx = 0; idx < sub_stride; ++idx) {
       const double v = double(fp16_bits_to_f32(src[idx]));
-      bg_k_sum_[idx] += v;
-      bg_k_sq_sum_[idx] += v * v;
       const std::size_t bin = (idx * kCoarseBins) / sub_stride;
       coarse_acc[bin] += v;
       coarse_cnt[bin] += 1;
@@ -758,37 +786,84 @@ int DeepMetalMultiStore::park_page_pre_rope_f32(std::int64_t logical_start, int 
     page_raw->coarse_k_fp16[static_cast<std::size_t>(bi)] = f32_to_fp16_bits(float(avg));
   }
 
+  // Complete all potentially throwing allocations (pages_ capacity, shared_ptr control block,
+  // and lex_index_ bucket/vector capacity) BEFORE mutating any retrieval state.
+  reserve_geometric_plus_one(pages_);
   std::shared_ptr<MultiParkedPage> rec;
   if (cold_tier_ && cold_tier_->on_page_host_free) {
     auto tier_keep = cold_tier_;
     if (tier_keep->on_page_host_alloc) tier_keep->on_page_host_alloc(page_host_bytes);
-    try {
-      rec = std::shared_ptr<MultiParkedPage>(
-          page_raw.get(), [tier = std::move(tier_keep), page_host_bytes](MultiParkedPage* p) noexcept {
-            delete p;
-            if (tier && tier->on_page_host_free) tier->on_page_host_free(page_host_bytes);
-          });
-      page_raw.release();
-    } catch (...) {
-      if (cold_tier_->on_page_host_free) cold_tier_->on_page_host_free(page_host_bytes);
-      throw;
-    }
+    // Release unique_ptr BEFORE calling shared_ptr(raw, deleter): if control-block allocation throws,
+    // shared_ptr invokes deleter(raw) once (deleting raw and calling on_page_host_free).
+    MultiParkedPage* raw_page = page_raw.release();
+    rec = std::shared_ptr<MultiParkedPage>(
+        raw_page, [tier = std::move(tier_keep), page_host_bytes](MultiParkedPage* p) noexcept {
+          delete p;
+          if (tier && tier->on_page_host_free) tier->on_page_host_free(page_host_bytes);
+        });
   } else {
     if (cold_tier_ && cold_tier_->on_page_host_alloc) cold_tier_->on_page_host_alloc(page_host_bytes);
     rec = std::shared_ptr<MultiParkedPage>(page_raw.release());
   }
 
-  total_sub_blocks_ += static_cast<std::uint64_t>(n_sub);
   detach_lex_index();
+  std::vector<std::int32_t> created_df_tids;
+  std::vector<std::int32_t> created_pl_tids;
+  created_df_tids.reserve(rec->unique_token_ids.size());
+  created_pl_tids.reserve(rec->unique_token_ids.size());
+  bool inserted_logical = false;
+  using LexIndexPtr = decltype(lex_index_.get());
+  struct LexPrepGuard {
+    LexIndexPtr lex = nullptr;
+    std::vector<std::int32_t>* df_tids = nullptr;
+    std::vector<std::int32_t>* pl_tids = nullptr;
+    std::int64_t logical_key = 0;
+    bool* inserted_log = nullptr;
+    bool armed = true;
+    ~LexPrepGuard() {
+      if (!armed || !lex) return;
+      if (inserted_log && *inserted_log) lex->logical_start_to_page_id.erase(logical_key);
+      if (pl_tids) {
+        for (std::int32_t t : *pl_tids) lex->posting_list.erase(t);
+      }
+      if (df_tids) {
+        for (std::int32_t t : *df_tids) lex->token_df.erase(t);
+      }
+    }
+  } lex_guard{lex_index_.get(), &created_df_tids, &created_pl_tids, rec->logical_start, &inserted_logical, true};
+
   for (std::int32_t tid : rec->unique_token_ids) {
-    const std::uint32_t df = ++lex_index_->token_df[tid];
+    auto [dit, dins] = lex_index_->token_df.emplace(tid, 0u);
+    if (dins) created_df_tids.push_back(tid);
+    if (dit->second < 512u) {
+      auto [pit, pins] = lex_index_->posting_list.emplace(tid, std::vector<int>{});
+      if (pins) created_pl_tids.push_back(tid);
+      reserve_geometric_plus_one(pit->second);
+    }
+  }
+  auto [lit, lins] = lex_index_->logical_start_to_page_id.emplace(rec->logical_start, rec->page_id);
+  inserted_logical = lins;
+
+  // No-throw commit: every container slot and vector capacity is already reserved.
+  lex_guard.armed = false;
+  lit->second = rec->page_id;
+  for (std::int32_t tid : rec->unique_token_ids) {
+    const std::uint32_t df = ++lex_index_->token_df.find(tid)->second;
     if (df <= 512u) {
-      lex_index_->posting_list[tid].push_back(rec->page_id);
+      lex_index_->posting_list.find(tid)->second.push_back(rec->page_id);
     } else if (df == 513u) {
       lex_index_->posting_list.erase(tid);
     }
   }
-  lex_index_->logical_start_to_page_id[rec->logical_start] = rec->page_id;
+  for (int sb = 0; sb < n_sub; ++sb) {
+    const std::uint16_t* src = rec->k_centroid_fp16.data() + static_cast<std::size_t>(sb) * sub_stride;
+    for (std::size_t idx = 0; idx < sub_stride; ++idx) {
+      const double v = double(fp16_bits_to_f32(src[idx]));
+      bg_k_sum_[idx] += v;
+      bg_k_sq_sum_[idx] += v * v;
+    }
+  }
+  total_sub_blocks_ += static_cast<std::uint64_t>(n_sub);
   const int out_page_id = rec->page_id;
   pages_.push_back(std::move(rec));
   used_bytes_ += page_host_bytes;
@@ -850,8 +925,6 @@ int DeepMetalMultiStore::park_page_prepacked_external(std::int64_t logical_start
     const std::uint16_t* src = page_raw->k_centroid_fp16.data() + static_cast<std::size_t>(sb) * sub_stride;
     for (std::size_t idx = 0; idx < sub_stride; ++idx) {
       const double v = double(fp16_bits_to_f32(src[idx]));
-      bg_k_sum_[idx] += v;
-      bg_k_sq_sum_[idx] += v * v;
       const std::size_t bin = (idx * kCoarseBins) / sub_stride;
       coarse_acc[bin] += v;
       coarse_cnt[bin] += 1;
@@ -864,37 +937,81 @@ int DeepMetalMultiStore::park_page_prepacked_external(std::int64_t logical_start
     page_raw->coarse_k_fp16[static_cast<std::size_t>(bi)] = f32_to_fp16_bits(float(avg));
   }
 
+  reserve_geometric_plus_one(pages_);
   std::shared_ptr<MultiParkedPage> rec;
   if (cold_tier_ && cold_tier_->on_page_host_free) {
     auto tier_keep = cold_tier_;
     if (tier_keep->on_page_host_alloc) tier_keep->on_page_host_alloc(page_host_bytes);
-    try {
-      rec = std::shared_ptr<MultiParkedPage>(
-          page_raw.get(), [tier = std::move(tier_keep), page_host_bytes](MultiParkedPage* p) noexcept {
-            delete p;
-            if (tier && tier->on_page_host_free) tier->on_page_host_free(page_host_bytes);
-          });
-      page_raw.release();
-    } catch (...) {
-      if (cold_tier_->on_page_host_free) cold_tier_->on_page_host_free(page_host_bytes);
-      throw;
-    }
+    // Release unique_ptr BEFORE calling shared_ptr(raw, deleter): if control-block allocation throws,
+    // shared_ptr invokes deleter(raw) once (deleting raw and calling on_page_host_free).
+    MultiParkedPage* raw_page = page_raw.release();
+    rec = std::shared_ptr<MultiParkedPage>(
+        raw_page, [tier = std::move(tier_keep), page_host_bytes](MultiParkedPage* p) noexcept {
+          delete p;
+          if (tier && tier->on_page_host_free) tier->on_page_host_free(page_host_bytes);
+        });
   } else {
     if (cold_tier_ && cold_tier_->on_page_host_alloc) cold_tier_->on_page_host_alloc(page_host_bytes);
     rec = std::shared_ptr<MultiParkedPage>(page_raw.release());
   }
 
-  total_sub_blocks_ += static_cast<std::uint64_t>(n_sub);
   detach_lex_index();
+  std::vector<std::int32_t> created_df_tids;
+  std::vector<std::int32_t> created_pl_tids;
+  created_df_tids.reserve(rec->unique_token_ids.size());
+  created_pl_tids.reserve(rec->unique_token_ids.size());
+  bool inserted_logical = false;
+  using LexIndexPtr = decltype(lex_index_.get());
+  struct LexPrepGuard {
+    LexIndexPtr lex = nullptr;
+    std::vector<std::int32_t>* df_tids = nullptr;
+    std::vector<std::int32_t>* pl_tids = nullptr;
+    std::int64_t logical_key = 0;
+    bool* inserted_log = nullptr;
+    bool armed = true;
+    ~LexPrepGuard() {
+      if (!armed || !lex) return;
+      if (inserted_log && *inserted_log) lex->logical_start_to_page_id.erase(logical_key);
+      if (pl_tids) {
+        for (std::int32_t t : *pl_tids) lex->posting_list.erase(t);
+      }
+      if (df_tids) {
+        for (std::int32_t t : *df_tids) lex->token_df.erase(t);
+      }
+    }
+  } lex_guard{lex_index_.get(), &created_df_tids, &created_pl_tids, rec->logical_start, &inserted_logical, true};
+
   for (std::int32_t tid : rec->unique_token_ids) {
-    const std::uint32_t df = ++lex_index_->token_df[tid];
+    auto [dit, dins] = lex_index_->token_df.emplace(tid, 0u);
+    if (dins) created_df_tids.push_back(tid);
+    if (dit->second < 512u) {
+      auto [pit, pins] = lex_index_->posting_list.emplace(tid, std::vector<int>{});
+      if (pins) created_pl_tids.push_back(tid);
+      reserve_geometric_plus_one(pit->second);
+    }
+  }
+  auto [lit, lins] = lex_index_->logical_start_to_page_id.emplace(rec->logical_start, rec->page_id);
+  inserted_logical = lins;
+
+  lex_guard.armed = false;
+  lit->second = rec->page_id;
+  for (std::int32_t tid : rec->unique_token_ids) {
+    const std::uint32_t df = ++lex_index_->token_df.find(tid)->second;
     if (df <= 512u) {
-      lex_index_->posting_list[tid].push_back(rec->page_id);
+      lex_index_->posting_list.find(tid)->second.push_back(rec->page_id);
     } else if (df == 513u) {
       lex_index_->posting_list.erase(tid);
     }
   }
-  lex_index_->logical_start_to_page_id[rec->logical_start] = rec->page_id;
+  for (int sb = 0; sb < n_sub; ++sb) {
+    const std::uint16_t* src = rec->k_centroid_fp16.data() + static_cast<std::size_t>(sb) * sub_stride;
+    for (std::size_t idx = 0; idx < sub_stride; ++idx) {
+      const double v = double(fp16_bits_to_f32(src[idx]));
+      bg_k_sum_[idx] += v;
+      bg_k_sq_sum_[idx] += v * v;
+    }
+  }
+  total_sub_blocks_ += static_cast<std::uint64_t>(n_sub);
   const int out_page_id = rec->page_id;
   pages_.push_back(std::move(rec));
   used_bytes_ += page_host_bytes;

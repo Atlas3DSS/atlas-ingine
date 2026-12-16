@@ -136,10 +136,13 @@ JobBatch Job::take(Clock::duration timeout) {
   std::unique_lock lock(mutex_);
   cv_.wait_for(lock, timeout, [&] { return !tokens_.empty() || failure_ || end_; });
   JobBatch batch;
+  // Reserve both outgoing vectors BEFORE mutating or clearing either source queue so OOM never
+  // discards already-committed tokens while leaving logprobs behind.
+  batch.tokens.reserve(tokens_.size());
+  if (!logprobs_.empty()) batch.logprobs.reserve(logprobs_.size());
   batch.tokens.assign(tokens_.begin(), tokens_.end());
   tokens_.clear();
   if (!logprobs_.empty()) {
-    batch.logprobs.reserve(logprobs_.size());
     for (auto& lp : logprobs_) batch.logprobs.push_back(std::move(lp));
     logprobs_.clear();
   }
@@ -162,6 +165,22 @@ void Job::set_prefill_stats(model::GenerateStats stats) {
   cv_.notify_all();
 }
 
+void Job::reserve_output(std::size_t extra_tokens, std::size_t extra_logprobs) {
+  std::lock_guard lock(mutex_);
+  if (extra_tokens > 0 && tokens_.capacity() - tokens_.size() < extra_tokens) {
+    const std::size_t need = tokens_.size() + extra_tokens;
+    const std::size_t grown =
+        (tokens_.capacity() <= (~std::size_t{0} / 2u)) ? (tokens_.capacity() * 2u) : need;
+    tokens_.reserve(std::max(need, grown));
+  }
+  if (extra_logprobs > 0 && logprobs_.capacity() - logprobs_.size() < extra_logprobs) {
+    const std::size_t need = logprobs_.size() + extra_logprobs;
+    const std::size_t grown =
+        (logprobs_.capacity() <= (~std::size_t{0} / 2u)) ? (logprobs_.capacity() * 2u) : need;
+    logprobs_.reserve(std::max(need, grown));
+  }
+}
+
 void Job::push(const std::vector<int32_t>& tokens, std::vector<model::TokenLogprob> logprobs) {
   if (tokens.empty()) return;
   {
@@ -169,6 +188,23 @@ void Job::push(const std::vector<int32_t>& tokens, std::vector<model::TokenLogpr
     tokens_.insert(tokens_.end(), tokens.begin(), tokens.end());
     for (auto& lp : logprobs) logprobs_.push_back(std::move(lp));
   }
+  cv_.notify_all();
+}
+
+void Job::push_prepared_noexcept(const int32_t* tokens, std::size_t n_tokens,
+                                 std::vector<model::TokenLogprob>& logprobs) noexcept {
+  if (!tokens || n_tokens == 0) return;
+  {
+    std::lock_guard lock(mutex_);
+    // Caller pre-reserved capacity via reserve_output() BEFORE decode; Job::take() clears without shrinking.
+    const std::size_t tok_room = tokens_.capacity() - tokens_.size();
+    const std::size_t tok_take = std::min(n_tokens, tok_room);
+    for (std::size_t k = 0; k < tok_take; ++k) tokens_.push_back(tokens[k]);
+    const std::size_t lp_room = logprobs_.capacity() - logprobs_.size();
+    const std::size_t lp_take = std::min(logprobs.size(), lp_room);
+    for (std::size_t k = 0; k < lp_take; ++k) logprobs_.push_back(std::move(logprobs[k]));
+  }
+  logprobs.clear();
   cv_.notify_all();
 }
 
@@ -353,24 +389,32 @@ void Scheduler::loop_batched() {
     int generated = 0;
     int max_new_tokens = 0;
     model::StopChannelTracker stop_tracker{};
-    std::shared_ptr<std::deque<model::TokenLogprob>> pending_lps;
+    std::shared_ptr<std::vector<model::TokenLogprob>> pending_lps;
     model::ExactTokenLoopDetector loop_detector{};
     int loop_events = 0;
+    // Pre-allocated at slot admission so decode/OOM retirement is 100% allocation-free even if round prep throws.
+    std::string fallback_step_err = "generation failed: batched step failed";
+    std::string fallback_post_commit_err = "generation failed: BatchPostCommitError";
   };
   struct PrefillEntry {
     std::shared_ptr<Job> job;
     int slot = -1;
     int max_new_tokens = 0;
-    std::shared_ptr<std::deque<model::TokenLogprob>> pending_lps;
+    std::shared_ptr<std::vector<model::TokenLogprob>> pending_lps;
+    std::string fallback_prefill_err = "generation failed: chunked prefill failed";
   };
-  auto drain_slot_lps = [](const std::shared_ptr<std::deque<model::TokenLogprob>>& q, std::size_t count) {
+  auto drain_slot_lps = [](const std::shared_ptr<std::vector<model::TokenLogprob>>& q, std::size_t count) {
     std::vector<model::TokenLogprob> out;
     if (!q || q->empty() || count == 0) return out;
     const std::size_t n_take = std::min(count, q->size());
     out.reserve(n_take);
     for (std::size_t k = 0; k < n_take; ++k) {
-      out.push_back(std::move(q->front()));
-      q->pop_front();
+      out.push_back(std::move((*q)[k]));
+    }
+    if (n_take == q->size()) {
+      q->clear();
+    } else {
+      q->erase(q->begin(), q->begin() + std::ptrdiff_t(n_take));
     }
     return out;
   };
@@ -533,7 +577,9 @@ void Scheduler::loop_batched() {
       if (!job->sampling.forced.empty()) eff_max = std::min(eff_max, int(job->sampling.forced.size()));
       const int max_len = generator_.max_model_len();
       if (n + eff_max > max_len) eff_max = max_len - n;
+      std::string admission_fallback_err;
       try {
+        admission_fallback_err = "generation failed: slot admission failed";
         if (eff_max <= 0) {
           throw std::invalid_argument("prompt of " + std::to_string(n) + " tokens does not fit max_ctx " +
                                       std::to_string(max_len));
@@ -541,9 +587,10 @@ void Scheduler::loop_batched() {
         model::Prompt prompt{job->prompt_ids, job->images, job->root_prefix_tokens, job->cache_namespace,
                              job->bypass_prefix_cache, job->pre_think_prefix_tokens};
         model::Sampling eff_sampling = job->sampling;
-        std::shared_ptr<std::deque<model::TokenLogprob>> pending_lps;
+        std::shared_ptr<std::vector<model::TokenLogprob>> pending_lps;
         if (eff_sampling.logprobs) {
-          pending_lps = std::make_shared<std::deque<model::TokenLogprob>>();
+          pending_lps = std::make_shared<std::vector<model::TokenLogprob>>();
+          pending_lps->reserve(static_cast<std::size_t>(model::BatchSlotResult::kMaxTokens));
           eff_sampling.on_logprob = [q = pending_lps](model::TokenLogprob lp) { q->push_back(std::move(lp)); };
         }
         if (chunked_prefill) {
@@ -559,8 +606,24 @@ void Scheduler::loop_batched() {
             }
             break;
           }
+          struct PrefillSlotGuard {
+            model::Generator* gen = nullptr;
+            int slot = -1;
+            void release() noexcept { slot = -1; }
+            ~PrefillSlotGuard() {
+              if (gen && slot >= 0) gen->release_slot(slot);
+            }
+          } pslot_guard{&generator_, slot};
           const int admitted_max = std::max(1, std::min(eff_max, generator_.slot_max_new_tokens(slot, eff_max)));
-          prefilling.push_back(PrefillEntry{std::move(job), slot, admitted_max, std::move(pending_lps)});
+          // Construct PrefillEntry fallback string and reserve storage BEFORE moving `job`.
+          PrefillEntry pentry;
+          pentry.slot = slot;
+          pentry.max_new_tokens = admitted_max;
+          prefilling.reserve(prefilling.size() + 1u);
+          pentry.job = std::move(job);
+          pentry.pending_lps = std::move(pending_lps);
+          prefilling.push_back(std::move(pentry));
+          pslot_guard.release();
           continue;
         }
         int32_t first_tok = 0;
@@ -618,20 +681,56 @@ void Scheduler::loop_batched() {
           job->finish();
           remove_active_job(job);
         } else {
-          live.push_back(SlotEntry{std::move(job), slot, first_tok, 1, admitted_max, tracker, std::move(pending_lps),
-                                   std::move(loop_det), slot_loop_events});
+          // Construct SlotEntry fallback strings and reserve `live` BEFORE moving `job` so OOM leaves
+          // `job` intact for the catch handler.
+          SlotEntry entry;
+          entry.slot = slot;
+          entry.last_token = first_tok;
+          entry.generated = 1;
+          entry.max_new_tokens = admitted_max;
+          entry.stop_tracker = tracker;
+          entry.loop_events = slot_loop_events;
+          live.reserve(live.size() + 1u);
+          entry.job = std::move(job);
+          entry.pending_lps = std::move(pending_lps);
+          entry.loop_detector = std::move(loop_det);
+          live.push_back(std::move(entry));
           slot_guard.release();
         }
+      } catch (const std::bad_alloc&) {
+        if (job) {
+          if (admission_fallback_err.empty()) admission_fallback_err = "oom";
+          job->fail(std::move(admission_fallback_err));
+          job->finish();
+          remove_active_job(job);
+        }
       } catch (const std::exception& e) {
-        server_log().error("generator failed: {}: {}", type_name(e), e.what());
-        job->fail("generation failed: " + type_name(e) + ": " + e.what());
-        job->finish();
-        remove_active_job(job);
+        try {
+          server_log().error("generator failed: {}: {}", type_name(e), e.what());
+        } catch (...) {
+        }
+        if (job) {
+          std::string msg;
+          try {
+            msg = "generation failed: " + type_name(e) + ": " + e.what();
+          } catch (...) {
+            msg = admission_fallback_err.empty() ? std::string("oom") : std::move(admission_fallback_err);
+          }
+          job->fail(std::move(msg));
+          job->finish();
+          remove_active_job(job);
+        }
       } catch (...) {
-        server_log().error("generator failed: unknown exception");
-        job->fail("generation failed: unknown exception");
-        job->finish();
-        remove_active_job(job);
+        try {
+          server_log().error("generator failed: unknown exception");
+        } catch (...) {
+        }
+        if (job) {
+          if (admission_fallback_err.empty()) admission_fallback_err = "oom";
+          job->fail(std::move(admission_fallback_err));
+          job->finish();
+          remove_active_job(job);
+        }
       }
     }
 
@@ -667,18 +766,19 @@ void Scheduler::loop_batched() {
         const int prefill_budget = live.empty() ? 0 : kLivePrefillBudget;
         const bool ready = generator_.step_slot_prefill_budget(p.slot, prefill_budget, first_tok, st);
         if (ready) {
-          PrefillEntry done_entry = std::move(p);
-          prefilling.erase(prefilling.begin() + std::ptrdiff_t(best_idx));
-          done_entry.job->set_prefill_stats(st);
-          log_prefill_done(*done_entry.job, done_entry.slot, st);
-          if (done_entry.job->cancelled()) {
-            retire_prefill(done_entry);
+          // Keep `p` intact inside `prefilling[best_idx]` through ALL potentially throwing work so any
+          // exception cleanly retires the exact original slot once without touching sibling entries.
+          p.job->set_prefill_stats(st);
+          log_prefill_done(*p.job, p.slot, st);
+          if (p.job->cancelled()) {
+            retire_prefill(p);
+            prefilling.erase(prefilling.begin() + std::ptrdiff_t(best_idx));
           } else {
-            model::StopChannelTracker tracker(done_entry.job->sampling.stop_channel.enabled()
-                                                  ? done_entry.job->sampling.stop_channel
+            model::StopChannelTracker tracker(p.job->sampling.stop_channel.enabled()
+                                                  ? p.job->sampling.stop_channel
                                                   : stop_channel_);
-            tracker.prime(done_entry.job->prompt_ids);
-            model::LoopDetectorConfig lcfg = done_entry.job->sampling.loop_guard;
+            tracker.prime(p.job->prompt_ids);
+            model::LoopDetectorConfig lcfg = p.job->sampling.loop_guard;
             lcfg.backend_supports_ban = false;
             lcfg.backend_supports_rollback = false;
             model::ExactTokenLoopDetector loop_det(lcfg);
@@ -690,31 +790,77 @@ void Scheduler::loop_batched() {
               if (dec.triggered) {
                 ++slot_loop_events;
                 loop_stopped = dec.should_stop;
-                done_entry.job->record_loop_telemetry(dec.witness, slot_loop_events, loop_det.bans_applied(),
-                                                      loop_det.rollbacks_applied(), loop_stopped);
+                p.job->record_loop_telemetry(dec.witness, slot_loop_events, loop_det.bans_applied(),
+                                             loop_det.rollbacks_applied(), loop_stopped);
               }
             }
-            done_entry.job->push({first_tok}, drain_slot_lps(done_entry.pending_lps, 1));
-            if (tracker.should_stop(first_tok, stop_list_) || loop_stopped || done_entry.max_new_tokens <= 1 ||
-                done_entry.job->cancelled()) {
-              retire_prefill(done_entry);
+            p.job->push({first_tok}, drain_slot_lps(p.pending_lps, 1));
+            if (tracker.should_stop(first_tok, stop_list_) || loop_stopped || p.max_new_tokens <= 1 ||
+                p.job->cancelled()) {
+              retire_prefill(p);
+              prefilling.erase(prefilling.begin() + std::ptrdiff_t(best_idx));
             } else {
-              live.push_back(SlotEntry{std::move(done_entry.job), done_entry.slot, first_tok, 1,
-                                       done_entry.max_new_tokens, tracker, std::move(done_entry.pending_lps),
-                                       std::move(loop_det), slot_loop_events});
-              done_entry.slot = -1;
+              SlotEntry entry;
+              entry.slot = p.slot;
+              entry.last_token = first_tok;
+              entry.generated = 1;
+              entry.max_new_tokens = p.max_new_tokens;
+              entry.stop_tracker = tracker;
+              entry.loop_events = slot_loop_events;
+              live.reserve(live.size() + 1u);
+              // Zero-throw commit: transfer ownership to `live` and erase `best_idx` once.
+              entry.job = std::move(p.job);
+              entry.pending_lps = std::move(p.pending_lps);
+              entry.loop_detector = std::move(loop_det);
+              p.slot = -1;
+              live.push_back(std::move(entry));
+              prefilling.erase(prefilling.begin() + std::ptrdiff_t(best_idx));
             }
           }
         }
+      } catch (const std::bad_alloc&) {
+        p.job->fail(std::move(p.fallback_prefill_err));
+        try {
+          retire_prefill(p);
+        } catch (...) {
+          p.slot = -1;
+          p.job->finish();
+          remove_active_job(p.job);
+        }
+        prefilling.erase(prefilling.begin() + std::ptrdiff_t(best_idx));
       } catch (const std::exception& e) {
-        server_log().error("chunked prefill failed: {}: {}", type_name(e), e.what());
-        p.job->fail("generation failed: " + type_name(e) + ": " + e.what());
-        retire_prefill(p);
+        try {
+          server_log().error("chunked prefill failed: {}: {}", type_name(e), e.what());
+        } catch (...) {
+        }
+        std::string msg;
+        try {
+          msg = "generation failed: " + type_name(e) + ": " + e.what();
+        } catch (...) {
+          msg = std::move(p.fallback_prefill_err);
+        }
+        p.job->fail(std::move(msg));
+        try {
+          retire_prefill(p);
+        } catch (...) {
+          p.slot = -1;
+          p.job->finish();
+          remove_active_job(p.job);
+        }
         prefilling.erase(prefilling.begin() + std::ptrdiff_t(best_idx));
       } catch (...) {
-        server_log().error("chunked prefill failed: unknown exception");
-        p.job->fail("generation failed: unknown exception");
-        retire_prefill(p);
+        try {
+          server_log().error("chunked prefill failed: unknown exception");
+        } catch (...) {
+        }
+        p.job->fail(std::move(p.fallback_prefill_err));
+        try {
+          retire_prefill(p);
+        } catch (...) {
+          p.slot = -1;
+          p.job->finish();
+          remove_active_job(p.job);
+        }
         prefilling.erase(prefilling.begin() + std::ptrdiff_t(best_idx));
       }
     }
@@ -761,13 +907,44 @@ void Scheduler::loop_batched() {
         }
         if (stop_early) break;
       }
-      std::vector<model::BatchSlotStep> inputs(live.size());
-      for (std::size_t i = 0; i < live.size(); ++i) inputs[i] = {live[i].slot, live[i].last_token};
       const bool use_multi = generator_.supports_batched_spec();
+      std::vector<model::BatchSlotStep> inputs;
       std::vector<model::BatchSlotResult> multi_out;
       std::vector<int32_t> next_tokens;
+      std::vector<bool> post_commit_failed;
+      std::vector<SlotEntry> kept;
+      std::vector<int32_t> emit_buf;
+      std::vector<std::vector<model::TokenLogprob>> prepared_lps;
 
+      auto retire_safe = [&](SlotEntry& entry) noexcept {
+        try {
+          retire(entry);
+        } catch (...) {
+          entry.slot = -1;
+          entry.job->finish();
+          remove_active_job(entry.job);
+        }
+      };
+
+      bool step_failed_all = false;
       try {
+        // Reserve ALL round input, output, logprob, and job-delivery buffers BEFORE decode so neither
+        // round preparation nor post-commit delivery of healthy rows can terminate the scheduler on OOM.
+        inputs.resize(live.size());
+        for (std::size_t i = 0; i < live.size(); ++i) inputs[i] = {live[i].slot, live[i].last_token};
+        post_commit_failed.assign(live.size(), false);
+        kept.reserve(live.size());
+        emit_buf.reserve(model::BatchSlotResult::kMaxTokens);
+        prepared_lps.resize(live.size());
+        const std::size_t max_emit = use_multi ? static_cast<std::size_t>(model::BatchSlotResult::kMaxTokens) : 1u;
+        for (std::size_t i = 0; i < live.size(); ++i) {
+          prepared_lps[i].reserve(max_emit);
+          if (live[i].pending_lps) {
+            const std::size_t need_lp = live[i].pending_lps->size() + max_emit;
+            if (live[i].pending_lps->capacity() < need_lp) live[i].pending_lps->reserve(need_lp);
+          }
+          live[i].job->reserve_output(max_emit, max_emit);
+        }
         if (use_multi) {
           multi_out.resize(live.size());
           generator_.step_slots_multi(inputs, multi_out);
@@ -775,39 +952,113 @@ void Scheduler::loop_batched() {
           next_tokens.assign(live.size(), 0);
           generator_.step_slots(inputs, next_tokens);
         }
+      } catch (const model::BatchPostCommitError& e) {
+        try {
+          server_log().error("batched post-commit slot callback failed: {}", e.what());
+        } catch (...) {
+        }
+        std::string detail;
+        try {
+          detail = "generation failed: " + type_name(e) + ": " + e.what();
+        } catch (...) {
+        }
+        for (std::size_t i = 0; i < live.size(); ++i) {
+          const int sid = live[i].slot;
+          if (std::find(e.failed_slots.begin(), e.failed_slots.end(), sid) != e.failed_slots.end()) {
+            post_commit_failed[i] = true;
+            std::string slot_msg;
+            if (!detail.empty()) {
+              try {
+                slot_msg = detail;
+              } catch (...) {
+                slot_msg = std::move(live[i].fallback_post_commit_err);
+              }
+            } else {
+              slot_msg = std::move(live[i].fallback_post_commit_err);
+            }
+            live[i].job->fail(std::move(slot_msg));
+            retire_safe(live[i]);
+          }
+        }
+      } catch (const std::bad_alloc&) {
+        // Strictly zero-allocation OOM retirement using pre-allocated per-slot fallback strings.
+        step_failed_all = true;
+        for (std::size_t i = 0; i < live.size(); ++i) {
+          live[i].job->fail(std::move(live[i].fallback_step_err));
+          retire_safe(live[i]);
+        }
+        live.clear();
       } catch (const std::exception& e) {
-        server_log().error("batched step failed: {}: {}", type_name(e), e.what());
-        const std::string msg = "generation failed: " + type_name(e) + ": " + e.what();
-        for (auto& entry : live) {
-          entry.job->fail(msg);
-          retire(entry);
+        step_failed_all = true;
+        try {
+          server_log().error("batched step failed: {}: {}", type_name(e), e.what());
+        } catch (...) {
+        }
+        std::string detail;
+        try {
+          detail = "generation failed: " + type_name(e) + ": " + e.what();
+        } catch (...) {
+        }
+        for (std::size_t i = 0; i < live.size(); ++i) {
+          std::string slot_msg;
+          if (!detail.empty()) {
+            try {
+              slot_msg = detail;
+            } catch (...) {
+              slot_msg = std::move(live[i].fallback_step_err);
+            }
+          } else {
+            slot_msg = std::move(live[i].fallback_step_err);
+          }
+          live[i].job->fail(std::move(slot_msg));
+          retire_safe(live[i]);
         }
         live.clear();
-        break;
       } catch (...) {
-        server_log().error("batched step failed: unknown exception");
-        for (auto& entry : live) {
-          entry.job->fail("generation failed: unknown exception");
-          retire(entry);
+        step_failed_all = true;
+        try {
+          server_log().error("batched step failed: unknown exception");
+        } catch (...) {
+        }
+        for (std::size_t i = 0; i < live.size(); ++i) {
+          live[i].job->fail(std::move(live[i].fallback_step_err));
+          retire_safe(live[i]);
         }
         live.clear();
-        break;
       }
+      if (step_failed_all) break;
 
-      std::vector<SlotEntry> kept;
-      kept.reserve(live.size());
-      std::vector<int32_t> emit_buf;
-      emit_buf.reserve(model::BatchSlotResult::kMaxTokens);
+      auto drain_slot_lps_into_noexcept = [](const std::shared_ptr<std::vector<model::TokenLogprob>>& q,
+                                             std::size_t count,
+                                             std::vector<model::TokenLogprob>& dst) noexcept {
+        dst.clear();
+        if (!q || q->empty() || count == 0) return;
+        const std::size_t n_take = std::min({count, q->size(), dst.capacity()});
+        for (std::size_t k = 0; k < n_take; ++k) {
+          dst.push_back(std::move((*q)[k]));
+        }
+        if (n_take == q->size()) {
+          q->clear();
+        } else {
+          for (std::size_t k = n_take; k < q->size(); ++k) {
+            (*q)[k - n_take] = std::move((*q)[k]);
+          }
+          q->resize(q->size() - n_take);
+        }
+      };
+
       for (std::size_t i = 0; i < live.size(); ++i) {
+        if (post_commit_failed[i]) continue;
         SlotEntry& e = live[i];
         if (e.job->cancelled()) {
-          retire(e);
+          retire_safe(e);
           continue;
         }
         if (use_multi) {
           const model::BatchSlotResult& res = multi_out[i];
           emit_buf.clear();
           bool done = false;
+          bool loop_failed = false;
           for (int k = 0; k < res.count; ++k) {
             if (e.job->cancelled()) {
               done = true;
@@ -818,13 +1069,19 @@ void Scheduler::loop_batched() {
             ++e.generated;
             bool loop_stopped = false;
             if (e.loop_detector.config().enabled()) {
-              const auto dec =
-                  e.loop_detector.push(tok, model::LoopTokenContext{e.stop_tracker.in_thinking(), false, false});
-              if (dec.triggered) {
-                ++e.loop_events;
-                loop_stopped = dec.should_stop;
-                e.job->record_loop_telemetry(dec.witness, e.loop_events, e.loop_detector.bans_applied(),
-                                             e.loop_detector.rollbacks_applied(), loop_stopped);
+              try {
+                const auto dec =
+                    e.loop_detector.push(tok, model::LoopTokenContext{e.stop_tracker.in_thinking(), false, false});
+                if (dec.triggered) {
+                  ++e.loop_events;
+                  loop_stopped = dec.should_stop;
+                  e.job->record_loop_telemetry(dec.witness, e.loop_events, e.loop_detector.bans_applied(),
+                                               e.loop_detector.rollbacks_applied(), loop_stopped);
+                }
+              } catch (...) {
+                loop_failed = true;
+                done = true;
+                break;
               }
             }
             if (e.stop_tracker.should_stop(tok, stop_list_) || loop_stopped || e.generated >= e.max_new_tokens ||
@@ -834,35 +1091,49 @@ void Scheduler::loop_batched() {
             }
           }
           if (!emit_buf.empty()) {
-            auto lps = drain_slot_lps(e.pending_lps, emit_buf.size());
+            drain_slot_lps_into_noexcept(e.pending_lps, emit_buf.size(), prepared_lps[i]);
             if (e.pending_lps) e.pending_lps->clear();
-            e.job->push(emit_buf, std::move(lps));
+            e.job->push_prepared_noexcept(emit_buf.data(), emit_buf.size(), prepared_lps[i]);
             e.last_token = emit_buf.back();
           }
-          if (done || emit_buf.empty() || e.job->cancelled()) {
-            retire(e);
+          if (loop_failed) {
+            e.job->fail(std::move(e.fallback_step_err));
+            retire_safe(e);
+          } else if (done || emit_buf.empty() || e.job->cancelled()) {
+            retire_safe(e);
           } else {
             kept.push_back(std::move(e));
           }
         } else {
           const int32_t tok = next_tokens[i];
-          e.job->push({tok}, drain_slot_lps(e.pending_lps, 1));
+          emit_buf.clear();
+          emit_buf.push_back(tok);
+          drain_slot_lps_into_noexcept(e.pending_lps, 1u, prepared_lps[i]);
+          e.job->push_prepared_noexcept(emit_buf.data(), 1u, prepared_lps[i]);
           e.last_token = tok;
           ++e.generated;
           bool loop_stopped = false;
+          bool loop_failed = false;
           if (e.loop_detector.config().enabled()) {
-            const auto dec =
-                e.loop_detector.push(tok, model::LoopTokenContext{e.stop_tracker.in_thinking(), false, false});
-            if (dec.triggered) {
-              ++e.loop_events;
-              loop_stopped = dec.should_stop;
-              e.job->record_loop_telemetry(dec.witness, e.loop_events, e.loop_detector.bans_applied(),
-                                           e.loop_detector.rollbacks_applied(), loop_stopped);
+            try {
+              const auto dec =
+                  e.loop_detector.push(tok, model::LoopTokenContext{e.stop_tracker.in_thinking(), false, false});
+              if (dec.triggered) {
+                ++e.loop_events;
+                loop_stopped = dec.should_stop;
+                e.job->record_loop_telemetry(dec.witness, e.loop_events, e.loop_detector.bans_applied(),
+                                             e.loop_detector.rollbacks_applied(), loop_stopped);
+              }
+            } catch (...) {
+              loop_failed = true;
             }
           }
-          if (e.stop_tracker.should_stop(tok, stop_list_) || loop_stopped || e.generated >= e.max_new_tokens ||
-              e.job->cancelled()) {
-            retire(e);
+          if (loop_failed) {
+            e.job->fail(std::move(e.fallback_step_err));
+            retire_safe(e);
+          } else if (e.stop_tracker.should_stop(tok, stop_list_) || loop_stopped || e.generated >= e.max_new_tokens ||
+                     e.job->cancelled()) {
+            retire_safe(e);
           } else {
             kept.push_back(std::move(e));
           }

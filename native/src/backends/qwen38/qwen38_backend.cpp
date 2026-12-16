@@ -57,7 +57,7 @@ ingine::model::BackendCapabilities qwen38_dense_capabilities(const Qwen38Config&
   caps.supports_logit_capture = true;
   caps.supports_mtp = false;
   caps.supported_gears = {"dense"};
-  caps.supported_kv_cache_modes = {"dense_bf16", "thermal_q4"};
+  caps.supported_kv_cache_modes = {"dense_bf16", "dense_fp8", "thermal_q4"};
   if (config.weight_precision == Qwen38WeightPrecision::MixedFp8Nvfp4) {
     caps.supported_quant_layouts = {"mixed_fp8_nvfp4_w4a16"};
   } else {
@@ -77,11 +77,17 @@ ingine::model::BackendStateIdentity make_qwen38_state_identity(const Qwen38Manif
                                                               std::string_view cache_namespace) {
   validate_qwen38_runtime_options(manifest.config, options);
   const auto caps = qwen38_dense_capabilities(manifest.config, options.max_batch);
-  validate_qwen38_profile_selection(caps, kv_cache_mode, gear);
+  const std::string eff_kv_mode =
+      (options.kv_fp8 && kv_cache_mode == "dense_bf16") ? std::string("dense_fp8") : std::string(kv_cache_mode);
+  validate_qwen38_profile_selection(caps, eff_kv_mode, gear);
+  if ((eff_kv_mode == "dense_fp8" || options.kv_fp8) && !options.qsa_sidecar.empty()) {
+    throw std::invalid_argument("qwen38-dense --kv-fp8 cannot yet be combined with --qsa-sidecar");
+  }
 
   const auto live_cfg_fp = qwen38_config_fingerprint(manifest.config);
   const std::string live_cfg_hex = qwen38_config_fingerprint_hex(manifest.config);
-  const bool is_thermal = (kv_cache_mode == "thermal_q4");
+  const bool is_thermal = (eff_kv_mode == "thermal_q4");
+  const bool is_kv_fp8 = options.kv_fp8 || (eff_kv_mode == "dense_fp8");
 
   ingine::model::BackendStateIdentity id;
   id.family = ingine::model::ModelFamily::Qwen3_5;
@@ -91,16 +97,19 @@ ingine::model::BackendStateIdentity make_qwen38_state_identity(const Qwen38Manif
     id.checkpoint.verification_level = ingine::model::VerificationLevel::Unverified;
     id.checkpoint.shard_digests_verified = false;
   }
-  id.state_layout_id = is_thermal ? "qwen3_5_gdn_thermal_q4_v2" : "qwen3_5_gdn_kv_v1";
+  id.state_layout_id = is_thermal ? (is_kv_fp8 ? "qwen3_5_gdn_thermal_q4_kvfp8_v2" : "qwen3_5_gdn_thermal_q4_v2")
+                                  : (is_kv_fp8 ? "qwen3_5_gdn_kv_fp8_v1" : "qwen3_5_gdn_kv_v1");
   id.act_dtype = ingine::model::ActivationDtype::Bf16;
-  id.numeric_abi = manifest.config.weight_precision == Qwen38WeightPrecision::MixedFp8Nvfp4
-                       ? (is_thermal ? "act=bf16;attn=fp8_e4m3_cal;mlp=nvfp4_w4a16;gdn=f32;kv=thermal_q4_h256"
-                                     : "act=bf16;attn=fp8_e4m3_cal;mlp=nvfp4_w4a16;gdn=f32;kv=bf16")
-                       : (is_thermal ? "act=bf16;attn=bf16;mlp=bf16;gdn=f32;kv=thermal_q4_h256"
-                                     : "act=bf16;attn=bf16;mlp=bf16;gdn=f32;kv=bf16");
+  const std::string kv_abi = is_thermal ? (is_kv_fp8 ? "kv=thermal_q4_h256_actfp8" : "kv=thermal_q4_h256")
+                                        : (is_kv_fp8 ? "kv=fp8_e4m3" : "kv=bf16");
+  id.numeric_abi = (manifest.config.weight_precision == Qwen38WeightPrecision::MixedFp8Nvfp4
+                        ? "act=bf16;attn=fp8_e4m3_cal;mlp=nvfp4_w4a16;gdn=f32;"
+                        : "act=bf16;attn=bf16;mlp=bf16;gdn=f32;") +
+                   kv_abi;
   id.weight_precision = to_string(manifest.config.weight_precision);
-  id.kv_format = is_thermal ? "gdn_f32_conv_f32_thermal_q4_h256" : "gdn_f32_conv_bf16_kv_bf16";
-  id.kv_cache_mode = std::string(kv_cache_mode);
+  id.kv_format = is_thermal ? (is_kv_fp8 ? "gdn_f32_conv_f32_thermal_q4_h256_kv_fp8" : "gdn_f32_conv_f32_thermal_q4_h256")
+                            : (is_kv_fp8 ? "gdn_f32_conv_bf16_kv_fp8" : "gdn_f32_conv_bf16_kv_bf16");
+  id.kv_cache_mode = eff_kv_mode;
   id.gear = std::string(gear);
   id.max_ctx = options.max_ctx;
   id.prefill_chunk = options.prefill_chunk;
@@ -121,17 +130,22 @@ ingine::model::WorkerProfile make_qwen38_worker_profile(const Qwen38Manifest& ma
                                                         const ingine::model::RuntimeOptions& options,
                                                         std::string_view kv_cache_mode, std::string_view gear) {
   validate_qwen38_runtime_options(manifest.config, options);
+  const std::string eff_kv_mode =
+      (options.kv_fp8 && kv_cache_mode == "dense_bf16") ? std::string("dense_fp8") : std::string(kv_cache_mode);
+  if ((eff_kv_mode == "dense_fp8" || options.kv_fp8) && !options.qsa_sidecar.empty()) {
+    throw std::invalid_argument("qwen38-dense --kv-fp8 cannot yet be combined with --qsa-sidecar");
+  }
   ingine::model::WorkerProfile prof;
   prof.family = ingine::model::ModelFamily::Qwen3_5;
   prof.model_id = manifest.checkpoint.model_id;
   prof.gear = std::string(gear);
-  prof.kv_cache_mode = std::string(kv_cache_mode);
+  prof.kv_cache_mode = eff_kv_mode;
   prof.tokenizer_format = "qwen2_bpe_nfc";
   prof.chat_template_family = "qwen3_5_chatml_xml";
   prof.max_ctx = options.max_ctx;
   prof.max_batch = options.max_batch;
   prof.capabilities = qwen38_dense_capabilities(manifest.config, options.max_batch);
-  validate_qwen38_profile_selection(prof.capabilities, kv_cache_mode, gear);
+  validate_qwen38_profile_selection(prof.capabilities, eff_kv_mode, gear);
   if (!manifest.media_token_ids.empty()) {
     prof.capabilities.media_token_ids.insert(prof.capabilities.media_token_ids.end(),
                                              manifest.media_token_ids.begin(), manifest.media_token_ids.end());
@@ -140,7 +154,7 @@ ingine::model::WorkerProfile make_qwen38_worker_profile(const Qwen38Manifest& ma
         std::unique(prof.capabilities.media_token_ids.begin(), prof.capabilities.media_token_ids.end()),
         prof.capabilities.media_token_ids.end());
   }
-  prof.state_identity = make_qwen38_state_identity(manifest, options, kv_cache_mode, gear);
+  prof.state_identity = make_qwen38_state_identity(manifest, options, eff_kv_mode, gear);
   return prof;
 }
 
@@ -178,8 +192,11 @@ void validate_qwen38_runtime_options(const Qwen38Config& config, const ingine::m
   if (!options.elastic_nvme_spill_file.empty()) {
     throw std::invalid_argument("qwen38-dense does not yet support --nvme-spill-file");
   }
-  if (options.kv_fp8) {
-    throw std::invalid_argument("qwen38-dense does not yet support kv_fp8");
+  if (options.kv_fp4v) {
+    throw std::invalid_argument("qwen38-dense does not yet support kv_fp4v");
+  }
+  if (options.kv_fp8 && !options.qsa_sidecar.empty()) {
+    throw std::invalid_argument("qwen38-dense does not yet support combining --kv-fp8 with --qsa-sidecar");
   }
   if (options.kv_paged && options.kv_vram_mb <= 0) {
     throw std::invalid_argument("qwen38-dense requires contiguous or Thermal KV slots (kv_paged unsupported)");
@@ -272,8 +289,12 @@ Qwen38RuntimeDispatchPlan resolve_qwen38_runtime_options(const ingine::model::Ru
   plan.prefix_cache = normalized.prefix_cache;
   plan.park_mb = normalized.park_mb;
   plan.park_host_mb = normalized.park_host_mb;
+  plan.kv_fp8 = normalized.kv_fp8;
   plan.thermal_enabled = qwen38_should_enable_thermal(config, normalized);
-  plan.kv_cache_mode = plan.thermal_enabled ? "thermal_q4" : "dense_bf16";
+  const bool explicit_thermal_window = normalized.kv_q4 || normalized.elastic_vram_max_tokens > 0 ||
+                                       normalized.elastic_vram_target_tokens > 0 || normalized.kv_vram_mb > 0;
+  plan.auto_size_dense_window = plan.thermal_enabled && !explicit_thermal_window;
+  plan.kv_cache_mode = plan.thermal_enabled ? "thermal_q4" : (plan.kv_fp8 ? "dense_fp8" : "dense_bf16");
   plan.qsa_sidecar = normalized.qsa_sidecar;
   plan.qsa_top_k = normalized.qsa_top_k;
   plan.qsa_block_size = normalized.qsa_block_size;
@@ -292,12 +313,15 @@ Qwen38RuntimeDispatchPlan resolve_qwen38_runtime_options(const ingine::model::Ru
   if (plan.thermal_enabled) {
     int vram_max = normalized.elastic_vram_max_tokens;
     if (vram_max <= 0 && normalized.kv_vram_mb > 0) {
+      const std::uint64_t kv_elem_bytes = normalized.kv_fp8 ? 1ull : 2ull;
       const std::uint64_t bytes_per_tok =
           static_cast<std::uint64_t>(std::max(1, config.num_full_layers)) * 2ull *
-          static_cast<std::uint64_t>(std::max(1, config.full_kv_proj_out_dim())) * 2ull;
+          static_cast<std::uint64_t>(std::max(1, config.full_kv_proj_out_dim())) * kv_elem_bytes;
       const std::uint64_t budget_bytes = static_cast<std::uint64_t>(normalized.kv_vram_mb) << 20;
       const std::uint64_t toks = budget_bytes / std::max<std::uint64_t>(1ull, bytes_per_tok);
-      vram_max = static_cast<int>(std::clamp<std::uint64_t>(toks, 1024ull, static_cast<std::uint64_t>(plan.max_ctx)));
+      const std::uint64_t hi_ctx = static_cast<std::uint64_t>(plan.max_ctx);
+      const std::uint64_t lo_ctx = std::min<std::uint64_t>(1024ull, hi_ctx);
+      vram_max = static_cast<int>(std::clamp<std::uint64_t>(toks, lo_ctx, hi_ctx));
     }
     if (vram_max <= 0) {
       vram_max = std::min(kQwen38DefaultThermalVramMax, plan.max_ctx);

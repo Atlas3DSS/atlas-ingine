@@ -866,7 +866,9 @@ __global__ void qsa_indexed_decode_hd256_kernel(const float* __restrict__ q_row,
 #pragma unroll
   for (int g = 0; g < G_PER_WARP; ++g) {
     qsa_load_f32x8(q_row + static_cast<std::size_t>(h_base + g) * kHd + d0, q_reg[g]);
-    m_blk[g] = -1e38f;
+#pragma unroll
+    for (int j = 0; j < 8; ++j) q_reg[g][j] *= scale;
+    m_blk[g] = -INFINITY;
     l_blk[g] = 0.0f;
 #pragma unroll
     for (int j = 0; j < 8; ++j) o_blk[g][j] = 0.0f;
@@ -890,10 +892,10 @@ __global__ void qsa_indexed_decode_hd256_kernel(const float* __restrict__ q_row,
         float dot = 0.0f;
 #pragma unroll
         for (int j = 0; j < 8; ++j) dot = fmaf(q_reg[g][j], kf[j], dot);
-        const float score = qsa_warp_sum(dot) * scale;
-        const float m_new = fmaxf(m_blk[g], score);
-        const float alpha = first_tok ? 0.0f : expf(m_blk[g] - m_new);
-        const float p = expf(score - m_new);
+        const float score = qsa_warp_sum(dot);
+        const float m_new = first_tok ? score : ((isnan(m_blk[g]) || isnan(score)) ? NAN : fmaxf(m_blk[g], score));
+        const float alpha = first_tok ? 0.0f : ((m_blk[g] == m_new) ? 1.0f : expf(m_blk[g] - m_new));
+        const float p = (score == m_new) ? 1.0f : expf(score - m_new);
         l_blk[g] = fmaf(l_blk[g], alpha, p);
 #pragma unroll
         for (int j = 0; j < 8; ++j) {
@@ -910,7 +912,7 @@ __global__ void qsa_indexed_decode_hd256_kernel(const float* __restrict__ q_row,
     for (int g = 0; g < G_PER_WARP; ++g) {
       const std::size_t h_off = static_cast<std::size_t>(h_base + g) * kHd + d0;
       float out_v[8];
-      const float inv_l = (l_blk[g] > 0.0f) ? (1.0f / l_blk[g]) : 0.0f;
+      const float inv_l = isnan(l_blk[g]) ? NAN : ((l_blk[g] > 0.0f) ? (1.0f / l_blk[g]) : 0.0f);
       if (gate_row != nullptr) {
         float gate_v[8];
         qsa_load_f32x8(gate_row + h_off, gate_v);
@@ -972,7 +974,7 @@ __global__ void qsa_indexed_decode_generic_kernel(const float* __restrict__ q_ro
   for (int d = threadIdx.x; d < head_dim; d += blockDim.x) sm[d] = 0.0f;
   __syncthreads();
 
-  float m_acc = -1e38f;
+  float m_acc = -INFINITY;
   float l_acc = 0.0f;
   bool first_tok = true;
 
@@ -984,12 +986,12 @@ __global__ void qsa_indexed_decode_generic_kernel(const float* __restrict__ q_ro
       const std::size_t row_off = static_cast<std::size_t>(t) * kv_stride + kvh_off;
       float dot_local = 0.0f;
       for (int d = threadIdx.x; d < head_dim; d += blockDim.x) {
-        dot_local = fmaf(qh[d], qsa_bf16_bits_to_f32(k_cache[row_off + d]), dot_local);
+        dot_local = fmaf(qh[d] * scale, qsa_bf16_bits_to_f32(k_cache[row_off + d]), dot_local);
       }
-      const float score = qsa_block_sum_128(dot_local) * scale;
-      const float m_new = fmaxf(m_acc, score);
-      const float alpha = first_tok ? 0.0f : expf(m_acc - m_new);
-      const float p = expf(score - m_new);
+      const float score = qsa_block_sum_128(dot_local);
+      const float m_new = first_tok ? score : ((isnan(m_acc) || isnan(score)) ? NAN : fmaxf(m_acc, score));
+      const float alpha = first_tok ? 0.0f : ((m_acc == m_new) ? 1.0f : expf(m_acc - m_new));
+      const float p = (score == m_new) ? 1.0f : expf(score - m_new);
       for (int d = threadIdx.x; d < head_dim; d += blockDim.x) {
         const float vv = qsa_bf16_bits_to_f32(v_cache[row_off + d]);
         sm[d] = fmaf(p, vv, sm[d] * alpha);
@@ -1003,7 +1005,7 @@ __global__ void qsa_indexed_decode_generic_kernel(const float* __restrict__ q_ro
 
   if (num_splits == 1) {
     const std::size_t h_off = static_cast<std::size_t>(h) * static_cast<std::size_t>(head_dim);
-    const float inv_l = (l_acc > 0.0f) ? (1.0f / l_acc) : 0.0f;
+    const float inv_l = isnan(l_acc) ? NAN : ((l_acc > 0.0f) ? (1.0f / l_acc) : 0.0f);
     for (int d = threadIdx.x; d < head_dim; d += blockDim.x) {
       float v = sm[d] * inv_l;
       if (gate_row != nullptr) {
@@ -1035,15 +1037,20 @@ __global__ void qsa_indexed_decode_combine_kernel(const float* __restrict__ spli
   const int part_stride = (head_dim + 5) & ~3;
   const float* base = split_scratch + static_cast<std::size_t>(h) * static_cast<std::size_t>(num_splits) *
                                           static_cast<std::size_t>(part_stride);
-  float m_acc = -1e38f;
+  float m_acc = -INFINITY;
   float l_acc = 0.0f;
   float o_acc = 0.0f;
+  bool has_nan = false;
 
   for (int s = 0; s < num_splits; ++s) {
     const float* p = base + static_cast<std::size_t>(s) * static_cast<std::size_t>(part_stride);
     const float l_s = p[head_dim + 1];
-    if (l_s <= 0.0f) continue;
     const float m_s = p[head_dim];
+    if (isnan(l_s) || (l_s != 0.0f && isnan(m_s))) {
+      has_nan = true;
+      continue;
+    }
+    if (l_s <= 0.0f) continue;
     const float o_s = p[d];
     if (l_acc <= 0.0f) {
       m_acc = m_s;
@@ -1051,8 +1058,8 @@ __global__ void qsa_indexed_decode_combine_kernel(const float* __restrict__ spli
       o_acc = o_s;
     } else {
       const float m_new = fmaxf(m_acc, m_s);
-      const float alpha = expf(m_acc - m_new);
-      const float beta = expf(m_s - m_new);
+      const float alpha = (m_acc == m_new) ? 1.0f : expf(m_acc - m_new);
+      const float beta = (m_s == m_new) ? 1.0f : expf(m_s - m_new);
       l_acc = fmaf(l_s, beta, l_acc * alpha);
       o_acc = fmaf(o_s, beta, o_acc * alpha);
       m_acc = m_new;
@@ -1060,7 +1067,7 @@ __global__ void qsa_indexed_decode_combine_kernel(const float* __restrict__ spli
   }
 
   const std::size_t off = static_cast<std::size_t>(h) * static_cast<std::size_t>(head_dim) + d;
-  float out_v = (l_acc > 0.0f) ? (o_acc / l_acc) : 0.0f;
+  float out_v = (has_nan || isnan(l_acc)) ? NAN : ((l_acc > 0.0f) ? (o_acc / l_acc) : 0.0f);
   if (gate_row != nullptr) {
     const float gv = 1.0f / (1.0f + expf(-gate_row[off]));
     out_v *= gv;
@@ -1279,6 +1286,32 @@ void QsaLayerStateGpu::reset(cudaStream_t stream) {
                                  stream));
   QSA_CUDA_CHECK(cudaMemsetAsync(selected_count_, 0, sizeof(std::int32_t), stream));
   QSA_CUDA_CHECK(cudaMemsetAsync(select_scratch_, 0, kQsaRadixScratchU32 * sizeof(std::uint32_t), stream));
+}
+
+void QsaLayerStateGpu::reset_device_noexcept(cudaStream_t stream) noexcept {
+  if (k_tail_normed_ && cudaMemsetAsync(k_tail_normed_, 0,
+                                        static_cast<std::size_t>(block_size_) * head_dim_ * sizeof(float),
+                                        stream) != cudaSuccess) {
+    (void)cudaGetLastError();
+  }
+  if (selected_count_ && cudaMemsetAsync(selected_count_, 0, sizeof(std::int32_t), stream) != cudaSuccess) {
+    (void)cudaGetLastError();
+  }
+  if (select_scratch_ &&
+      cudaMemsetAsync(select_scratch_, 0, kQsaRadixScratchU32 * sizeof(std::uint32_t), stream) != cudaSuccess) {
+    (void)cudaGetLastError();
+  }
+}
+
+cudaError_t QsaLayerStateGpu::enqueue_save_tail_to_host_checked(float* dst_host, std::size_t dst_floats,
+                                                                cudaStream_t stream) const noexcept {
+  const std::size_t need = tail_floats();
+  if (need == 0) return cudaSuccess;
+  if (!dst_host || dst_floats < need) return cudaErrorInvalidValue;
+  const cudaError_t err =
+      cudaMemcpyAsync(dst_host, k_tail_normed_, need * sizeof(float), cudaMemcpyDeviceToHost, stream);
+  if (err != cudaSuccess) (void)cudaGetLastError();
+  return err;
 }
 
 std::vector<float> QsaLayerStateGpu::save_tail_to_host(cudaStream_t stream) const {

@@ -122,6 +122,8 @@ class Qwen38CheckpointIndex {
   // Returns the oldest evicted checkpoint length if capacity was exceeded, else std::nullopt.
   std::optional<std::size_t> record_checkpoint(std::size_t token_count);
   std::vector<std::size_t> prune_above(std::size_t max_len);
+  std::optional<std::size_t> evict_oldest_checkpoint();
+  bool evict_checkpoint_len(std::size_t token_count) noexcept;
   std::vector<std::size_t> evict_all_checkpoints();
 
   [[nodiscard]] std::size_t restorable_prefix_len(std::size_t max_prefix_len) const noexcept;

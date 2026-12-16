@@ -93,15 +93,18 @@ class Job {
   void set_qsa_widen_trace(QsaWidenAuditTrace trace);
   void record_loop_telemetry(const model::LoopWitness& witness, int events, int bans, int rollbacks,
                              bool stopped_by_loop);
+  void reserve_output(std::size_t extra_tokens, std::size_t extra_logprobs);
   void push(const std::vector<int32_t>& tokens, std::vector<model::TokenLogprob> logprobs = {});
+  void push_prepared_noexcept(const int32_t* tokens, std::size_t n_tokens,
+                              std::vector<model::TokenLogprob>& logprobs) noexcept;
   void fail(std::string message);
   void finish();
 
   std::atomic<bool> cancel_{false};
   mutable std::mutex mutex_;
   mutable std::condition_variable cv_;
-  std::deque<int32_t> tokens_;
-  std::deque<model::TokenLogprob> logprobs_;
+  std::vector<int32_t> tokens_;
+  std::vector<model::TokenLogprob> logprobs_;
   std::optional<std::string> failure_;
   bool end_ = false;
   bool finished_ = false;  // monotonic: remains true even after take() consumes end_

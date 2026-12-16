@@ -590,7 +590,7 @@ int main(int argc, char** argv) {
       "                 --vram-max-tokens/--vram-target-tokens/--ram-q4-cap-gib unless --strict-dense)\n"
       "                 --dense-fp8 (auto-enabled on NVFP4; rejected on BF16) --prefill-chunk\n"
       "                 --max-batch 1..32 --park-mb --park-host-mb --no-prefix-cache --platos-key\n"
-      "    unsupported: --spec --dflash2-dir --kv-fp8 --kv-paged (without --kv-vram-mb) --nvme-spill-file\n"
+      "    unsupported: --spec --dflash2-dir --kv-fp4v --kv-paged (without --kv-vram-mb) --nvme-spill-file\n"
       "                 --kv-cache-mode last_full --offload-vram-mb --atlas-6g --max-kv-tokens\n"
       "                 --loop-passes --loopcd --loop-bf16 --attn-requant --expert-swaps\n"
       "                 --enable-paged-experts --ablation --persona-spec --refusal-map\n"
@@ -1140,8 +1140,11 @@ int main(int argc, char** argv) {
               "qwen38-dense does not support neural --spec without --ngram-draft (pass --ngram-draft auto|on)");
         }
         if (max_batch < 1 || max_batch > 32) throw std::invalid_argument("qwen38-dense requires --max-batch in [1, 32]");
-        if (kv_fp8 || (kv_paged && kv_vram_mb <= 0)) {
-          throw std::invalid_argument("qwen38-dense does not support Inkling --kv-fp8/--kv-paged options");
+        if (kv_fp4v || (kv_paged && kv_vram_mb <= 0)) {
+          throw std::invalid_argument("qwen38-dense does not support Inkling --kv-fp4v/--kv-paged options");
+        }
+        if (kv_fp8 && !qsa_sidecar.empty()) {
+          throw std::invalid_argument("qwen38-dense --kv-fp8 cannot yet be combined with --qsa-sidecar");
         }
         if (park_mb < -1 || park_host_mb < 0) {
           throw std::invalid_argument("qwen38-dense requires --park-mb >= -1 and --park-host-mb >= 0");

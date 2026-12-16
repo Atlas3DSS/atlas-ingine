@@ -280,7 +280,11 @@ void test_synthetic_manifest() {
   for (const auto& mutator : std::vector<std::function<void(ingine::model::RuntimeOptions&)>>{
            [](auto& o) { o.park_mb = -2; },
            [](auto& o) { o.park_host_mb = -1; },
-           [](auto& o) { o.kv_fp8 = true; },
+           [](auto& o) { o.kv_fp4v = true; },
+           [](auto& o) {
+             o.kv_fp8 = true;
+             o.qsa_sidecar = "/tmp/qsa.bin";
+           },
            [](auto& o) {
              o.strict_dense = true;
              o.kv_q4 = true;
@@ -305,6 +309,15 @@ void test_synthetic_manifest() {
     CHECK(caps.supports_tiered_residency);
     CHECK(std::find(caps.supported_kv_cache_modes.begin(), caps.supported_kv_cache_modes.end(), "thermal_q4") !=
           caps.supported_kv_cache_modes.end());
+    CHECK(std::find(caps.supported_kv_cache_modes.begin(), caps.supported_kv_cache_modes.end(), "dense_fp8") !=
+          caps.supported_kv_cache_modes.end());
+    ingine::model::RuntimeOptions fp8_kv = bf16_opts;
+    fp8_kv.kv_fp8 = true;
+    validate_qwen38_runtime_options(m_self.config, fp8_kv);
+    const auto id_bf16 = make_qwen38_state_identity(m_self, bf16_opts, "dense_bf16");
+    const auto id_fp8 = make_qwen38_state_identity(m_self, fp8_kv, "dense_fp8");
+    CHECK(id_bf16.numeric_abi != id_fp8.numeric_abi);
+    CHECK(id_bf16.kv_format != id_fp8.kv_format);
   }
 
   // External expected-vs-consumed pinning: ONLY inspect_pinned() unlocks reuse!
