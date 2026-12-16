@@ -782,6 +782,7 @@ ChatRequest parse_request(const Json& body, const text::ChatFormat& fmt, int max
   }
   // Token-level JSON / JSON-Schema FSM masker (nullptr for default/text -> zero overhead).
   if (parsed_rf.spec.mode != text::JsonFormatMode::None) {
+    req.json_format_spec = parsed_rf.spec;
     try {
       req.sampling.logit_masker = fmt.make_json_masker(parsed_rf.spec, prompt.prefill_ids);
     } catch (const std::invalid_argument& e) {
@@ -841,6 +842,7 @@ ChatRequest parse_request(const Json& body, const text::ChatFormat& fmt, int max
   req.forbid_thinking = !thinking_enabled;
   req.sampling.stop_channel = fmt.stop_channel_config();
   req.qsa_widen = parse_qsa_widen_request(body);
+  req.lfg_bestfit = parse_lfg_bestfit_request(body);
   parse_request_policy_overrides(body, req);
   req.tool_history = extract_tool_history(effective_messages);
   return req;
@@ -912,6 +914,146 @@ std::optional<QsaWidenRequestConfig> parse_qsa_widen_request(const Json& body) {
   }
   if (cfg.verifiable && cfg.verifier_mode == QsaWidenVerifierMode::None) {
     throw BadRequest("'qsa_widen.verifier' is required when 'qsa_widen.verifiable' is true", "qsa_widen.verifier");
+  }
+  return cfg;
+}
+
+std::optional<LfgBestFitRequestConfig> parse_lfg_bestfit_request(const Json& body) {
+  const auto it = body.find("lfg_bestfit");
+  if (it == body.end() || it->is_null()) return std::nullopt;
+  if (it->is_boolean()) {
+    LfgBestFitRequestConfig cfg;
+    cfg.enabled = it->get<bool>();
+    return cfg;
+  }
+  if (!it->is_object()) {
+    throw BadRequest("'lfg_bestfit' must be a boolean or JSON object", "lfg_bestfit");
+  }
+
+  // First pass: fail-closed check against Brine Pool NOGOOD-LFG-01..07, SSRF keys, shared RMSNorm, and unknown keys.
+  for (const auto& [k, _] : it->items()) {
+    if (const auto ng = match_lfg_brined_nogood_key(k); ng.has_value()) {
+      throw BadRequest("lfg_bestfit rejected brined nogood '" + k + "' (" + std::string(ng->nogood_id) + "): " +
+                           std::string(ng->rule),
+                       "lfg_bestfit.nogood." + std::string(ng->nogood_id));
+    }
+    if (k == "shared_rmsnorm" || k == "mutate_shared_rmsnorm") {
+      throw BadRequest("lfg_bestfit enforces separate RMSNorm slot isolation; '" + k + "' is forbidden",
+                       "lfg_bestfit." + k);
+    }
+    if (k == "critic_url" || k == "escalate_url" || k == "critic_api_key" || k == "escalate_api_key") {
+      throw BadRequest("lfg_bestfit endpoints and credentials must be configured server-side via CLI, not per-request JSON",
+                       "lfg_bestfit." + k);
+    }
+    if (k != "enabled" && k != "max_retries" && k != "snark_kill" && k != "sparse_poke" && k != "verifier" &&
+        k != "critic_threshold" && k != "separate_rmsnorm_slot") {
+      throw BadRequest("unknown 'lfg_bestfit' field '" + k + "'", "lfg_bestfit." + k);
+    }
+  }
+
+  LfgBestFitRequestConfig cfg;
+  if (const auto eit = it->find("enabled"); eit != it->end() && !eit->is_null()) {
+    if (!eit->is_boolean()) throw BadRequest("'lfg_bestfit.enabled' must be a boolean", "lfg_bestfit.enabled");
+    cfg.enabled = eit->get<bool>();
+  }
+  if (const auto rit = it->find("separate_rmsnorm_slot"); rit != it->end() && !rit->is_null()) {
+    if (!rit->is_boolean()) {
+      throw BadRequest("'lfg_bestfit.separate_rmsnorm_slot' must be a boolean", "lfg_bestfit.separate_rmsnorm_slot");
+    }
+    if (!rit->get<bool>()) {
+      throw BadRequest(
+          "'lfg_bestfit.separate_rmsnorm_slot' cannot be false (separate RMSNorm slot isolation is mandatory)",
+          "lfg_bestfit.separate_rmsnorm_slot");
+    }
+  }
+  if (const auto mrit = it->find("max_retries"); mrit != it->end() && !mrit->is_null()) {
+    if (mrit->is_boolean() || !mrit->is_number_integer()) {
+      throw BadRequest("'lfg_bestfit.max_retries' must be an integer in [0, " + std::to_string(kLfgMaxRetriesCeiling) +
+                           "]",
+                       "lfg_bestfit.max_retries");
+    }
+    const std::int64_t v = mrit->is_number_unsigned()
+                               ? static_cast<std::int64_t>(std::min<std::uint64_t>(
+                                     mrit->get<std::uint64_t>(), static_cast<std::uint64_t>(kLfgMaxRetriesCeiling + 1)))
+                               : mrit->get<std::int64_t>();
+    if (v < 0 || v > kLfgMaxRetriesCeiling) {
+      throw BadRequest("'lfg_bestfit.max_retries' must be in [0, " + std::to_string(kLfgMaxRetriesCeiling) + "]",
+                       "lfg_bestfit.max_retries");
+    }
+    cfg.max_retries = static_cast<int>(v);
+  }
+  if (const auto skit = it->find("snark_kill"); skit != it->end() && !skit->is_null()) {
+    if (!skit->is_boolean()) {
+      throw BadRequest("'lfg_bestfit.snark_kill' must be a boolean", "lfg_bestfit.snark_kill");
+    }
+    cfg.snark_kill = skit->get<bool>();
+  }
+  if (const auto spit = it->find("sparse_poke"); spit != it->end() && !spit->is_null()) {
+    if (!spit->is_string()) {
+      throw BadRequest("'lfg_bestfit.sparse_poke' must be one of 't1_t4', 't1', 't4', or 'off'",
+                       "lfg_bestfit.sparse_poke");
+    }
+    try {
+      cfg.sparse_poke = parse_lfg_sparse_poke_mode(spit->get_ref<const std::string&>());
+    } catch (const std::invalid_argument& e) {
+      throw BadRequest(e.what(), "lfg_bestfit.sparse_poke");
+    }
+  }
+  if (const auto ctit = it->find("critic_threshold"); ctit != it->end() && !ctit->is_null()) {
+    if (ctit->is_boolean() || !ctit->is_number()) {
+      throw BadRequest("'lfg_bestfit.critic_threshold' must be a finite number in [0.0, 1.0]",
+                       "lfg_bestfit.critic_threshold");
+    }
+    const double v = ctit->get<double>();
+    if (!std::isfinite(v) || v < 0.0 || v > 1.0) {
+      throw BadRequest("'lfg_bestfit.critic_threshold' must be in [0.0, 1.0]", "lfg_bestfit.critic_threshold");
+    }
+    cfg.critic_threshold = v;
+  }
+  if (const auto vit = it->find("verifier"); vit != it->end() && !vit->is_null()) {
+    if (!vit->is_object()) {
+      throw BadRequest("'lfg_bestfit.verifier' must be a JSON object", "lfg_bestfit.verifier");
+    }
+    for (const auto& [vk, _] : vit->items()) {
+      if (vk != "mode" && vk != "expected") {
+        throw BadRequest("unknown 'lfg_bestfit.verifier' field '" + vk + "'", "lfg_bestfit.verifier." + vk);
+      }
+    }
+    const auto mit = vit->find("mode");
+    if (mit == vit->end() || !mit->is_string()) {
+      throw BadRequest("'lfg_bestfit.verifier.mode' must be a string", "lfg_bestfit.verifier.mode");
+    }
+    try {
+      cfg.verifier_mode = parse_lfg_verifier_mode(mit->get_ref<const std::string&>());
+    } catch (const std::invalid_argument& e) {
+      throw BadRequest(e.what(), "lfg_bestfit.verifier.mode");
+    }
+    cfg.verifier_explicit = true;
+    const auto exp_it = vit->find("expected");
+    if (cfg.verifier_mode == LfgVerifierMode::Contains) {
+      if (exp_it == vit->end() || !exp_it->is_string() || exp_it->get_ref<const std::string&>().empty()) {
+        throw BadRequest("'lfg_bestfit.verifier.expected' must be a non-empty string for mode 'contains'",
+                         "lfg_bestfit.verifier.expected");
+      }
+      cfg.expected = exp_it->get<std::string>();
+    } else if (cfg.verifier_mode == LfgVerifierMode::ExactMatch) {
+      if (exp_it == vit->end() || !exp_it->is_string()) {
+        throw BadRequest("'lfg_bestfit.verifier.expected' must be a string for mode 'exact_match'",
+                         "lfg_bestfit.verifier.expected");
+      }
+      cfg.expected = exp_it->get<std::string>();
+    } else if (cfg.verifier_mode == LfgVerifierMode::LedgerConsistent) {
+      if (exp_it != vit->end() && !exp_it->is_null()) {
+        if (!exp_it->is_string()) {
+          throw BadRequest("'lfg_bestfit.verifier.expected' must be a string", "lfg_bestfit.verifier.expected");
+        }
+        cfg.expected = exp_it->get<std::string>();
+      }
+    } else if (exp_it != vit->end() && !exp_it->is_null()) {
+      throw BadRequest("'lfg_bestfit.verifier.expected' is not supported for mode '" +
+                           std::string(to_string(cfg.verifier_mode)) + "'",
+                       "lfg_bestfit.verifier.expected");
+    }
   }
   return cfg;
 }
