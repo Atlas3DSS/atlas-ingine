@@ -3,10 +3,10 @@
 #pragma once
 
 #include "core/arena.h"
+#include "core/device.h"
+#include "core/gpu_compat.h"
 #include "core/host_memory.h"
 #include "core/lru_index.h"
-
-#include <cuda_runtime.h>
 
 #include <cstddef>
 #include <cstdint>

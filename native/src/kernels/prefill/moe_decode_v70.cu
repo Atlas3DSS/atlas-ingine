@@ -11,12 +11,12 @@
 // wgemm's: up rounds gate and up to the activation type and stores the SwiGLU, down stores the pair's row.
 #include "kernels/prefill/common.cuh"
 #include "kernels/prefill/prefill.h"
-
-#include <cuda_fp16.h>
+#include "core/gpu_compat.h"
 
 #include <cstdlib>
 
 namespace ingine::kernels::prefill {
+#if defined(INGINE_BACKEND_CUDA) && INGINE_BACKEND_CUDA
 namespace {
 
 constexpr int FMT_NVFP4 = 0, FMT_GQ5 = 6, FMT_GQI4 = 7;
@@ -417,5 +417,18 @@ bool moe_down_decode(const MoeExperts& e, const ActT* act, int T, const MoeWork&
   launch_dec<false, 2>(fmt, d, T, stream);
   return true;
 }
+
+#else
+
+bool moe_route_decode(const ActT*, int, const float*, const float*, int*, float*, float*, unsigned*, const MoeWork&,
+                      cudaStream_t) {
+  return false;
+}
+
+bool moe_gate_up_decode(const MoeExperts&, const ActT*, int, const MoeWork&, ActT*, cudaStream_t) { return false; }
+
+bool moe_down_decode(const MoeExperts&, const ActT*, int, const MoeWork&, ActT*, cudaStream_t) { return false; }
+
+#endif
 
 }  // namespace ingine::kernels::prefill

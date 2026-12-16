@@ -29,7 +29,7 @@
 #include "core/arena.h"
 #include "core/tensor.h"
 
-#include <cuda_runtime.h>
+#include "core/gpu_compat.h"
 
 #include <array>
 #include <cstdint>
@@ -223,6 +223,9 @@ class Drafter {
   kernels::dense::Matrix short_head_{};   // [short_K_ + CONTEXT_ROWS, H] like head_
   std::int32_t* short_map_ = nullptr;     // row -> token id
   std::int32_t* short_ids_ = nullptr;     // staging of ids to gather
+  PinnedHostBuffer short_ids_host_;       // persistent pinned host staging for short_ids_ H2D
+  cudaEvent_t short_xfer_done_ = nullptr; // guards reuse of short_ids_host_
+  bool short_xfer_pending_ = false;
   int short_K_ = 0, short_E_ = 0;         // ranked rows, context rows in use
   std::vector<std::uint8_t> short_in_;    // host: token has a row
   std::vector<std::int32_t> short_extra_; // host: the context tokens, in row order

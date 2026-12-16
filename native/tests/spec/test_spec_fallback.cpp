@@ -8,6 +8,7 @@
 #include "ingine/persona.h"
 #include "model/runtime.h"
 
+#include <algorithm>
 #include <cstdlib>
 #include <filesystem>
 #include <memory>
@@ -157,6 +158,36 @@ RunCapture run_suite(const std::filesystem::path& dir, bool disable_conditional_
   cap.hooked_stats = collect(*gen, kPrompt, 64, hooked_s, cap.hooked_out, cap.hooked_exec);
   cap.unhooked_after_stats = collect(*gen, kPrompt, 64, greedy, cap.unhooked_after_out, cap.unhooked_after_exec);
 
+  // Failure-only diagnostic probe: distinguish cross-call non-determinism vs post-hook state drift vs prefill/decode.
+  const std::vector<std::int32_t> t1_pre(
+      cap.turn1_out.begin(), cap.turn1_out.begin() + std::min<std::size_t>(64, cap.turn1_out.size()));
+  if (cap.unhooked_after_out != t1_pre) {
+    std::vector<std::int32_t> cold_out, ckpt_out;
+    model::SpecExecutionCounters ckpt_exec;
+    model::Prompt cold_p;
+    cold_p.ids = kPrompt;
+    cold_p.bypass_prefix_cache = true;
+    const model::GenerateStats cold_st = gen->generate(cold_p, 64, greedy, {}, [&](std::span<const std::int32_t> t) {
+      cold_out.insert(cold_out.end(), t.begin(), t.end());
+      return true;
+    });
+    const model::GenerateStats ckpt_st = collect(*gen, kPrompt, 64, greedy, ckpt_out, ckpt_exec);
+    auto first_diff_of = [](const std::vector<std::int32_t>& a, const std::vector<std::int32_t>& b) {
+      std::size_t i = 0, n = std::min(a.size(), b.size());
+      while (i < n && a[i] == b[i]) ++i;
+      return i;
+    };
+    std::printf("  DIAG post-hook probe: cold_eq_t1=%d cold_eq_u=%d ckpt_eq_cold=%d ckpt_eq_t1=%d "
+                "diff(cold,t1)=%zu diff(cold,u)=%zu diff(ckpt,cold)=%zu "
+                "cold_reuse=%s/%d ckpt_reuse=%s/%d\n",
+                cold_out == t1_pre ? 1 : 0, cold_out == cap.unhooked_after_out ? 1 : 0,
+                ckpt_out == cold_out ? 1 : 0, ckpt_out == t1_pre ? 1 : 0,
+                first_diff_of(cold_out, t1_pre), first_diff_of(cold_out, cap.unhooked_after_out),
+                first_diff_of(ckpt_out, cold_out),
+                model::to_string(cold_st.reuse), cold_st.reused_tokens,
+                model::to_string(ckpt_st.reuse), ckpt_st.reused_tokens);
+  }
+
   // 5) Induced unsupported SWITCH error after HAL probe succeeded (uses banned_tokens to trigger prepare_accept):
   //    exercises controlled transition from SWITCH -> eager fallback, rollback, and continuation.
   model::Sampling induced_s = forced_s;
@@ -240,7 +271,22 @@ int main() {
     const std::vector<std::int32_t> t1_prefix(
         eager.turn1_out.begin(), eager.turn1_out.begin() + std::min<std::size_t>(64, eager.turn1_out.size()));
     expect(eager.hooked_out != t1_prefix, "hooked persona profile alters output vs unhooked baseline on eager path");
-    expect(eager.unhooked_after_out == t1_prefix, "unhooked decode after hooked request restores baseline on eager path");
+    const bool restored = (eager.unhooked_after_out == t1_prefix);
+    expect(restored, "unhooked decode after hooked request restores baseline on eager path");
+    if (!restored) {
+      std::size_t first = 0;
+      const std::size_t nmin = std::min(eager.unhooked_after_out.size(), t1_prefix.size());
+      while (first < nmin && eager.unhooked_after_out[first] == t1_prefix[first]) ++first;
+      std::printf("  DIAG unhooked_after vs turn1: first_diff=%zu len=(%zu vs %zu) tok=(%d vs %d) "
+                  "reuse=(%s/%d vs %s/%d) rounds=(%d vs %d) acc=(%d vs %d)\n",
+                  first, eager.unhooked_after_out.size(), t1_prefix.size(),
+                  first < eager.unhooked_after_out.size() ? eager.unhooked_after_out[first] : -1,
+                  first < t1_prefix.size() ? t1_prefix[first] : -1,
+                  model::to_string(eager.unhooked_after_stats.reuse), eager.unhooked_after_stats.reused_tokens,
+                  model::to_string(eager.turn1_stats.reuse), eager.turn1_stats.reused_tokens,
+                  eager.unhooked_after_stats.spec_rounds, eager.turn1_stats.spec_rounds,
+                  eager.unhooked_after_stats.spec_accepted, eager.turn1_stats.spec_accepted);
+    }
     std::printf("\n%s (%d failures)\n", g_failures == 0 ? "ALL PASSED" : "FAILED", g_failures);
     return g_failures == 0 ? 0 : 1;
   }

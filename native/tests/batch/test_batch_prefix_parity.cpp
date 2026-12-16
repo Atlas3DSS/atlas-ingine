@@ -21,7 +21,7 @@
 #include "ingine/generator.h"
 #include "text/chat.h"
 
-#include <cuda_runtime.h>
+#include "core/gpu_compat.h"
 
 #include <algorithm>
 #include <chrono>
@@ -292,6 +292,7 @@ int main(int argc, char** argv) {
   const int gen_tokens = 16;
   ingine::model::Sampling greedy;
   greedy.temperature = 0.0f;
+  greedy.loop_guard.mode = ingine::model::PolicyMode::ForceOff;
 
   auto run_cold_with_chunk = [&](int chunk, const std::vector<std::vector<int32_t>>& prompts,
                                  std::vector<double>* prefill_ms_out = nullptr) {
@@ -910,8 +911,8 @@ int main(int argc, char** argv) {
       const auto cold_t1 = run_one(t1, "prethink-cold", true, c1);
       const auto cold_t2 = run_one(t2, "prethink-cold", true, c2);
       const auto cold_t3 = run_one(t3, "prethink-cold", true, c3);
-      // Match t2_keep's exact restore chunk geometry [64,64,64,1,64,64,1] on Volta FP16 activations.
-      ingine::model::set_batch_prefill_splits_for_test({192, 193, 321});
+      // Match t2_keep's exact restore chunk geometry [64,64,64,1,64,64,1] (forced_splits are delta chunk lengths).
+      ingine::model::set_batch_prefill_splits_for_test({64, 64, 64, 1, 64, 64, 1});
       const auto cold_tk = run_one(t2_keep, "prethink-cold", true, ck);
       ingine::model::set_batch_prefill_splits_for_test({});
 

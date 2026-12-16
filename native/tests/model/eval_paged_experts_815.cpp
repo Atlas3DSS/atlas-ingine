@@ -13,6 +13,7 @@
 //     (byte-for-byte `verify_all_slots_match_host` runs in `test_paged_experts_gpu.cpp`).
 //   - Separate cold-start (first in-domain prompt) vs warm steady-state hit rates & decode tok/s.
 #include "core/device.h"
+#include "core/gpu_compat.h"
 #include "ingine/generator.h"
 #include "model/paged_expert_cache.h"
 #include "model/paged_expert_policy.h"
@@ -20,7 +21,6 @@
 #include "serve/cli.h"
 #include "text/chat.h"
 
-#include <cuda_runtime.h>
 #include <fcntl.h>
 #include <nlohmann/json.hpp>
 #include <unistd.h>

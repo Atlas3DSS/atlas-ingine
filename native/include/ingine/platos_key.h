@@ -113,7 +113,7 @@ class PlatosKey {
 // In-place row-wise L2 normalization on CPU (zero rows remain zero).
 void l2_normalize_rows_cpu(float* data, int batch, int dim) noexcept;
 
-#if defined(INGINE_BACKEND_CUDA) && INGINE_BACKEND_CUDA
+#if (defined(INGINE_BACKEND_CUDA) && INGINE_BACKEND_CUDA) || (defined(INGINE_BACKEND_HIP) && INGINE_BACKEND_HIP)
 // Device weight & GEMM input precision for GPU-resident Plato's Key projection.
 //   Fp16: default for Inkling/Qwen (IEEE FP16 weights + FP16 cuBLASLt inputs on batch>8, FP32 accumulation).
 //   Bf16: sm_80+ EmbeddingGemma 2 (BF16 weights + BF16 cuBLASLt inputs on batch>8, FP32 accumulation, zero FP16).

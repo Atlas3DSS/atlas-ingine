@@ -9,6 +9,7 @@
 //      rejection across all 5 families, prepare_decode_slice bounds checks, and unaligned H predict_logits fallback.
 #include "common/test_util.h"
 #include "core/device.h"
+#include "core/gpu_compat.h"
 #include "core/host_memory.h"
 #include "ingine/generator.h"
 #include "kernels/dense/dense.h"
@@ -18,8 +19,6 @@
 #include "model/paged_expert_policy.h"
 #include "model/prefill.h"
 #include "model/runtime.h"
-
-#include <cuda_runtime.h>
 
 #include <algorithm>
 #include <cmath>

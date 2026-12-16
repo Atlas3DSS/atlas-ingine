@@ -94,7 +94,7 @@ __global__ void __launch_bounds__(256) attn_prep_kernel(const AttnPrepParams p) 
       if (src >= 0) {
         load_bf16x4(reinterpret_cast<const uint16_t*>(p.proj) + size_t(src) * p.ld + off + c, ext[j]);
       } else {
-        const float4 s4 = *reinterpret_cast<const float4*>(state + (3 + src) * kKvDim + c);
+        const float4 s4 = ingine::gpu::ld_mut(reinterpret_cast<const float4*>(state + (3 + src) * kKvDim + c));
         ext[j][0] = s4.x, ext[j][1] = s4.y, ext[j][2] = s4.z, ext[j][3] = s4.w;
       }
     }
@@ -170,9 +170,11 @@ __global__ void __launch_bounds__(256) attn_prep_kernel(const AttnPrepParams p) 
     } else if (p.out_fp8) {  // State.full_store: saturate to +-448, E4M3 round to nearest even
       const uint32_t b = uint32_t(f2e4m3(y[0])) | (uint32_t(f2e4m3(y[1])) << 8) | (uint32_t(f2e4m3(y[2])) << 16) |
                          (uint32_t(f2e4m3(y[3])) << 24);
-      *reinterpret_cast<uint32_t*>(static_cast<uint8_t*>(dst) + size_t(t) * kKvDim + c) = b;
+      ingine::gpu::st_mut(reinterpret_cast<uint32_t*>(static_cast<uint8_t*>(dst) + size_t(t) * kKvDim + c), b);
     } else {
-      store_bf16x4(static_cast<uint16_t*>(dst) + size_t(t) * kKvDim + c, y);
+      const uint2 packed = make_uint2(uint32_t(f2bf_bits(y[0])) | (uint32_t(f2bf_bits(y[1])) << 16),
+                                      uint32_t(f2bf_bits(y[2])) | (uint32_t(f2bf_bits(y[3])) << 16));
+      ingine::gpu::st_mut(reinterpret_cast<uint2*>(static_cast<uint16_t*>(dst) + size_t(t) * kKvDim + c), packed);
     }
   }
 }
@@ -197,7 +199,7 @@ __global__ void __launch_bounds__(256) rel_logits_kernel(const uint16_t* __restr
       float acc[4] = {0.f, 0.f, 0.f, 0.f};
 #pragma unroll
       for (int j = 0; j < kRel; ++j) {
-        const float x = bf2f(__ldg(r + j));
+        const float x = bf2f(ingine::gpu::ld_mut(r + j));
 #pragma unroll
         for (int q = 0; q < 4; ++q) acc[q] = fmaf(x, rp[j][q], acc[q]);
       }
@@ -216,7 +218,9 @@ __global__ void static_conv_kernel(const uint16_t* __restrict__ x, int ld, int T
   if (c >= C) return;
   const int t0 = blockIdx.y * CONV_ROWS, t1 = min(T, t0 + CONV_ROWS);
   const float4 w4 = *reinterpret_cast<const float4*>(w + size_t(c) * 4);
-  auto in = [&](int src) { return src >= 0 ? bf2f(x[size_t(src) * ld + c]) : state[(3 + src) * C + c]; };
+  auto in = [&](int src) {
+    return src >= 0 ? bf2f(x[size_t(src) * ld + c]) : ingine::gpu::ld_mut(state + (3 + src) * C + c);
+  };
   float e0 = in(t0 - 3), e1 = in(t0 - 2), e2 = in(t0 - 1);
   const float inv = 1.f / 2.2360679774997896f;
   for (int t = t0; t < t1; ++t) {
@@ -235,7 +239,8 @@ __global__ void conv_state_kernel(float* __restrict__ state, const uint16_t* __r
   if (c >= C) return;
   for (int i = 0; i < 3; ++i) {  // in order: reads row T + i of the old state before row i is written
     const int src = T - 3 + i;
-    state[i * C + c] = src >= 0 ? bf2f(x[size_t(src) * ld + c]) : state[(3 + src) * C + c];
+    const float v = src >= 0 ? bf2f(x[size_t(src) * ld + c]) : ingine::gpu::ld_mut(state + (3 + src) * C + c);
+    ingine::gpu::st_mut(state + i * C + c, v);
   }
 }
 
@@ -245,7 +250,9 @@ __global__ void static_conv_f32_kernel(const float* __restrict__ x, int ld, int 
   if (c >= C) return;
   const int t0 = blockIdx.y * CONV_ROWS, t1 = min(T, t0 + CONV_ROWS);
   const float4 w4 = *reinterpret_cast<const float4*>(w + size_t(c) * 4);
-  auto in = [&](int src) { return src >= 0 ? round_bf16(x[size_t(src) * ld + c]) : state[(3 + src) * C + c]; };
+  auto in = [&](int src) {
+    return src >= 0 ? round_bf16(x[size_t(src) * ld + c]) : ingine::gpu::ld_mut(state + (3 + src) * C + c);
+  };
   float e0 = in(t0 - 3), e1 = in(t0 - 2), e2 = in(t0 - 1);
   const float inv = 1.f / 2.2360679774997896f;
   for (int t = t0; t < t1; ++t) {
@@ -264,7 +271,8 @@ __global__ void conv_state_f32_kernel(float* __restrict__ state, const float* __
   if (c >= C) return;
   for (int i = 0; i < 3; ++i) {
     const int src = T - 3 + i;
-    state[i * C + c] = src >= 0 ? round_bf16(x[size_t(src) * ld + c]) : state[(3 + src) * C + c];
+    const float v = src >= 0 ? round_bf16(x[size_t(src) * ld + c]) : ingine::gpu::ld_mut(state + (3 + src) * C + c);
+    ingine::gpu::st_mut(state + i * C + c, v);
   }
 }
 

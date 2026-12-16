@@ -16,9 +16,7 @@
 
 #include "core/act.h"
 #include "core/gguf.h"
-
-#include <cuda_fp16.h>
-#include <cuda_runtime.h>
+#include "core/gpu_compat.h"
 
 #include <algorithm>
 #include <atomic>
@@ -50,16 +48,7 @@ void parallel_for(std::int64_t n, F&& f) {
   for (auto& t : th) t.join();
 }
 
-std::uint16_t act_bits(float f) {
-#if INGINE_ACT_FP16
-  const __half h = __float2half_rn(f);
-#else
-  const __nv_bfloat16 h = __float2bfloat16_rn(f);
-#endif
-  std::uint16_t b;
-  std::memcpy(&b, &h, 2);
-  return b;
-}
+std::uint16_t act_bits(float f) { return act::host_float_to_bits(f); }
 
 class GgufLoader {
  public:
@@ -180,9 +169,7 @@ void repack_row(GgmlType t, const std::uint8_t* src, int K, std::uint8_t* code, 
   auto f16 = [](const std::uint8_t* p) {
     std::uint16_t h;
     std::memcpy(&h, p, 2);
-    __half x;
-    std::memcpy(&x, &h, 2);
-    return __half2float(x);
+    return act::host_fp16_bits_to_float(h);
   };
   // a group of 32 values: nibbles (value 2i low, 2i + 1 high), 5th bits, scale and min
   auto put_group = [&](int g, const std::uint8_t (&q)[32], float s, float m, bool five, bool has_min) {
@@ -397,9 +384,7 @@ struct BlockedBuilder {
           const std::int8_t* sc = reinterpret_cast<const std::int8_t*>(b + 192);
           std::uint16_t dh;
           std::memcpy(&dh, b + 208, 2);
-          __half_raw hr;
-          hr.x = dh;
-          const float d = __half2float(__half(hr));
+          const float d = act::host_fp16_bits_to_float(dh);
           std::int8_t* qq = q.data() + 256 * blk;
           for (int n = 0; n < 2; ++n, qq += 128, ql += 64, qh += 32) {
             for (int l = 0; l < 32; ++l) {

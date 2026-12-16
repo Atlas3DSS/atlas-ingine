@@ -56,8 +56,13 @@ struct DeviceUploader::Impl {
     if (options_.chunk_bytes > std::numeric_limits<std::size_t>::max() / n) {
       throw std::invalid_argument("DeviceUploader: staging size overflows");
     }
-    hip_throw(hipHostMalloc(&pinned_, options_.chunk_bytes * n, hipHostMallocPortable),
-              "DeviceUploader(HIP): hipHostMalloc");
+    hipError_t alloc_err =
+        hipHostMalloc(&pinned_, options_.chunk_bytes * n, hipHostMallocPortable | hipHostMallocCoherent);
+    if (alloc_err != hipSuccess) {
+      (void)hipGetLastError();
+      alloc_err = hipHostMalloc(&pinned_, options_.chunk_bytes * n, hipHostMallocPortable);
+    }
+    hip_throw(alloc_err, "DeviceUploader(HIP): hipHostMalloc");
     slots_.resize(n);
     try {
       for (std::size_t i = 0; i < n; ++i) {

@@ -67,7 +67,7 @@ struct KvRegs {
 // element offset of key row j: contiguous rows, or the TP batch pool's 64-token pages
 __device__ __forceinline__ size_t kv_row_off(const AttnParams& p, int j) {
   if (p.kv_page_row)
-    return ((size_t(__ldg(p.kv_page_row + (j >> 6))) * p.kv_page_visits + p.kv_page_visit) * 64 + (j & 63)) * kKvDim;
+    return ((size_t(ingine::gpu::ld_mut(p.kv_page_row + (j >> 6))) * p.kv_page_visits + p.kv_page_visit) * 64 + (j & 63)) * kKvDim;
   return size_t(j) * kKvDim;
 }
 
@@ -105,10 +105,10 @@ __device__ __forceinline__ void load_tile(const AttnParams& p, int g, int j0, Kv
         Krow = static_cast<const uint8_t*>(p.k) + size_t(j) * kKvQ4RowBytes;
         Vrow = static_cast<const uint8_t*>(p.v) + size_t(j) * kKvQ4RowBytes;
       }
-      r.k[0] = __ldg(reinterpret_cast<const uint4*>(Krow + g * 64 + blk * 16));
-      r.v[0] = __ldg(reinterpret_cast<const uint4*>(Vrow + g * 64 + blk * 16));
-      r.ks = __ldg(reinterpret_cast<const uint16_t*>(Krow + kKvQ4NibbleBytes + g * 8 + blk * 2));
-      r.vs = __ldg(reinterpret_cast<const uint16_t*>(Vrow + kKvQ4NibbleBytes + g * 8 + blk * 2));
+      r.k[0] = ingine::gpu::ld_mut(reinterpret_cast<const uint4*>(Krow + g * 64 + blk * 16));
+      r.v[0] = ingine::gpu::ld_mut(reinterpret_cast<const uint4*>(Vrow + g * 64 + blk * 16));
+      r.ks = ingine::gpu::ld_mut(reinterpret_cast<const uint16_t*>(Krow + kKvQ4NibbleBytes + g * 8 + blk * 2));
+      r.vs = ingine::gpu::ld_mut(reinterpret_cast<const uint16_t*>(Vrow + kKvQ4NibbleBytes + g * 8 + blk * 2));
     } else {
       r.k[0] = r.v[0] = make_uint4(0, 0, 0, 0);
       r.ks = r.vs = 0;
@@ -122,12 +122,12 @@ __device__ __forceinline__ void load_tile(const AttnParams& p, int g, int j0, Kv
       const int j = j0 + row;
       if (j < p.L) {
         const size_t off = kv_row_off(p, j) + g * D + c * 16;
-        r.k[i] = __ldg(reinterpret_cast<const uint4*>(K + off));
+        r.k[i] = ingine::gpu::ld_mut(reinterpret_cast<const uint4*>(K + off));
         if constexpr (KV_FMT == 3) {
-          const uint2 v4 = __ldg(reinterpret_cast<const uint2*>(V + off / 2));
+          const uint2 v4 = ingine::gpu::ld_mut(reinterpret_cast<const uint2*>(V + off / 2));
           r.v[i] = make_uint4(v4.x, v4.y, 0u, 0u);
         } else {
-          r.v[i] = __ldg(reinterpret_cast<const uint4*>(V + off));
+          r.v[i] = ingine::gpu::ld_mut(reinterpret_cast<const uint4*>(V + off));
         }
       } else {
         r.k[i] = r.v[i] = make_uint4(0, 0, 0, 0);
@@ -142,15 +142,15 @@ __device__ __forceinline__ void load_tile(const AttnParams& p, int g, int j0, Kv
       const int j = j0 + row;
       if (j < p.L) {
         const size_t off = kv_row_off(p, j) + g * D + c * 8;
-        r.k[i] = __ldg(reinterpret_cast<const uint4*>(K + off));
-        r.v[i] = __ldg(reinterpret_cast<const uint4*>(V + off));
+        r.k[i] = ingine::gpu::ld_mut(reinterpret_cast<const uint4*>(K + off));
+        r.v[i] = ingine::gpu::ld_mut(reinterpret_cast<const uint4*>(V + off));
       } else {
         r.k[i] = r.v[i] = make_uint4(0, 0, 0, 0);
       }
     }
   }
   if constexpr (EXPLICIT) {
-    if (tid < BK) r.kp = __ldg(p.kpos + j0 + tid);
+    if (tid < BK) r.kp = ingine::gpu::ld_mut(p.kpos + j0 + tid);
   }
 }
 
@@ -335,6 +335,7 @@ __global__ void __launch_bounds__(NT, 1) attn_kernel(const AttnParams p) {
     }
     cp_commit();
   }
+#if !(defined(__HIP_DEVICE_COMPILE__) && defined(__GFX11__) && !defined(INGINE_FORCE_SIMT_MMA))
   // per-thread rows: lane / 4 and lane / 4 + 8 of the warp's 16
   int qpos[2];
   const uint16_t* relp[2];
@@ -345,6 +346,7 @@ __global__ void __launch_bounds__(NT, 1) attn_kernel(const AttnParams p) {
     qpos[r] = p.pos0 + t;
     relp[r] = reinterpret_cast<const uint16_t*>(p.rel) + (size_t(t) * kHeads + h) * kRelExtent;
   }
+#endif
   const int qmin = p.pos0 + R0 / GQA;
   const int qmax = p.pos0 + min(R0 + BR - 1, rows - 1) / GQA;
 
@@ -352,7 +354,7 @@ __global__ void __launch_bounds__(NT, 1) attn_kernel(const AttnParams p) {
   int first = 0, ntiles = 0;
   if constexpr (EXPLICIT) {
     const int total = (p.L + BK - 1) / BK;
-    if (tid < total) s.bounds[tid] = p.bounds[tid];
+    if (tid < total) s.bounds[tid] = ingine::gpu::ld_mut(p.bounds + tid);
     __syncthreads();
     if (tid == 0) {
       int n = 0;
@@ -383,6 +385,253 @@ __global__ void __launch_bounds__(NT, 1) attn_kernel(const AttnParams p) {
   cp_wait<0>();
   __syncthreads();
   if constexpr (EXPLICIT) ntiles = s.nlist;
+
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__GFX11__) && !defined(INGINE_FORCE_SIMT_MMA)
+  // Native AMD RDNA 3 / 3.5 (gfx11) Wave32 16x16x16 WMMA flash attention:
+  //   Q [16x128] in qf_g11[8][8] (direct swizzled uint4 loads, replicated across wave halves)
+  //   S = Q K^T via 4x8 hardware v_wmma_f32_16x16x16_{bf16,f16}, 16-lane XOR softmax,
+  //   P staged swizzled into dead s.k[buf] (exact 16 KiB fit), O += P V via 4x8 hardware WMMA.
+  static_assert(BK * D == NWARPS * 16 * BK, "P staging fits s.k[buf]");
+  std::uint32_t qf_g11[DCH / 2][8];
+  const int row_q = warp * 16 + (lane & 15);
+#pragma unroll
+  for (int kk = 0; kk < DCH / 2; ++kk) {
+    const uint4 q0 = *reinterpret_cast<const uint4*>(&s.k[0][0] + swz<DCH>(row_q, kk * 2));
+    const uint4 q1 = *reinterpret_cast<const uint4*>(&s.k[0][0] + swz<DCH>(row_q, kk * 2 + 1));
+    qf_g11[kk][0] = q0.x; qf_g11[kk][1] = q0.y; qf_g11[kk][2] = q0.z; qf_g11[kk][3] = q0.w;
+    qf_g11[kk][4] = q1.x; qf_g11[kk][5] = q1.y; qf_g11[kk][6] = q1.z; qf_g11[kk][7] = q1.w;
+  }
+  __syncthreads();
+
+  auto tile_at_g11 = [&](int i) { return EXPLICIT ? s.list[i] : first + i; };
+  mma::Gfx11Acc8 o_g11[D / 16];
+#pragma unroll
+  for (int dt = 0; dt < D / 16; ++dt) o_g11[dt] = mma::gfx11_acc_zero();
+  float m_g11[8], l_g11[8];
+#pragma unroll
+  for (int i = 0; i < 8; ++i) {
+    m_g11[i] = -INFINITY;
+    l_g11[i] = 0.f;
+  }
+  if (p.partial_o && !p.partial_init) {
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+      const int R = R0 + warp * 16 + 2 * i + (lane >> 4);
+      if (R >= rows) continue;
+      const int t = R / GQA, h = g * GQA + R % GQA;
+      const size_t rh = size_t(t) * kHeads + h;
+      m_g11[i] = p.partial_m[rh];
+      l_g11[i] = (lane & 15) == 0 ? p.partial_l[rh] : 0.f;
+#pragma unroll
+      for (int dt = 0; dt < D / 16; ++dt) o_g11[dt][i] = p.partial_o[rh * D + dt * 16 + (lane & 15)];
+    }
+  }
+
+  KvRegs<KV_FMT> regs_g11;
+  if (ntiles > 0) {
+    load_tile<KV_FMT, EXPLICIT>(p, g, tile_at_g11(0) * BK, regs_g11);
+    store_tile<KV_FMT, EXPLICIT>(s, 0, regs_g11);
+  }
+  __syncthreads();
+
+#pragma unroll 1
+  for (int i = 0; i < ntiles; ++i) {
+    const int kt = tile_at_g11(i), buf = STAGES == 2 ? (i & 1) : 0;
+    if (i + 1 < ntiles) load_tile<KV_FMT, EXPLICIT>(p, g, tile_at_g11(i + 1) * BK, regs_g11);
+
+    int kmin, kmax;
+    bool allv;
+    if constexpr (EXPLICIT) {
+      const int4 b = s.bounds[kt];
+      kmin = b.x, kmax = b.y, allv = b.z != 0;
+    } else {
+      kmin = p.k_pos_base + kt * BK;
+      kmax = p.k_pos_base + min(kt * BK + BK - 1, p.L - 1);
+      allv = kt * BK + BK <= p.L;
+    }
+    const int dmin = qmin - kmax, dmax = qmax - kmin;
+    const bool need_mask = !(allv && dmin >= 0 && (p.window == 0 || dmax < p.window));
+    const bool need_bias = dmin < kRelExtent;
+
+    // ---- S = Q K^T
+    mma::Gfx11Acc8 sc_g11[BK / 16];
+#pragma unroll
+    for (int nt = 0; nt < BK / 16; ++nt) sc_g11[nt] = mma::gfx11_acc_zero();
+    const uint16_t* Ks = s.k[buf];
+#pragma unroll 2
+    for (int kk = 0; kk < DCH / 2; ++kk) {
+#pragma unroll
+      for (int nt = 0; nt < BK / 16; ++nt) {
+        const int k_row = nt * 16 + (lane & 15);
+        const uint4 k0 = *reinterpret_cast<const uint4*>(Ks + swz<DCH>(k_row, kk * 2));
+        const uint4 k1 = *reinterpret_cast<const uint4*>(Ks + swz<DCH>(k_row, kk * 2 + 1));
+        const std::uint32_t kf[8] = {k0.x, k0.y, k0.z, k0.w, k1.x, k1.y, k1.z, k1.w};
+        mma::gfx11_wmma_act(sc_g11[nt], qf_g11[kk], kf);
+      }
+    }
+    if constexpr (STAGES == 2) {
+      if (i + 1 < ntiles) store_tile<KV_FMT, EXPLICIT>(s, buf ^ 1, regs_g11);
+    }
+    // Wait until all warps finish reading s.k[buf] before reusing s.k[buf] to stage P.
+    __syncthreads();
+
+    uint16_t* pw = s.k[buf] + warp * (16 * BK);
+#pragma unroll 1
+    for (int r_i = 0; r_i < 8; ++r_i) {
+      const int r_local = 2 * r_i + (lane >> 4);
+      int qpos_i = 0;
+      const uint16_t* relp_i = nullptr;
+      if (need_mask || need_bias) {
+        const int R = min(R0 + warp * 16 + r_local, rows - 1);
+        const int t_row = R / GQA, h_row = g * GQA + R % GQA;
+        qpos_i = p.pos0 + t_row;
+        relp_i = reinterpret_cast<const uint16_t*>(p.rel) + (size_t(t_row) * kHeads + h_row) * kRelExtent;
+      }
+      float rmax = m_g11[r_i];
+#pragma unroll
+      for (int nt = 0; nt < BK / 16; ++nt) {
+        const int jl = nt * 16 + (lane & 15);
+        float x = sc_g11[nt][r_i] * kScale;
+        if (need_mask || need_bias) {
+          const int j_local = kt * BK + jl;
+          const int kp = EXPLICIT ? s.kpos[buf][jl] : (p.k_pos_base + j_local);
+          const int d = qpos_i - kp;
+          const bool ok = kp >= 0 && d >= 0 && (p.window == 0 || d < p.window) && (EXPLICIT || j_local < p.L);
+          if (need_bias && ok && d < kRelExtent) x += bf2f(ingine::gpu::ld_mut(relp_i + d));
+          x = ok ? x * kLog2e : -INFINITY;
+        } else {
+          x *= kLog2e;
+        }
+        sc_g11[nt][r_i] = x;
+        rmax = fmaxf(rmax, x);
+      }
+      rmax = fmaxf(rmax, __shfl_xor_sync(0xffffffffu, rmax, 1));
+      rmax = fmaxf(rmax, __shfl_xor_sync(0xffffffffu, rmax, 2));
+      rmax = fmaxf(rmax, __shfl_xor_sync(0xffffffffu, rmax, 4));
+      rmax = fmaxf(rmax, __shfl_xor_sync(0xffffffffu, rmax, 8));
+      const float mref = rmax == -INFINITY ? 0.f : rmax;
+      const float alpha = exp2f(m_g11[r_i] - mref);
+      m_g11[r_i] = rmax;
+      l_g11[r_i] *= alpha;
+#pragma unroll
+      for (int dt = 0; dt < D / 16; ++dt) o_g11[dt][r_i] *= alpha;
+#pragma unroll
+      for (int nt = 0; nt < BK / 16; ++nt) {
+        const float pv = exp2f(sc_g11[nt][r_i] - mref);
+        l_g11[r_i] += pv;
+        const int ch = ((nt * 2 + ((lane & 15) >> 3)) ^ (r_local & 7));
+        pw[r_local * BK + (ch << 3) + (lane & 7)] = __half_as_ushort(__float2half_rn(pv * kPScale));
+      }
+    }
+    // Full workgroup LDS barrier between 16-bit pw[] writes and 128-bit uint4 reads across wave halves.
+    __syncthreads();
+
+    // ---- O += P V
+    const uint16_t* Vs = s.v[buf];
+    const int p_row = lane & 15;
+#pragma unroll 1
+    for (int kk = 0; kk < BK / 16; ++kk) {
+      const int ch0 = (kk * 2) ^ (p_row & 7);
+      const int ch1 = (kk * 2 + 1) ^ (p_row & 7);
+      const uint4 p0 = *reinterpret_cast<const uint4*>(pw + p_row * BK + (ch0 << 3));
+      const uint4 p1 = *reinterpret_cast<const uint4*>(pw + p_row * BK + (ch1 << 3));
+      const std::uint32_t pf[8] = {p0.x, p0.y, p0.z, p0.w, p1.x, p1.y, p1.z, p1.w};
+#pragma unroll
+      for (int dt = 0; dt < D / 16; ++dt) {
+        const int d_col = dt * 16 + (lane & 15);
+        const int d_ch = d_col >> 3, d_in = d_col & 7;
+        std::uint32_t vf[8];
+#pragma unroll
+        for (int p_i = 0; p_i < 8; ++p_i) {
+          const int r0 = kk * 16 + 2 * p_i;
+          const unsigned v0 = Vs[swz<DCH>(r0, d_ch) + d_in];
+          const unsigned v1 = Vs[swz<DCH>(r0 + 1, d_ch) + d_in];
+          vf[p_i] = v0 | (v1 << 16);
+        }
+        mma::gfx11_wmma_f16(o_g11[dt], pf, vf);
+      }
+    }
+
+    __syncthreads();
+    if constexpr (STAGES == 1) {
+      if (i + 1 < ntiles) {
+        store_tile<KV_FMT, EXPLICIT>(s, 0, regs_g11);
+        __syncthreads();
+      }
+    }
+  }
+
+  // ---- epilogue (or save online-softmax partials for Split-K / paged KV batch)
+  if constexpr (SPLIT_K) {
+    const int sp = blockIdx.z;
+    const size_t sp_base = size_t(sp) * p.T * kHeads;
+#pragma unroll
+    for (int r_i = 0; r_i < 8; ++r_i) {
+      float lr = l_g11[r_i];
+      lr += __shfl_xor_sync(0xffffffffu, lr, 1);
+      lr += __shfl_xor_sync(0xffffffffu, lr, 2);
+      lr += __shfl_xor_sync(0xffffffffu, lr, 4);
+      lr += __shfl_xor_sync(0xffffffffu, lr, 8);
+      const int R = R0 + warp * 16 + 2 * r_i + (lane >> 4);
+      if (R >= rows) continue;
+      const int t = R / GQA, h = g * GQA + R % GQA;
+      const size_t rh = sp_base + size_t(t) * kHeads + h;
+      if ((lane & 15) == 0) {
+        p.split_ml[rh * 2 + 0] = m_g11[r_i];
+        p.split_ml[rh * 2 + 1] = lr;
+      }
+#pragma unroll
+      for (int dt = 0; dt < D / 16; ++dt) p.split_o[rh * D + dt * 16 + (lane & 15)] = o_g11[dt][r_i];
+    }
+    return;
+  }
+  if (p.partial_o && !p.partial_final) {
+#pragma unroll
+    for (int r_i = 0; r_i < 8; ++r_i) {
+      float lr = l_g11[r_i];
+      lr += __shfl_xor_sync(0xffffffffu, lr, 1);
+      lr += __shfl_xor_sync(0xffffffffu, lr, 2);
+      lr += __shfl_xor_sync(0xffffffffu, lr, 4);
+      lr += __shfl_xor_sync(0xffffffffu, lr, 8);
+      const int R = R0 + warp * 16 + 2 * r_i + (lane >> 4);
+      if (R >= rows) continue;
+      const int t = R / GQA, h = g * GQA + R % GQA;
+      const size_t rh = size_t(t) * kHeads + h;
+      if ((lane & 15) == 0) {
+        p.partial_m[rh] = m_g11[r_i];
+        p.partial_l[rh] = lr;
+      }
+#pragma unroll
+      for (int dt = 0; dt < D / 16; ++dt) p.partial_o[rh * D + dt * 16 + (lane & 15)] = o_g11[dt][r_i];
+    }
+    return;
+  }
+  const uint16_t* proj_g11 = reinterpret_cast<const uint16_t*>(p.proj);
+#pragma unroll
+  for (int r_i = 0; r_i < 8; ++r_i) {
+    float lr = l_g11[r_i];
+    lr += __shfl_xor_sync(0xffffffffu, lr, 1);
+    lr += __shfl_xor_sync(0xffffffffu, lr, 2);
+    lr += __shfl_xor_sync(0xffffffffu, lr, 4);
+    lr += __shfl_xor_sync(0xffffffffu, lr, 8);
+    const int R = R0 + warp * 16 + 2 * r_i + (lane >> 4);
+    if (R >= rows) continue;
+    const int t = R / GQA, h = g * GQA + R % GQA;
+    const uint16_t* prow = proj_g11 + size_t(t) * p.ld;
+    const float lse = (m_g11[r_i] + log2f(lr)) * kLn2;
+    const float factor = 1.f / (1.f + expf(-(lse - bf2f(prow[SINK_COL + h]))));
+    uint16_t* out = reinterpret_cast<uint16_t*>(p.out) + (size_t(t) * kHeads + h) * D;
+#pragma unroll
+    for (int dt = 0; dt < D / 16; ++dt) {
+      const int col = dt * 16 + (lane & 15);
+      const float g_val = bf2f(prow[GATE_COL + h * D + col]);
+      const float a_val = round_bf16(o_g11[dt][r_i] * kPUnscale / lr * factor);
+      const float s_val = 1.f / (1.f + expf(-g_val));
+      out[col] = f2bf_bits(a_val * s_val);
+    }
+  }
+  return;
+#else
 
   unsigned qf[DCH / 2][4];
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 700 && !defined(INGINE_FORCE_SIMT_MMA)
@@ -570,7 +819,7 @@ __global__ void __launch_bounds__(NT, 1) attn_kernel(const AttnParams p) {
           const int kp = EXPLICIT ? s.kpos[buf][jl] : (p.k_pos_base + j_local);
           const int d = qpos[r] - kp;
           const bool ok = kp >= 0 && d >= 0 && (p.window == 0 || d < p.window) && (EXPLICIT || j_local < p.L);
-          if (need_bias && ok && d < kRelExtent) x += bf2f(__ldg(relp[r] + d));
+          if (need_bias && ok && d < kRelExtent) x += bf2f(ingine::gpu::ld_mut(relp[r] + d));
           x = ok ? x * kLog2e : -INFINITY;
         } else {
           x *= kLog2e;
@@ -798,6 +1047,7 @@ __global__ void __launch_bounds__(NT, 1) attn_kernel(const AttnParams p) {
       *reinterpret_cast<uint32_t*>(out + col) = pack_bf16x2(a0 * s0, a1 * s1);
     }
   }
+#endif
 }
 
 __global__ void __launch_bounds__(D) attn_split_combine_kernel(const AttnParams p, int nsplits) {
@@ -987,10 +1237,10 @@ __global__ void __launch_bounds__(NT, 1) decode_q4_split_kernel(const AttnParams
       Krow = static_cast<const uint8_t*>(p.k) + size_t(j) * kKvQ4RowBytes;
       Vrow = static_cast<const uint8_t*>(p.v) + size_t(j) * kKvQ4RowBytes;
     }
-    const uint16_t knib = __ldg(reinterpret_cast<const uint16_t*>(Krow + g * 64 + lane * 2));
-    const uint16_t ks_u = __ldg(reinterpret_cast<const uint16_t*>(Krow + kKvQ4NibbleBytes + g * 8 + blk * 2));
-    const uint16_t vnib = __ldg(reinterpret_cast<const uint16_t*>(Vrow + g * 64 + lane * 2));
-    const uint16_t vs_u = __ldg(reinterpret_cast<const uint16_t*>(Vrow + kKvQ4NibbleBytes + g * 8 + blk * 2));
+    const uint16_t knib = ingine::gpu::ld_mut(reinterpret_cast<const uint16_t*>(Krow + g * 64 + lane * 2));
+    const uint16_t ks_u = ingine::gpu::ld_mut(reinterpret_cast<const uint16_t*>(Krow + kKvQ4NibbleBytes + g * 8 + blk * 2));
+    const uint16_t vnib = ingine::gpu::ld_mut(reinterpret_cast<const uint16_t*>(Vrow + g * 64 + lane * 2));
+    const uint16_t vs_u = ingine::gpu::ld_mut(reinterpret_cast<const uint16_t*>(Vrow + kKvQ4NibbleBytes + g * 8 + blk * 2));
     const float kd_raw = __half2float(__ushort_as_half(ks_u));
     const float vd_raw = __half2float(__ushort_as_half(vs_u));
     const float kd = isfinite(kd_raw) ? kd_raw : 0.f;
@@ -1016,7 +1266,7 @@ __global__ void __launch_bounds__(NT, 1) decode_q4_split_kernel(const AttnParams
 #pragma unroll
       for (int off = 16; off > 0; off >>= 1) dot += __shfl_xor_sync(0xffffffffu, dot, off);
       float score = dot * kScale;
-      if (dist < kRelExtent) score += bf2f(__ldg(relp[r] + dist));
+      if (dist < kRelExtent) score += bf2f(ingine::gpu::ld_mut(relp[r] + dist));
       score *= kLog2e;
       const float m_new = fmaxf(mw[r], score);
       const float alpha = (mw[r] == -INFINITY) ? 0.f : exp2f(mw[r] - m_new);
@@ -1133,13 +1383,15 @@ __global__ void ring_gather_kernel(const uint4* __restrict__ k_ring, const uint4
                                    const int64_t* __restrict__ ring_pos, int pos0, int T, uint4* __restrict__ k_rows,
                                    uint4* __restrict__ v_rows, int* __restrict__ kpos, int kpos_rows) {
   const int i = blockIdx.x, slot = (pos0 + i) & (kRelExtent - 1);
-  const int64_t rp = ring_pos[slot];
+  const int64_t rp = ingine::gpu::ld_mut(ring_pos + slot);
   const uint4 z = make_uint4(0u, 0u, 0u, 0u);
-  k_rows[size_t(i) * kRowVecs + threadIdx.x] = rp >= 0 ? k_ring[size_t(slot) * kRowVecs + threadIdx.x] : z;
-  v_rows[size_t(i) * kRowVecs + threadIdx.x] = rp >= 0 ? v_ring[size_t(slot) * kRowVecs + threadIdx.x] : z;
-  if (threadIdx.x == 0) kpos[i] = int(rp);
+  ingine::gpu::st_mut(k_rows + size_t(i) * kRowVecs + threadIdx.x,
+                      rp >= 0 ? ingine::gpu::ld_mut(k_ring + size_t(slot) * kRowVecs + threadIdx.x) : z);
+  ingine::gpu::st_mut(v_rows + size_t(i) * kRowVecs + threadIdx.x,
+                      rp >= 0 ? ingine::gpu::ld_mut(v_ring + size_t(slot) * kRowVecs + threadIdx.x) : z);
+  if (threadIdx.x == 0) ingine::gpu::st_mut(kpos + i, int(rp));
   for (int r = kRelExtent + i * kRowVecs + threadIdx.x; r < kpos_rows; r += gridDim.x * kRowVecs)
-    kpos[r] = r - kRelExtent < T ? pos0 + r - kRelExtent : -1;
+    ingine::gpu::st_mut(kpos + r, r - kRelExtent < T ? pos0 + r - kRelExtent : -1);
 }
 
 __global__ void ring_update_kernel(const uint4* __restrict__ k_rows, const uint4* __restrict__ v_rows, int pos0, int T,
@@ -1147,9 +1399,11 @@ __global__ void ring_update_kernel(const uint4* __restrict__ k_rows, const uint4
   const int n = min(T, kRelExtent);
   const int c = T - n + blockIdx.x;  // chunk row
   const int pos = pos0 + c, slot = pos & (kRelExtent - 1);
-  k_ring[size_t(slot) * kRowVecs + threadIdx.x] = k_rows[size_t(kRelExtent + c) * kRowVecs + threadIdx.x];
-  v_ring[size_t(slot) * kRowVecs + threadIdx.x] = v_rows[size_t(kRelExtent + c) * kRowVecs + threadIdx.x];
-  if (threadIdx.x == 0) ring_pos[slot] = pos;
+  ingine::gpu::st_mut(k_ring + size_t(slot) * kRowVecs + threadIdx.x,
+                      ingine::gpu::ld_mut(k_rows + size_t(kRelExtent + c) * kRowVecs + threadIdx.x));
+  ingine::gpu::st_mut(v_ring + size_t(slot) * kRowVecs + threadIdx.x,
+                      ingine::gpu::ld_mut(v_rows + size_t(kRelExtent + c) * kRowVecs + threadIdx.x));
+  if (threadIdx.x == 0) ingine::gpu::st_mut(ring_pos + slot, int64_t(pos));
 }
 
 __global__ void bounds_kernel(const int* __restrict__ kpos, int L, int4* __restrict__ bounds) {
@@ -1158,7 +1412,7 @@ __global__ void bounds_kernel(const int* __restrict__ kpos, int L, int4* __restr
 #pragma unroll
   for (int i = 0; i < BK / 32; ++i) {
     const int j = tile * BK + i * 32 + lane;
-    const int kp = j < L ? kpos[j] : -1;
+    const int kp = j < L ? ingine::gpu::ld_mut(kpos + j) : -1;
     if (kp >= 0) {
       lo = min(lo, kp);
       hi = max(hi, kp);
@@ -1171,7 +1425,7 @@ __global__ void bounds_kernel(const int* __restrict__ kpos, int L, int4* __restr
     hi = max(hi, __shfl_xor_sync(0xffffffffu, hi, o));
     valid += __shfl_xor_sync(0xffffffffu, valid, o);
   }
-  if (lane == 0) bounds[tile] = make_int4(lo, hi, valid == BK ? 1 : 0, valid > 0 ? 1 : 0);
+  if (lane == 0) ingine::gpu::st_mut(bounds + tile, make_int4(lo, hi, valid == BK ? 1 : 0, valid > 0 ? 1 : 0));
 }
 
 }  // namespace

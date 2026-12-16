@@ -14,10 +14,9 @@
 #include "core/host_memory.h"
 #include "kernels/moe/moe.h"
 #include "kernels/moe/paged_experts.h"
+#include "core/gpu_compat.h"
 #include "model/model_data.h"
 #include "model/paged_expert_policy.h"
-
-#include <cuda_runtime.h>
 
 #include <array>
 #include <cstddef>

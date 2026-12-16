@@ -31,8 +31,7 @@
 #include "model/thermal_kv_1021.h"
 #include "text/tokenizer.h"
 
-#include <cuda_fp8.h>
-#include <cuda_runtime.h>
+#include "core/gpu_compat.h"
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
@@ -73,32 +72,11 @@ const char* const kBranchOnly = "not available on main; use branch repro/thermal
 
 double elapsed_s(Clock::time_point t0) { return std::chrono::duration<double>(Clock::now() - t0).count(); }
 
-inline float act_to_f32(ActT x) {
-#if INGINE_ACT_FP16
-  return __half2float(x);
-#else
-  return __bfloat162float(x);
-#endif
-}
+inline float act_to_f32(ActT x) { return act::host_to_float(x); }
 
-inline float fp8_e4m3_to_f32(std::uint8_t b) {
-  static const std::array<float, 256> lut = [] {
-    std::array<float, 256> t{};
-    for (int i = 0; i < 256; ++i) {
-      __nv_fp8_e4m3 v;
-      v.__x = static_cast<std::uint8_t>(i);
-      t[std::size_t(i)] = float(v);
-    }
-    return t;
-  }();
-  return lut[b];
-}
+inline float fp8_e4m3_to_f32(std::uint8_t b) { return ingine::gpu::e4m3fn_to_float_portable(b); }
 
-inline std::uint8_t f32_to_fp8_e4m3(float x) {
-  const float clamped = std::max(-448.0f, std::min(448.0f, x));
-  __nv_fp8_e4m3 v(clamped);
-  return v.__x;
-}
+inline std::uint8_t f32_to_fp8_e4m3(float x) { return ingine::gpu::float_to_e4m3fn_sat_portable(x); }
 
 std::string sha256_file_path(const std::filesystem::path& p) {
   std::ifstream f(p, std::ios::binary);
@@ -638,11 +616,7 @@ void upload_kv_rows_f32(State& st, bool is_v, int fi, int row_start, int n_rows,
   } else {
     std::vector<ActT> raw(std::size_t(n_rows) * KV_DIM);
     for (std::size_t i = 0; i < raw.size(); ++i) {
-#if INGINE_ACT_FP16
-      raw[i] = __float2half_rn(src_f32[i]);
-#else
-      raw[i] = __float2bfloat16_rn(src_f32[i]);
-#endif
+      raw[i] = act::host_from_float(src_f32[i]);
     }
     CUDA_CHECK(cudaMemcpyAsync(dst, raw.data(), raw.size() * sizeof(ActT), cudaMemcpyHostToDevice, stream));
   }

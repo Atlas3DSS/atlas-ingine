@@ -2,6 +2,7 @@
 // Uses portable warp32 / CDNA wave64 logical-32 reductions (kernels/common/warp.cuh) and
 // canonical Q4_0 bit semantics matching CUDA and CPU oracles identically. Zero CUDA dependencies.
 #include "core/act.h"
+#include "core/gpu_compat.h"
 #include "core/ops.h"
 #include "kernels/common/arch_ops.cuh"
 #include "kernels/common/warp.cuh"
@@ -87,7 +88,7 @@ __global__ void embed_q4_hip_kernel(const std::int64_t* __restrict__ token, int 
     }
   }
 
-  const std::int64_t tok = token[m];
+  const std::int64_t tok = ingine::gpu::ld_mut(token + m);
   if (tok < 0 || tok >= vocab_size) {
     if (t == 0 && oob_flag != nullptr) atomicExch(oob_flag, 1u);
     return;
@@ -138,9 +139,11 @@ __global__ void embed_q4_hip_kernel(const std::int64_t* __restrict__ token, int 
     if (idx < NV) {
       const float4 x = v[k];
       const float4 w = g[k];
-      *reinterpret_cast<float4*>(o + 4 * idx) = make_float4(
-          decode_round_act(x.x * rinv * w.x, rounding_mode), decode_round_act(x.y * rinv * w.y, rounding_mode),
-          decode_round_act(x.z * rinv * w.z, rounding_mode), decode_round_act(x.w * rinv * w.w, rounding_mode));
+      ingine::gpu::st_mut(reinterpret_cast<float4*>(o + 4 * idx),
+                          make_float4(decode_round_act(x.x * rinv * w.x, rounding_mode),
+                                      decode_round_act(x.y * rinv * w.y, rounding_mode),
+                                      decode_round_act(x.z * rinv * w.z, rounding_mode),
+                                      decode_round_act(x.w * rinv * w.w, rounding_mode)));
     }
   }
 }

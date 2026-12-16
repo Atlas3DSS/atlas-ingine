@@ -47,11 +47,9 @@
 #include "kernels/common/l2.cuh"
 #include "kernels/common/mma_sm70.cuh"
 
+#include "kernels/common/arch_ops.cuh"
 #include "core/device.h"
-
-#include <cuda_bf16.h>
-#include <cuda_fp16.h>
-#include <cuda_fp8.h>
+#include "core/gpu_compat.h"
 
 #include <atomic>
 #include <cstdint>
@@ -79,15 +77,16 @@ constexpr int DOWN_WARPS = DOWN_GROUPS * DOWN_PAR;
 constexpr l2::Evict WEIGHT_L2 = l2::Evict::first;
 
 // L1::no_allocate and L2::256B prefetch hints are available from SM80 onward.
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#if defined(__CUDA_ARCH__) && !defined(__HIP_DEVICE_COMPILE__) && __CUDA_ARCH__ >= 800
 #define INGINE_MOE_LD_HINTS ".L1::no_allocate.L2::256B"
 #else
 #define INGINE_MOE_LD_HINTS ""
 #endif
 
 __device__ __forceinline__ uint4 ld_stream(const void* p, std::uint64_t pol) {
+#if defined(__CUDA_ARCH__) && !defined(__HIP_DEVICE_COMPILE__)
     uint4 v;
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#if __CUDA_ARCH__ >= 800
     if constexpr (l2::hinted<WEIGHT_L2>) {
         asm volatile("ld.global.nc.L1::no_allocate.L2::cache_hint.L2::256B.v4.u32 {%0,%1,%2,%3}, [%4], %5;"
                      : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
@@ -101,10 +100,15 @@ __device__ __forceinline__ uint4 ld_stream(const void* p, std::uint64_t pol) {
                      : "l"(p));
     }
     return v;
+#else
+    static_cast<void>(pol);
+    return *static_cast<const uint4*>(p);
+#endif
 }
 __device__ __forceinline__ uint2 ld_stream_u2(const void* p, std::uint64_t pol) {
+#if defined(__CUDA_ARCH__) && !defined(__HIP_DEVICE_COMPILE__)
     uint2 v;
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#if __CUDA_ARCH__ >= 800
     if constexpr (l2::hinted<WEIGHT_L2>) {
         asm volatile("ld.global.nc.L1::no_allocate.L2::cache_hint.L2::256B.v2.u32 {%0,%1}, [%2], %3;"
                      : "=r"(v.x), "=r"(v.y)
@@ -118,10 +122,15 @@ __device__ __forceinline__ uint2 ld_stream_u2(const void* p, std::uint64_t pol) 
                      : "l"(p));
     }
     return v;
+#else
+    static_cast<void>(pol);
+    return *static_cast<const uint2*>(p);
+#endif
 }
 __device__ __forceinline__ uint32_t ld_stream_u1(const void* p, std::uint64_t pol) {
+#if defined(__CUDA_ARCH__) && !defined(__HIP_DEVICE_COMPILE__)
     uint32_t v;
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#if __CUDA_ARCH__ >= 800
     if constexpr (l2::hinted<WEIGHT_L2>) {
         asm volatile("ld.global.nc.L1::no_allocate.L2::cache_hint.L2::256B.u32 %0, [%1], %2;"
                      : "=r"(v)
@@ -135,20 +144,34 @@ __device__ __forceinline__ uint32_t ld_stream_u1(const void* p, std::uint64_t po
                      : "l"(p));
     }
     return v;
+#else
+    static_cast<void>(pol);
+    return *static_cast<const uint32_t*>(p);
+#endif
 }
 #undef INGINE_MOE_LD_HINTS
 
 __device__ __forceinline__ uint16_t ld_scale2(const void* p, std::uint64_t pol) {
+#if defined(__CUDA_ARCH__) && !defined(__HIP_DEVICE_COMPILE__)
     uint16_t v;
     if constexpr (l2::hinted<WEIGHT_L2>) asm volatile("ld.global.nc.L2::cache_hint.u16 %0, [%1], %2;" : "=h"(v) : "l"(p), "l"(pol));
     else asm volatile("ld.global.nc.u16 %0, [%1];" : "=h"(v) : "l"(p));
     return v;
+#else
+    static_cast<void>(pol);
+    return *static_cast<const uint16_t*>(p);
+#endif
 }
 __device__ __forceinline__ uint8_t ld_scale1(const void* p, std::uint64_t pol) {
+#if defined(__CUDA_ARCH__) && !defined(__HIP_DEVICE_COMPILE__)
     uint16_t v;
     if constexpr (l2::hinted<WEIGHT_L2>) asm volatile("ld.global.nc.L2::cache_hint.u8 %0, [%1], %2;" : "=h"(v) : "l"(p), "l"(pol));
     else asm volatile("ld.global.nc.u8 %0, [%1];" : "=h"(v) : "l"(p));
     return uint8_t(v);
+#else
+    static_cast<void>(pol);
+    return *static_cast<const uint8_t*>(p);
+#endif
 }
 
 // Inputs written by earlier kernels (x, act, idx, wts, conv_state) use coherent loads in volatile asm with a
@@ -156,22 +179,51 @@ __device__ __forceinline__ uint8_t ld_scale1(const void* p, std::uint64_t pol) {
 // starts, so these loads must neither be non-coherent (.nc requires data read-only for the kernel's
 // lifetime) nor be movable above griddepcontrol.wait (an __ldg is an invariant load the compiler may hoist).
 __device__ __forceinline__ uint4 ld_dep(const void* p) {
+#if defined(__CUDA_ARCH__) && !defined(__HIP_DEVICE_COMPILE__)
     uint4 v;
     asm volatile("ld.global.v4.u32 {%0,%1,%2,%3}, [%4];"
                  : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
                  : "l"(p)
                  : "memory");
     return v;
+#elif defined(__HIP_DEVICE_COMPILE__)
+    return ingine::gpu::ld_mut(static_cast<const uint4*>(p));
+#else
+    return *static_cast<const uint4*>(p);
+#endif
 }
 __device__ __forceinline__ int ld_dep(const int* p) {
+#if defined(__CUDA_ARCH__) && !defined(__HIP_DEVICE_COMPILE__)
     int v;
     asm volatile("ld.global.s32 %0, [%1];" : "=r"(v) : "l"(p) : "memory");
     return v;
+#elif defined(__HIP_DEVICE_COMPILE__)
+    return ingine::gpu::ld_mut(p);
+#else
+    return *p;
+#endif
 }
 __device__ __forceinline__ float ld_dep(const float* p) {
+#if defined(__CUDA_ARCH__) && !defined(__HIP_DEVICE_COMPILE__)
     float v;
     asm volatile("ld.global.f32 %0, [%1];" : "=f"(v) : "l"(p) : "memory");
     return v;
+#elif defined(__HIP_DEVICE_COMPILE__)
+    return ingine::gpu::ld_mut(p);
+#else
+    return *p;
+#endif
+}
+__device__ __forceinline__ uint16_t ld_dep_u16(const void* p) {
+#if defined(__CUDA_ARCH__) && !defined(__HIP_DEVICE_COMPILE__)
+    uint16_t v;
+    asm volatile("ld.global.u16 %0, [%1];" : "=h"(v) : "l"(p) : "memory");
+    return v;
+#elif defined(__HIP_DEVICE_COMPILE__)
+    return ingine::gpu::ld_mut(static_cast<const uint16_t*>(p));
+#else
+    return *static_cast<const uint16_t*>(p);
+#endif
 }
 
 // One 32-column chunk of one row in checkpoint encoding.
@@ -314,7 +366,7 @@ __device__ __forceinline__ uint16_t e4m3_to_f16_bits_portable(uint32_t b) {
 }
 
 __device__ __forceinline__ uint32_t f16x2_from_e4m3x2(uint16_t v) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
+#if defined(__CUDA_ARCH__) && !defined(__HIP_DEVICE_COMPILE__) && __CUDA_ARCH__ >= 890
     uint32_t r;
     asm("cvt.rn.f16x2.e4m3x2 %0, %1;" : "=r"(r) : "h"(v));
     return r;
@@ -325,7 +377,7 @@ __device__ __forceinline__ uint32_t f16x2_from_e4m3x2(uint16_t v) {
 }
 
 __device__ __forceinline__ void f16x2_from_e2m1x4(uint32_t w, uint32_t (&h)[4]) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000 && \
+#if defined(__CUDA_ARCH__) && !defined(__HIP_DEVICE_COMPILE__) && __CUDA_ARCH__ >= 1000 && \
     (defined(__CUDA_ARCH_SPECIFIC__) || defined(__CUDA_ARCH_FAMILY_SPECIFIC__))
     asm("{\n"
         ".reg .b8 b0, b1, b2, b3;\n"
@@ -338,12 +390,12 @@ __device__ __forceinline__ void f16x2_from_e2m1x4(uint32_t w, uint32_t (&h)[4]) 
         : "=r"(h[0]), "=r"(h[1]), "=r"(h[2]), "=r"(h[3])
         : "r"(w));
 #else
-    // Bit-identical to cvt.rn.f16x2.e2m1x2 via single __byte_perm (zero LUT/memory traffic on SM86/SM89).
+    // Bit-identical to cvt.rn.f16x2.e2m1x2 via byte_perm (zero LUT/memory traffic on SM86/SM89/HIP).
 #pragma unroll
     for (int b = 0; b < 4; ++b) {
         const uint32_t byte = (w >> (8 * b)) & 0xffu;
         const uint32_t sel = ((byte & 7u) << 4) | (((byte >> 4) & 7u) << 12);
-        h[b] = __byte_perm(0x3E3C3800u, 0x46444240u, sel) | ((byte & 0x08u) << 12) | ((byte & 0x80u) << 24);
+        h[b] = ingine::kernels::arch::byte_perm(0x3E3C3800u, 0x46444240u, sel) | ((byte & 0x08u) << 12) | ((byte & 0x80u) << 24);
     }
 #endif
 }
@@ -447,16 +499,16 @@ __device__ __forceinline__ void decode(const Chunk<3>& ch, float factor, uint32_
             const uint32_t m1 = (c1 & 4u) ? (c1 & 3u) : (3u - (c1 & 3u));
             const uint32_t sel = m0 | ((m0 + 4u) << 4) | (m1 << 8) | ((m1 + 4u) << 12);
             const uint32_t sgn = (((~c0) & 4u) << 13) | (((~c1) & 4u) << 29);
-            const uint32_t h2 = __byte_perm(0x0000A040u, 0x403D3933u, sel) | sgn;
+            const uint32_t h2 = ingine::kernels::arch::byte_perm(0x0000A040u, 0x403D3933u, sel) | sgn;
             const float2 v = scale_h2_to_f2(h2, sch, sc_f);
             o[8 * half + b] = pack_bf16(v.x * factor, v.y * factor);
         }
     }
 }
 
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ < 700 || defined(INGINE_FORCE_SIMT_MMA))
-// Direct float2 decoders for Pascal sm_60/sm_61: avoid 1/64-rate sm_61 __hmul2 and clamp_fp16_finite,
-// while matching model.decode_experts' ActT rounding exactly for NVFP4/ATLAS2/ATLAS3.
+#if defined(__HIP_DEVICE_COMPILE__) || (defined(__CUDA_ARCH__) && (__CUDA_ARCH__ < 700 || defined(INGINE_FORCE_SIMT_MMA)))
+// Direct float2 decoders for Pascal sm_60/sm_61 and HIP M=1 sparse-token decode: avoid wasted 8-column
+// expansion when only 1 token is active while matching model.decode_experts' ActT rounding exactly.
 __device__ __forceinline__ float2 round_act_f2(float a, float b) {
 #if INGINE_ACT_FP16
     return __half22float2(__floats2half2_rn(a, b));
@@ -530,7 +582,7 @@ __device__ __forceinline__ void decode_f2(const Chunk<3>& ch, float factor, floa
             const uint32_t m1 = (c1 & 4u) ? (c1 & 3u) : (3u - (c1 & 3u));
             const uint32_t sel = m0 | ((m0 + 4u) << 4) | (m1 << 8) | ((m1 + 4u) << 12);
             const uint32_t sgn = (((~c0) & 4u) << 13) | (((~c1) & 4u) << 29);
-            const uint32_t h2 = __byte_perm(0x0000A040u, 0x403D3933u, sel) | sgn;
+            const uint32_t h2 = ingine::kernels::arch::byte_perm(0x0000A040u, 0x403D3933u, sel) | sgn;
             const float2 hv = __half22float2(*reinterpret_cast<const __half2*>(&h2));
             o[8 * half + b] = round_act_f2((hv.x * sc_f) * factor, (hv.y * sc_f) * factor);
         }
@@ -661,12 +713,12 @@ __device__ __forceinline__ void load_x(Frag<FMT>& f, const ActT* xrow, int c) {
 
 // Programmatic dependent launch (no-ops when the kernel is launched without the PDL attribute).
 __device__ __forceinline__ void pdl_wait() {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+#if defined(__CUDA_ARCH__) && !defined(__HIP_DEVICE_COMPILE__) && __CUDA_ARCH__ >= 900
     asm volatile("griddepcontrol.wait;" ::: "memory");
 #endif
 }
 __device__ __forceinline__ void pdl_trigger() {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+#if defined(__CUDA_ARCH__) && !defined(__HIP_DEVICE_COMPILE__) && __CUDA_ARCH__ >= 900
     asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
 #endif
 }
@@ -702,7 +754,7 @@ __device__ __forceinline__ void mma_frag(const Frag<FMT>& f, float (&d)[4], uint
             d[3] += pb;
         }
     }
-#elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 700 && !defined(INGINE_FORCE_SIMT_MMA)
+#elif !defined(__HIP_DEVICE_COMPILE__) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 700 && !defined(INGINE_FORCE_SIMT_MMA)
     uint32_t a[16], b[16];
     decode(f.r0, f.factor, a);
     decode(f.r1, f.factor, b);
@@ -712,6 +764,41 @@ __device__ __forceinline__ void mma_frag(const Frag<FMT>& f, float (&d)[4], uint
     for (int i = 0; i < 8; ++i)
         mma::sm70_mma_f16_acc(acc8, a[2 * i], b[2 * i], a[2 * i + 1], b[2 * i + 1], f.x[2 * i], f.x[2 * i + 1]);
     mma::sm70_reduce_acc8_to_d4(acc8, d);
+#elif defined(__HIP_DEVICE_COMPILE__) && defined(__GFX11__) && !defined(INGINE_FORCE_SIMT_MMA)
+    if (M == 1) {
+        // Single-token decode: only token 0 is active (avoid 8-column MMA expansion and shuffles).
+        float2 fa[16], fb[16];
+        decode_f2(f.r0, f.factor, fa);
+        decode_f2(f.r1, f.factor, fb);
+        const int t = threadIdx.x & 3;
+        float pa = 0.f, pb = 0.f;
+#pragma unroll
+        for (int i = 0; i < 16; ++i) {
+            const float2 fx = act::unpack2(__shfl_sync(0xffffffffu, f.x[i], t));
+            pa = fmaf(fa[i].x, fx.x, fmaf(fa[i].y, fx.y, pa));
+            pb = fmaf(fb[i].x, fx.x, fmaf(fb[i].y, fx.y, pb));
+        }
+        pa += __shfl_xor_sync(0xffffffffu, pa, 1);
+        pa += __shfl_xor_sync(0xffffffffu, pa, 2);
+        pb += __shfl_xor_sync(0xffffffffu, pb, 1);
+        pb += __shfl_xor_sync(0xffffffffu, pb, 2);
+        if (t == 0) {
+            d[0] += pa;
+            d[2] += pb;
+        }
+    } else {
+        // Multi-token verify: hoist RDNA 3 WMMA accumulator across all 8 steps -> 1 reduction instead of 8.
+        uint32_t a[16], b[16];
+        decode(f.r0, f.factor, a);
+        decode(f.r1, f.factor, b);
+        (void)mask;
+        mma::Gfx11Acc8 acc8 = mma::gfx11_acc_zero();
+#pragma unroll
+        for (int i = 0; i < 8; ++i)
+            mma::gfx11_wmma_m16n8k16_acc<!kActIsFP16>(acc8, a[2 * i], b[2 * i], a[2 * i + 1], b[2 * i + 1],
+                                                      f.x[2 * i], f.x[2 * i + 1]);
+        mma::gfx11_reduce_acc8_to_d4(acc8, d);
+    }
 #else
     uint32_t a[16], b[16];
     decode(f.r0, f.factor, a);
@@ -810,7 +897,7 @@ moe_up_kernel(const ActT* __restrict__ x, const int* __restrict__ idx, const uin
             while (kmask) {
                 const int k = __ffs(kmask) - 1;
                 kmask &= kmask - 1;
-                out[(static_cast<size_t>(n) * TOPK + k) * I + tile * (TILE / 2) + p] = ab;
+                ingine::gpu::st_mut(out + (static_cast<size_t>(n) * TOPK + k) * I + tile * (TILE / 2) + p, ab);
             }
         }
     }
@@ -990,15 +1077,15 @@ moe_down_kernel(const ActT* __restrict__ act, const int* __restrict__ idx, const
                 acc = __fadd_rn(acc, __fmul_rn(cw.y, ext[m + 1]));
                 acc = __fadd_rn(acc, __fmul_rn(cw.z, ext[m + 2]));
                 acc = __fadd_rn(acc, __fmul_rn(cw.w, ext[m + 3]));
-                out[static_cast<size_t>(m) * H + ch] = __fmul_rn(__fadd_rn(acc, ext[m + 3]), inv_sqrt5);
-                if (conv_hist) conv_hist[static_cast<size_t>(m) * H + ch] = ext[m + 3];  // for rollback
+                ingine::gpu::st_mut(out + static_cast<size_t>(m) * H + ch, __fmul_rn(__fadd_rn(acc, ext[m + 3]), inv_sqrt5));
+                if (conv_hist) ingine::gpu::st_mut(conv_hist + static_cast<size_t>(m) * H + ch, ext[m + 3]);  // for rollback
             }
         }
 #pragma unroll
         for (int j = 0; j < 3; ++j)
 #pragma unroll
             for (int m = 1; m <= MAXM; ++m)  // constant indices keep ext[] in registers
-                if (m == M) conv_state[j * H + ch] = ext[m + j];
+                if (m == M) ingine::gpu::st_mut(conv_state + j * H + ch, ext[m + j]);
     }
 }
 
@@ -2407,8 +2494,7 @@ moe_up_exl3_kernel(const ActT* __restrict__ x, const int* __restrict__ idx, cons
             float v[4];
 #pragma unroll
             for (int i = 0; i < 4; ++i) {
-                uint16_t raw;
-                asm volatile("ld.global.u16 %0, [%1];" : "=h"(raw) : "l"(xm + i) : "memory");
+                const uint16_t raw = ld_dep_u16(xm + i);
                 v[i] = act::bits_to_float(raw) * r_in[i];
             }
             exl3::fwht_128_warp(v, lane);
@@ -2438,12 +2524,18 @@ moe_up_exl3_kernel(const ActT* __restrict__ x, const int* __restrict__ idx, cons
     const uint8_t* w_e = w_ptrs ? w_ptrs[e] : (w + size_t(e) * NT * KT * TILE_BYTES);
     const __half* rout_e = rout_ptrs ? reinterpret_cast<const __half*>(rout_ptrs[e]) : (rout + size_t(e) * (2 * I));
     auto run_side = [&](int side, int nt0, float (&acc)[8][4]) {
+#if defined(__HIP_DEVICE_COMPILE__)
+#pragma unroll 1
+#else
 #pragma unroll
+#endif
         for (int nt_l = 0; nt_l < 8; ++nt_l) {
             float d[4] = {0.f, 0.f, 0.f, 0.f};
             const uint8_t* w_row = w_e + (size_t(nt0 + nt_l) * KT + warp * 8) * TILE_BYTES;
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ < 700 || defined(INGINE_FORCE_SIMT_MMA))
-            // Pascal sm_60/sm_61 EXL3 fast path: direct float2 MCG decode + active-token-only dot products
+#if (defined(__HIP_DEVICE_COMPILE__) && (!defined(__GFX11__) || defined(INGINE_FORCE_SIMT_MMA))) || \
+    (!defined(__HIP_DEVICE_COMPILE__) && defined(__CUDA_ARCH__) &&                                \
+     (__CUDA_ARCH__ < 700 || defined(INGINE_FORCE_SIMT_MMA)))
+            // Pascal sm_60/sm_61 and non-gfx11 HIP EXL3 fast path: direct float2 MCG decode + active-token-only dot products
             // (12.8x fewer shuffles and up to 8x fewer FMAs vs 8-column SIMT MMA emulation).
             if constexpr (M1) {
                 float pa = 0.f, pb = 0.f;
@@ -2495,7 +2587,7 @@ moe_up_exl3_kernel(const ActT* __restrict__ x, const int* __restrict__ idx, cons
                     else if (m == 2 * ti + 1) { d[1] = pa[m]; d[3] = pb[m]; }
                 }
             }
-#elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 700 && !defined(INGINE_FORCE_SIMT_MMA)
+#elif !defined(__HIP_DEVICE_COMPILE__) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 700 && !defined(INGINE_FORCE_SIMT_MMA)
             float acc8[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
 #pragma unroll
             for (int kt_l = 0; kt_l < 8; ++kt_l) {
@@ -2505,6 +2597,38 @@ moe_up_exl3_kernel(const ActT* __restrict__ x, const int* __restrict__ idx, cons
                 mma::sm70_mma_f16_acc(acc8, h01, h45, h23, h67, xb0[kt_l], xb1[kt_l]);
             }
             mma::sm70_reduce_acc8_to_d4(acc8, d);
+#elif defined(__HIP_DEVICE_COMPILE__) && defined(__GFX11__) && !defined(INGINE_FORCE_SIMT_MMA)
+            if constexpr (M1) {
+                float pa = 0.f, pb = 0.f;
+#pragma unroll 1
+                for (int kt_l = 0; kt_l < 8; ++kt_l) {
+                    const uint32_t* tw = reinterpret_cast<const uint32_t*>(w_row + kt_l * TILE_BYTES);
+                    float2 f01, f23, f45, f67;
+                    exl3::dq8_mcg_f2<BITS>([&](int wi) { return ld_stream_u1(tw + wi, wpol); }, lane, f01, f23, f45, f67);
+                    const uint32_t ux0 = __shfl_sync(0xffffffffu, xb0[kt_l], ti);
+                    const uint32_t ux1 = __shfl_sync(0xffffffffu, xb1[kt_l], ti);
+                    const float2 fx0 = __half22float2(*reinterpret_cast<const __half2*>(&ux0));
+                    const float2 fx1 = __half22float2(*reinterpret_cast<const __half2*>(&ux1));
+                    pa = fmaf(f01.x, fx0.x, fmaf(f01.y, fx0.y, fmaf(f23.x, fx1.x, fmaf(f23.y, fx1.y, pa))));
+                    pb = fmaf(f45.x, fx0.x, fmaf(f45.y, fx0.y, fmaf(f67.x, fx1.x, fmaf(f67.y, fx1.y, pb))));
+                }
+                pa += __shfl_xor_sync(0xffffffffu, pa, 1);
+                pa += __shfl_xor_sync(0xffffffffu, pa, 2);
+                pb += __shfl_xor_sync(0xffffffffu, pb, 1);
+                pb += __shfl_xor_sync(0xffffffffu, pb, 2);
+                d[0] = pa;
+                d[2] = pb;
+            } else {
+                mma::Gfx11Acc8 acc8 = mma::gfx11_acc_zero();
+#pragma unroll 1
+                for (int kt_l = 0; kt_l < 8; ++kt_l) {
+                    const uint32_t* tw = reinterpret_cast<const uint32_t*>(w_row + kt_l * TILE_BYTES);
+                    uint32_t h01, h23, h45, h67;
+                    exl3::dq8_mcg<BITS>([&](int wi) { return ld_stream_u1(tw + wi, wpol); }, lane, h01, h23, h45, h67);
+                    mma::gfx11_wmma_m16n8k16_acc<false>(acc8, h01, h45, h23, h67, xb0[kt_l], xb1[kt_l]);
+                }
+                mma::gfx11_reduce_acc8_to_d4(acc8, d);
+            }
 #else
 #pragma unroll
             for (int kt_l = 0; kt_l < 8; ++kt_l) {
@@ -2676,8 +2800,7 @@ moe_down_exl3_kernel(const ActT* __restrict__ act, const int* __restrict__ idx, 
             float v[4];
 #pragma unroll
             for (int i = 0; i < 4; ++i) {
-                uint16_t raw;
-                asm volatile("ld.global.u16 %0, [%1];" : "=h"(raw) : "l"(am + i) : "memory");
+                const uint16_t raw = ld_dep_u16(am + i);
                 v[i] = act::bits_to_float(raw) * r_in[i];
             }
             exl3::fwht_128_warp(v, lane);
@@ -2706,11 +2829,17 @@ moe_down_exl3_kernel(const ActT* __restrict__ act, const int* __restrict__ idx, 
     const uint8_t* w_e = w_ptrs ? w_ptrs[e] : (w + size_t(e) * NT * KT * TILE_BYTES);
     const __half* rout_e = rout_ptrs ? reinterpret_cast<const __half*>(rout_ptrs[e]) : (rout + size_t(e) * H);
     const int nt0 = blk * 8;
+#if defined(__HIP_DEVICE_COMPILE__)
+#pragma unroll 1
+#else
 #pragma unroll
+#endif
     for (int nt_l = 0; nt_l < 8; ++nt_l) {
         float d[4] = {0.f, 0.f, 0.f, 0.f};
         const uint8_t* w_row = w_e + (size_t(nt0 + nt_l) * KT + warp * 8) * TILE_BYTES;
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ < 700 || defined(INGINE_FORCE_SIMT_MMA))
+#if (defined(__HIP_DEVICE_COMPILE__) && (!defined(__GFX11__) || defined(INGINE_FORCE_SIMT_MMA))) || \
+    (!defined(__HIP_DEVICE_COMPILE__) && defined(__CUDA_ARCH__) &&                                \
+     (__CUDA_ARCH__ < 700 || defined(INGINE_FORCE_SIMT_MMA)))
         if constexpr (M1) {
             float pa = 0.f, pb = 0.f;
 #pragma unroll
@@ -2761,7 +2890,7 @@ moe_down_exl3_kernel(const ActT* __restrict__ act, const int* __restrict__ idx, 
                 else if (m == 2 * ti + 1) { d[1] = pa[m]; d[3] = pb[m]; }
             }
         }
-#elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 700 && !defined(INGINE_FORCE_SIMT_MMA)
+#elif !defined(__HIP_DEVICE_COMPILE__) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 700 && !defined(INGINE_FORCE_SIMT_MMA)
         float acc8[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
 #pragma unroll
         for (int kt_l = 0; kt_l < 8; ++kt_l) {
@@ -2771,6 +2900,38 @@ moe_down_exl3_kernel(const ActT* __restrict__ act, const int* __restrict__ idx, 
             mma::sm70_mma_f16_acc(acc8, h01, h45, h23, h67, xb0[kt_l], xb1[kt_l]);
         }
         mma::sm70_reduce_acc8_to_d4(acc8, d);
+#elif defined(__HIP_DEVICE_COMPILE__) && defined(__GFX11__) && !defined(INGINE_FORCE_SIMT_MMA)
+        if constexpr (M1) {
+            float pa = 0.f, pb = 0.f;
+#pragma unroll 1
+            for (int kt_l = 0; kt_l < 8; ++kt_l) {
+                const uint32_t* tw = reinterpret_cast<const uint32_t*>(w_row + kt_l * TILE_BYTES);
+                float2 f01, f23, f45, f67;
+                exl3::dq8_mcg_f2<BITS>([&](int wi) { return ld_stream_u1(tw + wi, wpol); }, lane, f01, f23, f45, f67);
+                const uint32_t ux0 = __shfl_sync(0xffffffffu, xb0[kt_l], ti);
+                const uint32_t ux1 = __shfl_sync(0xffffffffu, xb1[kt_l], ti);
+                const float2 fx0 = __half22float2(*reinterpret_cast<const __half2*>(&ux0));
+                const float2 fx1 = __half22float2(*reinterpret_cast<const __half2*>(&ux1));
+                pa = fmaf(f01.x, fx0.x, fmaf(f01.y, fx0.y, fmaf(f23.x, fx1.x, fmaf(f23.y, fx1.y, pa))));
+                pb = fmaf(f45.x, fx0.x, fmaf(f45.y, fx0.y, fmaf(f67.x, fx1.x, fmaf(f67.y, fx1.y, pb))));
+            }
+            pa += __shfl_xor_sync(0xffffffffu, pa, 1);
+            pa += __shfl_xor_sync(0xffffffffu, pa, 2);
+            pb += __shfl_xor_sync(0xffffffffu, pb, 1);
+            pb += __shfl_xor_sync(0xffffffffu, pb, 2);
+            d[0] = pa;
+            d[2] = pb;
+        } else {
+            mma::Gfx11Acc8 acc8 = mma::gfx11_acc_zero();
+#pragma unroll 1
+            for (int kt_l = 0; kt_l < 8; ++kt_l) {
+                const uint32_t* tw = reinterpret_cast<const uint32_t*>(w_row + kt_l * TILE_BYTES);
+                uint32_t h01, h23, h45, h67;
+                exl3::dq8_mcg<BITS>([&](int wi) { return ld_stream_u1(tw + wi, wpol); }, lane, h01, h23, h45, h67);
+                mma::gfx11_wmma_m16n8k16_acc<false>(acc8, h01, h45, h23, h67, xb0[kt_l], xb1[kt_l]);
+            }
+            mma::gfx11_reduce_acc8_to_d4(acc8, d);
+        }
 #else
 #pragma unroll
         for (int kt_l = 0; kt_l < 8; ++kt_l) {
@@ -2882,8 +3043,7 @@ moe_down_combine_conv_kernel(const ActT* __restrict__ ws, const float* __restric
 #pragma unroll
             for (int k = 0; k < TOPK; ++k) {
                 const int sl = m * TOPK + k;
-                uint16_t raw;
-                asm volatile("ld.global.u16 %0, [%1];" : "=h"(raw) : "l"(ws + size_t(sl) * H + ch) : "memory");
+                const uint16_t raw = ld_dep_u16(ws + size_t(sl) * H + ch);
                 s = __fadd_rn(s, __fmul_rn(ld_dep(wts + sl), act::bits_to_float(raw)));
             }
             ext[m + 3] = bf16_round(s);
@@ -2900,15 +3060,15 @@ moe_down_combine_conv_kernel(const ActT* __restrict__ ws, const float* __restric
             acc = __fadd_rn(acc, __fmul_rn(cw.y, ext[m + 1]));
             acc = __fadd_rn(acc, __fmul_rn(cw.z, ext[m + 2]));
             acc = __fadd_rn(acc, __fmul_rn(cw.w, ext[m + 3]));
-            out[size_t(m) * H + ch] = __fmul_rn(__fadd_rn(acc, ext[m + 3]), inv_sqrt5);
-            if (conv_hist) conv_hist[size_t(m) * H + ch] = ext[m + 3];
+            ingine::gpu::st_mut(out + size_t(m) * H + ch, __fmul_rn(__fadd_rn(acc, ext[m + 3]), inv_sqrt5));
+            if (conv_hist) ingine::gpu::st_mut(conv_hist + size_t(m) * H + ch, ext[m + 3]);
         }
     }
 #pragma unroll
     for (int j = 0; j < 3; ++j)
 #pragma unroll
         for (int m = 1; m <= MAXM; ++m)
-            if (m == M) conv_state[j * H + ch] = ext[m + j];
+            if (m == M) ingine::gpu::st_mut(conv_state + j * H + ch, ext[m + j]);
 }
 
 void require(bool ok, const char* what) {
@@ -2919,6 +3079,7 @@ void require(bool ok, const char* what) {
 // (programmatic dependent launch, captured as a programmatic edge in CUDA graphs).
 template <typename... Params, typename... Args>
 void launch(void (*kernel)(Params...), dim3 grid, int threads, bool pdl, cudaStream_t stream, Args... args) {
+#if defined(INGINE_BACKEND_CUDA) && INGINE_BACKEND_CUDA
     cudaLaunchConfig_t cfg = {};
     cfg.gridDim = grid;
     cfg.blockDim = dim3(threads);
@@ -2929,6 +3090,11 @@ void launch(void (*kernel)(Params...), dim3 grid, int threads, bool pdl, cudaStr
     cfg.attrs = attr;
     cfg.numAttrs = (pdl && current_sm_major() >= 9) ? 1 : 0;
     CUDA_CHECK(cudaLaunchKernelEx(&cfg, kernel, static_cast<Params>(args)...));
+#else
+    static_cast<void>(pdl);
+    kernel<<<grid, dim3(threads), 0, stream>>>(static_cast<Params>(args)...);
+    CUDA_CHECK(cudaGetLastError());
+#endif
 }
 
 bool use_nvfp4_dp4a() {
@@ -2941,6 +3107,7 @@ bool use_nvfp4_dp4a() {
 
 template <typename KernelT>
 void set_max_shared_once(KernelT kernel, std::atomic<uint32_t>& done_mask) {
+#if defined(INGINE_BACKEND_CUDA) && INGINE_BACKEND_CUDA
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess) return;
     const uint32_t bit = 1u << (dev & 31);
@@ -2949,6 +3116,10 @@ void set_max_shared_once(KernelT kernel, std::atomic<uint32_t>& done_mask) {
                                    cudaSharedmemCarveoutMaxShared);
         done_mask.fetch_or(bit, std::memory_order_release);
     }
+#else
+    static_cast<void>(kernel);
+    static_cast<void>(done_mask);
+#endif
 }
 
 }  // namespace

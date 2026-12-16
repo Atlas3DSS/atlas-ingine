@@ -105,7 +105,7 @@ SafetensorsFile::SafetensorsFile(std::unique_ptr<WeightPack> pack)
 }
 
 void SafetensorsFile::init_from_pack(std::unique_ptr<WeightPack> pack) {
-    pack_        = std::move(pack);
+    pack_        = std::shared_ptr<WeightPack>(std::move(pack));
     file_size_   = pack_->file_size();
     data_offset_ = pack_->data_offset();
     metadata_    = pack_->metadata();
@@ -465,6 +465,8 @@ void SafetensorsFile::read_range_direct(std::uint64_t offset, std::uint64_t byte
 #if defined(_WIN32)
                     void* p = ::_aligned_malloc(n, 4096);
                     if (p == nullptr) { return false; }
+                    // Pre-fault newly allocated thread-local scratch pages once on growth.
+                    std::memset(p, 0, n);
                     ::_aligned_free(ptr);
                     ptr = p;
                     cap = n;
@@ -479,6 +481,9 @@ void SafetensorsFile::read_range_direct(std::uint64_t offset, std::uint64_t byte
                     const std::size_t alloc_n = (n + align - 1u) & ~(align - 1u);
                     void* p                   = nullptr;
                     if (::posix_memalign(&p, align, alloc_n) != 0 || p == nullptr) { return false; }
+                    // Pre-fault newly allocated thread-local scratch pages once on growth so
+                    // O_DIRECT bounce reads target physically backed pages rather than demand-zero PTEs.
+                    std::memset(p, 0, alloc_n);
                     std::free(ptr);
                     ptr = p;
                     cap = alloc_n;

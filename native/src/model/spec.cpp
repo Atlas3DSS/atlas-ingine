@@ -37,14 +37,22 @@ Widths verify_widths(const Runtime& rt) {
 }  // namespace
 
 SpecLoop::SpecLoop(Runtime& rt, Drafter& drafter)
-    : rt_(rt), drafter_(drafter), width_(sizeof(std::int32_t)), width_host_(sizeof(std::int32_t)),
-      record_(sizeof(VerifyRecord)), forced_window_(kd::BLOCK * sizeof(std::int32_t)) {
+    : rt_(rt),
+      drafter_(drafter),
+      width_(sizeof(std::int32_t)),
+      width_host_(sizeof(std::int32_t)),
+      record_dev_(sizeof(VerifyRecord)),
+      record_host_(sizeof(VerifyRecord)),
+      forced_window_dev_(kd::BLOCK * sizeof(std::int32_t)),
+      forced_window_host_(kd::BLOCK * sizeof(std::int32_t)) {
   if (drafter.stream() != rt.stream()) throw std::invalid_argument("SpecLoop: drafter and runtime streams differ");
   const Widths widths = verify_widths(rt);
   // the draft outputs live at fixed addresses: one draft names them (its scratch rows are reset)
   draft_ = drafter.draft(0, 0, 0.f);
   drafter.reset();
   width_.fill(0);
+  record_dev_.fill(0);
+  forced_window_dev_.fill(0);
   const float threshold = rt.options().spec_threshold;
   if (rt.has_verify_graph()) {
     verify_ = rt.try_capture_switch(
@@ -70,7 +78,7 @@ SpecLoop::SpecLoop(Runtime& rt, Drafter& drafter)
     round.m = static_cast<const std::int32_t*>(width_.p);
     round.accepted = &scratch.result->accepted;
     round.next_greedy = &scratch.result->next;
-    round.next_sampled = &static_cast<VerifyRecord*>(record_.device_ptr())->next;  // sample_from_probs
+    round.next_sampled = &static_cast<VerifyRecord*>(record_dev_.p)->next;  // sample_from_probs (device VRAM)
     drafter.bind_round(round);
   }
   CUDA_CHECK(cudaEventCreateWithFlags(&done_, cudaEventDisableTiming));
@@ -119,10 +127,10 @@ void SpecLoop::record_accept_for_width(int m, cudaStream_t stream) {
   const int V = drafter_.vocab();
   const Drafter::AcceptScratch& scratch = drafter_.accept_scratch();
   const auto* width = static_cast<const std::int32_t*>(width_.p);
-  auto* record = static_cast<VerifyRecord*>(record_.device_ptr());
+  auto* record = static_cast<VerifyRecord*>(record_dev_.p);
   // forced replay: the drafts are compared with the forced tokens (the argmax still runs, for the timing)
   const auto* target =
-      accept_key_.forced ? static_cast<const std::int32_t*>(forced_window_.device_ptr()) : scratch.target;
+      accept_key_.forced ? static_cast<const std::int32_t*>(forced_window_dev_.p) : scratch.target;
   const float* logits = static_cast<const float*>(rt_.buffers(m).logits.data);
   const int n = m - 1;
   if (accept_key_.greedy) {
@@ -180,8 +188,8 @@ void SpecLoop::generate(std::int32_t token, int max_new_tokens, const Sampling& 
   const bool greedy = sampling.temperature <= 0.f || forced;  // forced: acceptance by equality
   const int V = drafter_.vocab();
   const Drafter::AcceptScratch& scratch = drafter_.accept_scratch();
-  auto* record_dev = static_cast<VerifyRecord*>(record_.device_ptr());
-  const auto* record = static_cast<const VerifyRecord*>(record_.data());
+  auto* record_dev = static_cast<VerifyRecord*>(record_dev_.p);
+  const auto* record = static_cast<const VerifyRecord*>(record_host_.data());
   prepare_accept(sampling);
   if (sampling.temperature > 0.f) drafter_.set_seed(splitmix64(rng.seed ^ splitmix64(rng.counter++)));
 
@@ -261,9 +269,11 @@ void SpecLoop::generate(std::int32_t token, int max_new_tokens, const Sampling& 
       rt_.state().paged_kv->ensure_decode_pages(P, kd::BLOCK, stream);
     }
     if (forced) {  // the forced tokens after the anchor (forced[emitted - 1]); the accept graph reads them
-      auto* w = static_cast<std::int32_t*>(forced_window_.data());
+      auto* w = static_cast<std::int32_t*>(forced_window_host_.data());
       for (int i = 0; i < kd::BLOCK; ++i)
         w[i] = std::size_t(emitted + i) < sampling.forced.size() ? sampling.forced[emitted + i] : 0;
+      CUDA_CHECK(cudaMemcpyAsync(forced_window_dev_.p, w, kd::BLOCK * sizeof(std::int32_t), cudaMemcpyHostToDevice,
+                                 stream));
       events.emplace_back();
       record_event(0);
     }
@@ -275,11 +285,11 @@ void SpecLoop::generate(std::int32_t token, int max_new_tokens, const Sampling& 
     if (!use_verify_graph) {
       record_spec_execution(true, false);
       verify_select_eager(draft_.conf, draft_.tokens, rt_.options().spec_threshold, verify_widths(rt_), rt_.tokens(),
-                          static_cast<std::int32_t*>(width_.p), static_cast<std::int32_t*>(width_host_.device_ptr()),
-                          stream);
+                          static_cast<std::int32_t*>(width_.p), nullptr, stream);
+      CUDA_CHECK(cudaMemcpyAsync(width_host_.data(), width_.p, sizeof(std::int32_t), cudaMemcpyDeviceToHost, stream));
       CUDA_CHECK(cudaEventRecord(width_ready_, stream));
       CUDA_CHECK(cudaEventSynchronize(width_ready_));
-      selected_m = *static_cast<const volatile std::int32_t*>(width_host_.data());
+      selected_m = *static_cast<const std::int32_t*>(width_host_.data());
       rt_.record_save_verify(selected_m, stream);
       rt_.run_step(selected_m);
     } else if (rt_.hooked_active()) {
@@ -301,6 +311,8 @@ void SpecLoop::generate(std::int32_t token, int max_new_tokens, const Sampling& 
       record_accept_for_width(selected_m, stream);
     }
     if (!greedy) kh::sample_from_probs(scratch.resid, 1, V, V, rng, &record_dev->next, stream);
+    CUDA_CHECK(cudaMemcpyAsync(record_host_.data(), record_dev_.p, sizeof(VerifyRecord), cudaMemcpyDeviceToHost,
+                               stream));
     CUDA_CHECK(cudaEventRecord(done_, stream));
     if (forced) record_event(1);
     drafter_.advance(P);

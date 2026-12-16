@@ -74,13 +74,15 @@ struct ProjEpi {
   float* out;                // [M, R]
   __device__ int input_of(int row) const {
     for (int s = 0; s < nseg; ++s) {
-      const int b = __ldg(segments + 3 * s), e = __ldg(segments + 3 * s + 1);
-      if (row >= b && row < e) return __ldg(segments + 3 * s + 2);
+      const int b = ingine::gpu::ld_mut(segments + 3 * s), e = ingine::gpu::ld_mut(segments + 3 * s + 1);
+      if (row >= b && row < e) return ingine::gpu::ld_mut(segments + 3 * s + 2);
     }
     return -1;
   }
   __device__ const ActT* x_of(int i) const { return xin + size_t(i) * M * H; }
-  __device__ void store1(int row, int m, float v) const { out[size_t(m) * R + row] = round_bf16(v); }
+  __device__ void store1(int row, int m, float v) const {
+    ingine::gpu::st_mut(out + size_t(m) * R + row, round_bf16(v));
+  }
 };
 
 template <int M, int KStride>
@@ -93,13 +95,13 @@ struct ProjRawEpi {
   float* out;
   __device__ int input_of(int row) const {
     for (int s = 0; s < nseg; ++s) {
-      const int b = __ldg(segments + 3 * s), e = __ldg(segments + 3 * s + 1);
-      if (row >= b && row < e) return __ldg(segments + 3 * s + 2);
+      const int b = ingine::gpu::ld_mut(segments + 3 * s), e = ingine::gpu::ld_mut(segments + 3 * s + 1);
+      if (row >= b && row < e) return ingine::gpu::ld_mut(segments + 3 * s + 2);
     }
     return -1;
   }
   __device__ const ActT* x_of(int i) const { return xin + size_t(i) * M * KStride; }
-  __device__ void store1(int row, int m, float v) const { out[size_t(m) * R + row] = v; }
+  __device__ void store1(int row, int m, float v) const { ingine::gpu::st_mut(out + size_t(m) * R + row, v); }
 };
 
 template <int M>
@@ -112,7 +114,7 @@ struct HeadEpi {
   __device__ int input_of(int) const { return 0; }
   __device__ const ActT* x_of(int) const { return x; }
   __device__ void store1(int row, int m, float v) const {
-    out[size_t(m) * V + row] = tanhf(round_bf16(v) / 30.f) * 30.f;
+    ingine::gpu::st_mut(out + size_t(m) * V + row, tanhf(round_bf16(v) / 30.f) * 30.f);
   }
 };
 
@@ -126,7 +128,9 @@ struct GemvEpi {
   float* out;  // [M, R]
   __device__ int input_of(int) const { return 0; }
   __device__ const ActT* x_of(int) const { return x; }
-  __device__ void store1(int row, int m, float v) const { out[size_t(m) * R + row] = round_bf16(v); }
+  __device__ void store1(int row, int m, float v) const {
+    ingine::gpu::st_mut(out + size_t(m) * R + row, round_bf16(v));
+  }
 };
 
 template <int M>
@@ -142,7 +146,7 @@ struct ConvEpi {
   __device__ const ActT* x_of(int) const { return x; }
   __device__ void load_ext(int c, const float (&acc)[M], float (&ext)[M + 3]) const {
 #pragma unroll
-    for (int j = 0; j < 3; ++j) ext[j] = state[j * H + c];
+    for (int j = 0; j < 3; ++j) ext[j] = ingine::gpu::ld_mut(state + j * H + c);
 #pragma unroll
     for (int m = 0; m < M; ++m) ext[3 + m] = round_bf16(acc[m]);
   }
@@ -150,7 +154,7 @@ struct ConvEpi {
     const float4 cw = __ldg(reinterpret_cast<const float4*>(conv_w) + c);
     const float s = cw.x * ext[m] + cw.y * ext[m + 1] + cw.z * ext[m + 2] + cw.w * ext[m + 3];
     out[size_t(m) * H + c] = (s + ext[m + 3]) * (1.f / sqrtf(5.f));
-    if (hist) hist[size_t(m) * H + c] = ext[m + 3];
+    if (hist) ingine::gpu::st_mut(hist + size_t(m) * H + c, ext[m + 3]);
   }
   // lane-parallel (all lanes of the group hold every token's sum)
   __device__ void store(int c, const float (&acc)[M], int gl, unsigned mask) const {
@@ -162,7 +166,7 @@ struct ConvEpi {
     __syncwarp(mask);  // the group has read the old state before it is overwritten
 #pragma unroll
     for (int j = 0; j < 3; ++j)
-      if (gl == 8 + j) state[j * H + c] = ext[M + j];
+      if (gl == 8 + j) ingine::gpu::st_mut(state + j * H + c, ext[M + j]);
   }
   // one thread per channel
   __device__ void store_row(int c, const float (&acc)[M]) const {
@@ -171,7 +175,7 @@ struct ConvEpi {
 #pragma unroll
     for (int m = 0; m < M; ++m) token(c, m, ext);
 #pragma unroll
-    for (int j = 0; j < 3; ++j) state[j * H + c] = ext[M + j];
+    for (int j = 0; j < 3; ++j) ingine::gpu::st_mut(state + j * H + c, ext[M + j]);
   }
 };
 
@@ -188,7 +192,7 @@ __global__ void __launch_bounds__(BLOCK) gemv_kernel(const uint8_t* __restrict__
 
   const int gl = threadIdx.x % LANES;
   const int row = (blockIdx.x * BLOCK + threadIdx.x) / LANES;
-#if INGINE_ACT_FP16 && defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 890
+#if INGINE_ACT_FP16 && defined(__CUDA_ARCH__) && !defined(__HIP_DEVICE_COMPILE__) && __CUDA_ARCH__ < 890
   if constexpr (FP8) {
     // Pre-Ada FP16-activation fast path (Volta sm_70 / Turing sm_75 / Pascal sm_60/61):
     // Zero-SMEM full-row weight prefetch + L1-cached __ldg activations + branchless 3-op e4m3x2_to_half2_m8
@@ -251,7 +255,7 @@ __global__ void __launch_bounds__(BLOCK) gemv_kernel(const uint8_t* __restrict__
     for (int j = 0; j < EPC; ++j) acc = fmaf(wf[j], xf[j], acc);
   }
 
-  float v[1] = {group_sum<LANES>(acc) * (FP8 ? __ldg(w_scale + row) : 1.f)};
+  float v[1] = {group_sum<LANES>(acc) * (FP8 ? ingine::gpu::ld_mut(w_scale + row) : 1.f)};
   if constexpr (Epi::kScatter) {
     if (gl == 0) epi.store1(row, 0, v[0]);
   } else {
@@ -269,17 +273,17 @@ __device__ __forceinline__ void mma_bf16(float (&c)[4], uint32_t a0, uint32_t a1
 // 2 E4M3 (low 16 bits of u) -> Act2T. On pre-Ada FP16 builds (sm_60/61/70/75), use exact 3-op E4M3 * 2^-8 -> FP16x2
 // (adapted from ashalliants/ninfer-3090 @ 8ea67ce, Apache-2.0) and fold * 256.f into the epilogue scale.
 __device__ __forceinline__ uint32_t e4m3x2_to_mma_act2(uint32_t u) {
-#if INGINE_ACT_FP16 && defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 890
+#if INGINE_ACT_FP16 && defined(__CUDA_ARCH__) && !defined(__HIP_DEVICE_COMPILE__) && __CUDA_ARCH__ < 890
   return e4m3x2_to_half2_m8(u);
 #elif INGINE_ACT_FP16
   return act::e4m3x2_to_half2_bits(u);
-#elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000 && \
+#elif defined(__CUDA_ARCH__) && !defined(__HIP_DEVICE_COMPILE__) && __CUDA_ARCH__ >= 1000 && \
     (defined(__CUDA_ARCH_SPECIFIC__) || defined(__CUDA_ARCH_FAMILY_SPECIFIC__)) && defined(__CUDACC_VER_MAJOR__) && \
     (__CUDACC_VER_MAJOR__ > 13 || (__CUDACC_VER_MAJOR__ == 13 && __CUDACC_VER_MINOR__ >= 2))
   uint32_t r;
   asm("cvt.rn.bf16x2.e4m3x2 %0, %1;" : "=r"(r) : "h"(static_cast<unsigned short>(u)));
   return r;
-#elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
+#elif defined(__CUDA_ARCH__) && !defined(__HIP_DEVICE_COMPILE__) && __CUDA_ARCH__ >= 890
   uint32_t h2;
   asm("cvt.rn.f16x2.e4m3x2 %0, %1;" : "=r"(h2) : "h"(static_cast<unsigned short>(u)));
   const float2 f = __half22float2(*reinterpret_cast<const __half2*>(&h2));
@@ -318,21 +322,28 @@ __global__ void __launch_bounds__(32 * SPLITK) gemv_mma_kernel(const uint8_t* __
   const int ia = ra < rows ? epi.input_of(ra) : -1, ib = rb < rows ? epi.input_of(rb) : -1;
   const int c0 = warp * KS + t * CPL;
 
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 700 && !defined(INGINE_FORCE_SIMT_MMA)
+#if defined(__CUDA_ARCH__) && !defined(__HIP_DEVICE_COMPILE__) && __CUDA_ARCH__ == 700 && !defined(INGINE_FORCE_SIMT_MMA)
   constexpr bool kSm70Hmma = !FORCE_SIMT;
+  constexpr bool kGfx11Wmma = false;
   constexpr bool kSimtMma = FORCE_SIMT;
-#elif defined(__CUDA_ARCH__) && (__CUDA_ARCH__ < 700 || defined(INGINE_FORCE_SIMT_MMA))
+#elif defined(__HIP_DEVICE_COMPILE__) && defined(__GFX11__) && !defined(INGINE_FORCE_SIMT_MMA)
   constexpr bool kSm70Hmma = false;
+  constexpr bool kGfx11Wmma = !FORCE_SIMT;
+  constexpr bool kSimtMma = FORCE_SIMT;
+#elif defined(__CUDA_ARCH__) && !defined(__HIP_DEVICE_COMPILE__) && (__CUDA_ARCH__ < 700 || defined(INGINE_FORCE_SIMT_MMA))
+  constexpr bool kSm70Hmma = false;
+  constexpr bool kGfx11Wmma = false;
   constexpr bool kSimtMma = true;
 #else
   constexpr bool kSm70Hmma = false;
-  constexpr bool kSimtMma = false;
+  constexpr bool kGfx11Wmma = false;
+  constexpr bool kSimtMma = FORCE_SIMT;
 #endif
   bool waited = false;
   const std::uint64_t wpol = l2::policy<WEIGHT_L2>();
 
   if constexpr (kSm70Hmma) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 700 && !defined(INGINE_FORCE_SIMT_MMA)
+#if defined(__CUDA_ARCH__) && !defined(__HIP_DEVICE_COMPILE__) && __CUDA_ARCH__ == 700 && !defined(INGINE_FORCE_SIMT_MMA)
     const int qp = (lane >> 2) & 3, idx = (lane & 3) | ((lane & 16) >> 2);
     const int rv = r0 + (qp >= 2 ? 8 : 0) + idx;
     const int iv = rv < rows ? epi.input_of(rv) : -1;
@@ -402,6 +413,89 @@ __global__ void __launch_bounds__(32 * SPLITK) gemv_mma_kernel(const uint8_t* __
     cs[warp][g][2 * t + 1] = c[1];
     cs[warp][g + 8][2 * t] = c[2];
     cs[warp][g + 8][2 * t + 1] = c[3];
+#endif
+  } else if constexpr (kGfx11Wmma) {
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__GFX11__) && !defined(INGINE_FORCE_SIMT_MMA)
+    // Native AMD RDNA 3 / 3.5 (gfx11) Wave32 16x16x16 WMMA: lane l owns weight row r0 + (l & 15) and
+    // token (l & 15) (naturally replicated across wave halves) -> ZERO shuffles in K-loop and epilogue!
+    static_assert(KS % 32 == 0, "gfx11 WMMA gemv requires KS multiple of 32");
+    const int row_l = lane & 15;
+    const int rv = r0 + row_l;
+    const int iv = rv < rows ? epi.input_of(rv) : -1;
+    mma::Gfx11Acc8 c_g11 = mma::gfx11_acc_zero();
+    auto pass_g11 = [&](int cur) {
+      const bool lv = iv == cur, lx = row_l < M;
+      const uint8_t* wv = w + size_t(lv ? rv : 0) * ROW_BYTES;
+      const ActT* xg = epi.x_of(cur) + size_t(lx ? row_l : 0) * K;
+      const int k_base = warp * KS;
+#pragma unroll 1
+      for (int ok = 0; ok < KS; ok += 32) {
+        const int col0 = k_base + ok;
+        if constexpr (FP8) {
+          const uint4 w0 = lv ? l2::ld_stream<WEIGHT_L2>(wv + size_t(col0), wpol) : make_uint4(0, 0, 0, 0);
+          const uint4 w1 = lv ? l2::ld_stream<WEIGHT_L2>(wv + size_t(col0 + 16), wpol) : make_uint4(0, 0, 0, 0);
+          if (!waited) {
+            pdl_wait_fenced(zero);
+            pdl_trigger();
+            waited = true;
+          }
+          const uint32_t dep = (w0.x ^ w1.w) & zero;
+          const uint4 x0 = lx ? ld_act(xg + col0) : make_uint4(0, 0, 0, 0);
+          const uint4 x1 = lx ? ld_act(xg + col0 + 8) : make_uint4(0, 0, 0, 0);
+          const uint4 x2 = lx ? ld_act(xg + col0 + 16) : make_uint4(0, 0, 0, 0);
+          const uint4 x3 = lx ? ld_act(xg + col0 + 24) : make_uint4(0, 0, 0, 0);
+          const std::uint32_t af0[8] = {
+              e4m3x2_to_mma_act2(w0.x), e4m3x2_to_mma_act2(w0.x >> 16),
+              e4m3x2_to_mma_act2(w0.y), e4m3x2_to_mma_act2(w0.y >> 16),
+              e4m3x2_to_mma_act2(w0.z), e4m3x2_to_mma_act2(w0.z >> 16),
+              e4m3x2_to_mma_act2(w0.w), e4m3x2_to_mma_act2(w0.w >> 16),
+          };
+          const std::uint32_t bf0[8] = {x0.x ^ dep, x0.y, x0.z, x0.w, x1.x, x1.y, x1.z, x1.w};
+          mma::gfx11_wmma_act(c_g11, af0, bf0);
+          const std::uint32_t af1[8] = {
+              e4m3x2_to_mma_act2(w1.x), e4m3x2_to_mma_act2(w1.x >> 16),
+              e4m3x2_to_mma_act2(w1.y), e4m3x2_to_mma_act2(w1.y >> 16),
+              e4m3x2_to_mma_act2(w1.z), e4m3x2_to_mma_act2(w1.z >> 16),
+              e4m3x2_to_mma_act2(w1.w), e4m3x2_to_mma_act2(w1.w >> 16),
+          };
+          const std::uint32_t bf1[8] = {x2.x, x2.y, x2.z, x2.w, x3.x, x3.y, x3.z, x3.w};
+          mma::gfx11_wmma_act(c_g11, af1, bf1);
+        } else {
+          const size_t boff = size_t(col0) * 2;
+          const uint4 w0 = lv ? l2::ld_stream<WEIGHT_L2>(wv + boff, wpol) : make_uint4(0, 0, 0, 0);
+          const uint4 w1 = lv ? l2::ld_stream<WEIGHT_L2>(wv + boff + 16, wpol) : make_uint4(0, 0, 0, 0);
+          const uint4 w2 = lv ? l2::ld_stream<WEIGHT_L2>(wv + boff + 32, wpol) : make_uint4(0, 0, 0, 0);
+          const uint4 w3 = lv ? l2::ld_stream<WEIGHT_L2>(wv + boff + 48, wpol) : make_uint4(0, 0, 0, 0);
+          if (!waited) {
+            pdl_wait_fenced(zero);
+            pdl_trigger();
+            waited = true;
+          }
+          const uint32_t dep = (w0.x ^ w3.w) & zero;
+          const uint4 x0 = lx ? ld_act(xg + col0) : make_uint4(0, 0, 0, 0);
+          const uint4 x1 = lx ? ld_act(xg + col0 + 8) : make_uint4(0, 0, 0, 0);
+          const uint4 x2 = lx ? ld_act(xg + col0 + 16) : make_uint4(0, 0, 0, 0);
+          const uint4 x3 = lx ? ld_act(xg + col0 + 24) : make_uint4(0, 0, 0, 0);
+          const std::uint32_t af0[8] = {w0.x, w0.y, w0.z, w0.w, w1.x, w1.y, w1.z, w1.w};
+          const std::uint32_t bf0[8] = {x0.x ^ dep, x0.y, x0.z, x0.w, x1.x, x1.y, x1.z, x1.w};
+          mma::gfx11_wmma_act(c_g11, af0, bf0);
+          const std::uint32_t af1[8] = {w2.x, w2.y, w2.z, w2.w, w3.x, w3.y, w3.z, w3.w};
+          const std::uint32_t bf1[8] = {x2.x, x2.y, x2.z, x2.w, x3.x, x3.y, x3.z, x3.w};
+          mma::gfx11_wmma_act(c_g11, af1, bf1);
+        }
+      }
+    };
+    if constexpr (Epi::kInputs == 1) {
+      pass_g11(0);
+    } else {
+#pragma unroll 1
+      for (int i = 0; i < Epi::kInputs; ++i)
+        if (__any_sync(0xffffffffu, iv == i)) pass_g11(i);
+    }
+    if (row_l < 8) {
+#pragma unroll
+      for (int i = 0; i < 8; ++i) cs[warp][2 * i + (lane >> 4)][row_l] = c_g11[i];
+    }
 #endif
   } else if constexpr (kSimtMma) {
     float acc_a[M], acc_b[M];
@@ -569,7 +663,7 @@ __global__ void __launch_bounds__(32 * SPLITK) gemv_mma_kernel(const uint8_t* __
     for (int k = 0; k < SPLITK; ++k) s += cs[k][r][m];
     return s;
   };
-#if INGINE_ACT_FP16 && defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 890
+#if INGINE_ACT_FP16 && defined(__CUDA_ARCH__) && !defined(__HIP_DEVICE_COMPILE__) && __CUDA_ARCH__ < 890
   constexpr float kFp8ScaleMul = FP8 ? 256.f : 1.f;
 #else
   constexpr float kFp8ScaleMul = 1.f;
@@ -578,12 +672,12 @@ __global__ void __launch_bounds__(32 * SPLITK) gemv_mma_kernel(const uint8_t* __
     for (int k = threadIdx.x; k < 16 * M; k += 32 * SPLITK) {
       const int r = k / M, m = k % M, row = r0 + r;
       if (row < rows && epi.input_of(row) >= 0)
-        epi.store1(row, m, total(r, m) * (FP8 ? (__ldg(w_scale + row) * kFp8ScaleMul) : 1.f));
+        epi.store1(row, m, total(r, m) * (FP8 ? (ingine::gpu::ld_mut(w_scale + row) * kFp8ScaleMul) : 1.f));
     }
   } else {
     const int r = threadIdx.x, row = r0 + r;
     if (r < 16 && row < rows) {
-      const float scale = FP8 ? (__ldg(w_scale + row) * kFp8ScaleMul) : 1.f;
+      const float scale = FP8 ? (ingine::gpu::ld_mut(w_scale + row) * kFp8ScaleMul) : 1.f;
       float y[M];
 #pragma unroll
       for (int m = 0; m < M; ++m) y[m] = total(r, m) * scale;
@@ -622,7 +716,7 @@ __global__ void __launch_bounds__(32 * SPLITK) gemv_blk_v70_kernel(const uint8_t
   __shared__ float cs[SPLITK][16][8];
   const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, t = lane & 3;
   const int r0 = blockIdx.x * 16;
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 700
+#if defined(__CUDA_ARCH__) && !defined(__HIP_DEVICE_COMPILE__) && __CUDA_ARCH__ == 700
   const int qp = (lane >> 2) & 3, idx = (lane & 3) | ((lane & 16) >> 2);
   const int rl = (qp >= 2 ? 8 : 0) + idx, rv = r0 + rl;
   const int iv = rv < rows ? epi.input_of(rv) : -1;
@@ -751,7 +845,11 @@ __global__ void __launch_bounds__(32 * SPLITK) gemv_blk_v70_kernel(const uint8_t
 #else
   (void) w, (void) rows, (void) blk_off, (void) blk_soff, (void) q8s, (void) zero, (void) epi, (void) cs, (void) warp,
       (void) lane, (void) g, (void) t, (void) r0;
+#ifdef __HIP__
+  __builtin_trap();  // (block-table matrices are built for sm_70 only: weights_gguf)
+#else
   __trap();  // (block-table matrices are built for sm_70 only: weights_gguf)
+#endif
 #endif
 }
 
@@ -847,8 +945,13 @@ __global__ void __launch_bounds__(128) gemv_q5_k_kernel(const uint8_t* __restric
 #pragma unroll
       for (int m = 0; m < M; ++m) {
         const ActT* xm = x + size_t(m) * K;
+#ifdef __HIP__
+        const float x0 = act::to_float(xm[col0]);
+        const float x1 = act::to_float(xm[col1]);
+#else
         const float x0 = act::to_float(__ldg(xm + col0));
         const float x1 = act::to_float(__ldg(xm + col1));
+#endif
         acc[m] = fmaf(w0, x0, acc[m]);
         acc[m] = fmaf(w1, x1, acc[m]);
       }
@@ -966,7 +1069,7 @@ void launch_gemv(const Matrix& w, int M, bool pdl, cudaStream_t stream, Make mak
 #define HEAD_SPLITK 6
 #endif
 
-__global__ void fp8_rows_kernel(const ActT* __restrict__ w, int rows, int K, __nv_fp8_storage_t* q,
+__global__ void fp8_rows_kernel(const ActT* __restrict__ w, int rows, int K, uint8_t* q,
                                 float* scale) {
   const int lane = threadIdx.x & 31;
   const int row = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
@@ -980,11 +1083,11 @@ __global__ void fp8_rows_kernel(const ActT* __restrict__ w, int rows, int K, __n
   if (lane == 0) scale[row] = s;
   for (int k = lane; k < K; k += 32)
     q[size_t(row) * K + k] =
-        s > 0.f ? __nv_cvt_float_to_fp8(act::to_float(wr[k]) / s, __NV_SATFINITE, __NV_E4M3) : 0;
+        s > 0.f ? ingine::gpu::float_to_e4m3fn_sat(act::to_float(wr[k]) / s) : uint8_t(0);
 }
 
 // weights.dequant: bf16(float(q) * scale[row]); one thread per 16 elements (K % 16 == 0).
-__global__ void dequant_rows_kernel(const __nv_fp8_storage_t* __restrict__ q, const float* __restrict__ scale,
+__global__ void dequant_rows_kernel(const uint8_t* __restrict__ q, const float* __restrict__ scale,
                                     int K, long long total16, ActT* __restrict__ out) {
   const long long i = blockIdx.x * (long long)blockDim.x + threadIdx.x;
   if (i >= total16) return;
@@ -1021,7 +1124,7 @@ __global__ void __launch_bounds__(BLOCK) head_dual_gemv_kernel(const uint8_t* __
   const uint8_t* wr = w + size_t(row) * ROW_BYTES;
   const std::uint64_t wpol = l2::policy<WEIGHT_L2>();
 
-#if INGINE_ACT_FP16 && defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 890
+#if INGINE_ACT_FP16 && defined(__CUDA_ARCH__) && !defined(__HIP_DEVICE_COMPILE__) && __CUDA_ARCH__ < 890
   if constexpr (FP8) {
     uint4 wv[CH];
 #pragma unroll
@@ -1111,7 +1214,7 @@ __global__ void __launch_bounds__(32 * SPLITK) head_dual_mma_kernel(const uint8_
   const std::uint64_t wpol = l2::policy<WEIGHT_L2>();
   bool waited = false;
 
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 700 && !defined(INGINE_FORCE_SIMT_MMA)
+#if defined(__CUDA_ARCH__) && !defined(__HIP_DEVICE_COMPILE__) && __CUDA_ARCH__ == 700 && !defined(INGINE_FORCE_SIMT_MMA)
   const int qp = (lane >> 2) & 3, idx = (lane & 3) | ((lane & 16) >> 2);
   const int rv = r0 + (qp >= 2 ? 8 : 0) + idx;
   const bool lv = rv < rows, lx = idx < M;
@@ -1179,7 +1282,94 @@ __global__ void __launch_bounds__(32 * SPLITK) head_dual_mma_kernel(const uint8_
       }
     }
   }
-#elif defined(__CUDA_ARCH__) && (__CUDA_ARCH__ < 700 || defined(INGINE_FORCE_SIMT_MMA))
+#elif defined(__HIP_DEVICE_COMPILE__) && defined(__GFX11__) && !defined(INGINE_FORCE_SIMT_MMA)
+  // Native AMD RDNA 3 / 3.5 (gfx11) Wave32 16x16x16 WMMA path matching gemv_mma_kernel bit-for-bit.
+  static_assert(KS % 32 == 0, "gfx11 WMMA head_dual requires KS multiple of 32");
+  (void)ra;
+  (void)rb;
+  (void)c0;
+  const int row_l = lane & 15;
+  const int rv = r0 + row_l;
+  const bool lv = rv < rows, lx = row_l < M;
+  const uint8_t* wv = w + size_t(lv ? rv : 0) * ROW_BYTES;
+  const ActT* xs_g = x_strong + size_t(lx ? row_l : 0) * K;
+  const ActT* xw_g = x_weak + size_t(lx ? row_l : 0) * K;
+  mma::Gfx11Acc8 c_g11_s = mma::gfx11_acc_zero();
+  mma::Gfx11Acc8 c_g11_w = mma::gfx11_acc_zero();
+  const int k_base = warp * KS;
+#pragma unroll 1
+  for (int ok = 0; ok < KS; ok += 32) {
+    const int col0 = k_base + ok;
+    if constexpr (FP8) {
+      const uint4 w0 = lv ? l2::ld_stream<WEIGHT_L2>(wv + size_t(col0), wpol) : make_uint4(0, 0, 0, 0);
+      const uint4 w1 = lv ? l2::ld_stream<WEIGHT_L2>(wv + size_t(col0 + 16), wpol) : make_uint4(0, 0, 0, 0);
+      if (!waited) {
+        pdl_wait_fenced(zero);
+        pdl_trigger();
+        waited = true;
+      }
+      const uint32_t dep = (w0.x ^ w1.w) & zero;
+      const uint4 xs0 = lx ? ld_act(xs_g + col0) : make_uint4(0, 0, 0, 0);
+      const uint4 xs1 = lx ? ld_act(xs_g + col0 + 8) : make_uint4(0, 0, 0, 0);
+      const uint4 xs2 = lx ? ld_act(xs_g + col0 + 16) : make_uint4(0, 0, 0, 0);
+      const uint4 xs3 = lx ? ld_act(xs_g + col0 + 24) : make_uint4(0, 0, 0, 0);
+      const uint4 xw0 = lx ? ld_act(xw_g + col0) : make_uint4(0, 0, 0, 0);
+      const uint4 xw1 = lx ? ld_act(xw_g + col0 + 8) : make_uint4(0, 0, 0, 0);
+      const uint4 xw2 = lx ? ld_act(xw_g + col0 + 16) : make_uint4(0, 0, 0, 0);
+      const uint4 xw3 = lx ? ld_act(xw_g + col0 + 24) : make_uint4(0, 0, 0, 0);
+      const std::uint32_t af0[8] = {
+          e4m3x2_to_mma_act2(w0.x), e4m3x2_to_mma_act2(w0.x >> 16),
+          e4m3x2_to_mma_act2(w0.y), e4m3x2_to_mma_act2(w0.y >> 16),
+          e4m3x2_to_mma_act2(w0.z), e4m3x2_to_mma_act2(w0.z >> 16),
+          e4m3x2_to_mma_act2(w0.w), e4m3x2_to_mma_act2(w0.w >> 16),
+      };
+      const std::uint32_t af1[8] = {
+          e4m3x2_to_mma_act2(w1.x), e4m3x2_to_mma_act2(w1.x >> 16),
+          e4m3x2_to_mma_act2(w1.y), e4m3x2_to_mma_act2(w1.y >> 16),
+          e4m3x2_to_mma_act2(w1.z), e4m3x2_to_mma_act2(w1.z >> 16),
+          e4m3x2_to_mma_act2(w1.w), e4m3x2_to_mma_act2(w1.w >> 16),
+      };
+      const std::uint32_t bfs0[8] = {xs0.x ^ dep, xs0.y, xs0.z, xs0.w, xs1.x, xs1.y, xs1.z, xs1.w};
+      const std::uint32_t bfs1[8] = {xs2.x, xs2.y, xs2.z, xs2.w, xs3.x, xs3.y, xs3.z, xs3.w};
+      const std::uint32_t bfw0[8] = {xw0.x ^ dep, xw0.y, xw0.z, xw0.w, xw1.x, xw1.y, xw1.z, xw1.w};
+      const std::uint32_t bfw1[8] = {xw2.x, xw2.y, xw2.z, xw2.w, xw3.x, xw3.y, xw3.z, xw3.w};
+      mma::gfx11_wmma_act(c_g11_s, af0, bfs0);
+      mma::gfx11_wmma_act(c_g11_s, af1, bfs1);
+      mma::gfx11_wmma_act(c_g11_w, af0, bfw0);
+      mma::gfx11_wmma_act(c_g11_w, af1, bfw1);
+    } else {
+      const size_t boff = size_t(col0) * 2;
+      const uint4 w0 = lv ? l2::ld_stream<WEIGHT_L2>(wv + boff, wpol) : make_uint4(0, 0, 0, 0);
+      const uint4 w1 = lv ? l2::ld_stream<WEIGHT_L2>(wv + boff + 16, wpol) : make_uint4(0, 0, 0, 0);
+      const uint4 w2 = lv ? l2::ld_stream<WEIGHT_L2>(wv + boff + 32, wpol) : make_uint4(0, 0, 0, 0);
+      const uint4 w3 = lv ? l2::ld_stream<WEIGHT_L2>(wv + boff + 48, wpol) : make_uint4(0, 0, 0, 0);
+      if (!waited) {
+        pdl_wait_fenced(zero);
+        pdl_trigger();
+        waited = true;
+      }
+      const uint32_t dep = (w0.x ^ w3.w) & zero;
+      const uint4 xs0 = lx ? ld_act(xs_g + col0) : make_uint4(0, 0, 0, 0);
+      const uint4 xs1 = lx ? ld_act(xs_g + col0 + 8) : make_uint4(0, 0, 0, 0);
+      const uint4 xs2 = lx ? ld_act(xs_g + col0 + 16) : make_uint4(0, 0, 0, 0);
+      const uint4 xs3 = lx ? ld_act(xs_g + col0 + 24) : make_uint4(0, 0, 0, 0);
+      const uint4 xw0 = lx ? ld_act(xw_g + col0) : make_uint4(0, 0, 0, 0);
+      const uint4 xw1 = lx ? ld_act(xw_g + col0 + 8) : make_uint4(0, 0, 0, 0);
+      const uint4 xw2 = lx ? ld_act(xw_g + col0 + 16) : make_uint4(0, 0, 0, 0);
+      const uint4 xw3 = lx ? ld_act(xw_g + col0 + 24) : make_uint4(0, 0, 0, 0);
+      const std::uint32_t af0[8] = {w0.x, w0.y, w0.z, w0.w, w1.x, w1.y, w1.z, w1.w};
+      const std::uint32_t af1[8] = {w2.x, w2.y, w2.z, w2.w, w3.x, w3.y, w3.z, w3.w};
+      const std::uint32_t bfs0[8] = {xs0.x ^ dep, xs0.y, xs0.z, xs0.w, xs1.x, xs1.y, xs1.z, xs1.w};
+      const std::uint32_t bfs1[8] = {xs2.x, xs2.y, xs2.z, xs2.w, xs3.x, xs3.y, xs3.z, xs3.w};
+      const std::uint32_t bfw0[8] = {xw0.x ^ dep, xw0.y, xw0.z, xw0.w, xw1.x, xw1.y, xw1.z, xw1.w};
+      const std::uint32_t bfw1[8] = {xw2.x, xw2.y, xw2.z, xw2.w, xw3.x, xw3.y, xw3.z, xw3.w};
+      mma::gfx11_wmma_act(c_g11_s, af0, bfs0);
+      mma::gfx11_wmma_act(c_g11_s, af1, bfs1);
+      mma::gfx11_wmma_act(c_g11_w, af0, bfw0);
+      mma::gfx11_wmma_act(c_g11_w, af1, bfw1);
+    }
+  }
+#elif defined(__CUDA_ARCH__) && !defined(__HIP_DEVICE_COMPILE__) && (__CUDA_ARCH__ < 700 || defined(INGINE_FORCE_SIMT_MMA))
   const bool la = ra < rows, lb = rb < rows, lx = g < M;
   const uint8_t* wa = w + size_t(la ? ra : 0) * ROW_BYTES;
   const uint8_t* wb = w + size_t(lb ? rb : 0) * ROW_BYTES;
@@ -1323,21 +1513,27 @@ __global__ void __launch_bounds__(32 * SPLITK) head_dual_mma_kernel(const uint8_
   }
 #endif
 
-#if INGINE_ACT_FP16 && defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 890
+#if INGINE_ACT_FP16 && defined(__CUDA_ARCH__) && !defined(__HIP_DEVICE_COMPILE__) && __CUDA_ARCH__ < 890
   constexpr float kFp8ScaleMul = FP8 ? 256.f : 1.f;
 #else
   constexpr float kFp8ScaleMul = 1.f;
 #endif
 
   auto finish_pass = [&](float* out_dst, bool is_weak) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 700 && !defined(INGINE_FORCE_SIMT_MMA)
+#if defined(__CUDA_ARCH__) && !defined(__HIP_DEVICE_COMPILE__) && __CUDA_ARCH__ == 700 && !defined(INGINE_FORCE_SIMT_MMA)
     float c[4] = {0.f, 0.f, 0.f, 0.f};
     mma::sm70_reduce_acc8_to_d4(is_weak ? c8_w : c8_s, c);
     cs[warp][g][2 * t] = c[0];
     cs[warp][g][2 * t + 1] = c[1];
     cs[warp][g + 8][2 * t] = c[2];
     cs[warp][g + 8][2 * t + 1] = c[3];
-#elif defined(__CUDA_ARCH__) && (__CUDA_ARCH__ < 700 || defined(INGINE_FORCE_SIMT_MMA))
+#elif defined(__HIP_DEVICE_COMPILE__) && defined(__GFX11__) && !defined(INGINE_FORCE_SIMT_MMA)
+    const mma::Gfx11Acc8& c_g11 = is_weak ? c_g11_w : c_g11_s;
+    if (row_l < 8) {
+#pragma unroll
+      for (int i = 0; i < 8; ++i) cs[warp][2 * i + (lane >> 4)][row_l] = c_g11[i];
+    }
+#elif defined(__CUDA_ARCH__) && !defined(__HIP_DEVICE_COMPILE__) && (__CUDA_ARCH__ < 700 || defined(INGINE_FORCE_SIMT_MMA))
     float* aa = is_weak ? acc_aw : acc_as;
     float* ab = is_weak ? acc_bw : acc_bs;
 #pragma unroll
@@ -1467,7 +1663,7 @@ __global__ void loopcd_stats_final_kernel(float* __restrict__ ws_reduce, float o
 __global__ void loopcd_combine_logits_kernel(float* __restrict__ out_strong, const float* __restrict__ z_weak,
                                              const float* __restrict__ ws_reduce, int V) {
   const int m = blockIdx.y;
-  const float omega = __ldg(ws_reduce + size_t(m) * kLoopCdReduceFloatsPerRow);
+  const float omega = ingine::gpu::ld_mut(ws_reduce + size_t(m) * kLoopCdReduceFloatsPerRow);
   const int idx = blockIdx.x * blockDim.x + threadIdx.x;
   const int v4 = idx * 4;
   float* s_row = out_strong + size_t(m) * V;
@@ -1689,7 +1885,7 @@ void gemv(const ActT* x, int M, int K, Matrix w, float* out, bool pdl, cudaStrea
 void fp8_rows(const ActT* w, int rows, int K, void* q, float* scale, cudaStream_t stream) {
   require(rows >= 0 && K > 0, "fp8_rows: bad shape");
   if (rows > 0)
-    fp8_rows_kernel<<<(rows + 7) / 8, 256, 0, stream>>>(w, rows, K, static_cast<__nv_fp8_storage_t*>(q), scale);
+    fp8_rows_kernel<<<(rows + 7) / 8, 256, 0, stream>>>(w, rows, K, static_cast<uint8_t*>(q), scale);
   CUDA_CHECK(cudaGetLastError());
 }
 
@@ -1699,9 +1895,9 @@ __global__ void static_conv_decode_kernel(const float* __restrict__ x_f32, int M
   if (c >= H) return;
   const float4 cw = __ldg(reinterpret_cast<const float4*>(conv_w) + c);
   float ext[11];
-  ext[0] = state[c];
-  ext[1] = state[H + c];
-  ext[2] = state[2 * H + c];
+  ext[0] = ingine::gpu::ld_mut(state + c);
+  ext[1] = ingine::gpu::ld_mut(state + H + c);
+  ext[2] = ingine::gpu::ld_mut(state + 2 * H + c);
   for (int m = 0; m < M; ++m) ext[3 + m] = round_bf16(x_f32[size_t(m) * H + c]);
   constexpr float inv_sqrt5 = 1.f / 2.2360679774997896f;
   for (int m = 0; m < M; ++m) {
@@ -1710,11 +1906,11 @@ __global__ void static_conv_decode_kernel(const float* __restrict__ x_f32, int M
     acc = __fadd_rn(acc, __fmul_rn(cw.z, ext[m + 2]));
     acc = __fadd_rn(acc, __fmul_rn(cw.w, ext[m + 3]));
     out[size_t(m) * H + c] = __fmul_rn(__fadd_rn(acc, ext[m + 3]), inv_sqrt5);
-    if (hist) hist[size_t(m) * H + c] = ext[m + 3];
+    if (hist) ingine::gpu::st_mut(hist + size_t(m) * H + c, ext[m + 3]);
   }
-  state[c] = ext[M];
-  state[H + c] = ext[M + 1];
-  state[2 * H + c] = ext[M + 2];
+  ingine::gpu::st_mut(state + c, ext[M]);
+  ingine::gpu::st_mut(state + H + c, ext[M + 1]);
+  ingine::gpu::st_mut(state + 2 * H + c, ext[M + 2]);
 }
 
 void static_conv_decode(const float* x_f32, int M, const float* conv_w, float* conv_state, float* out,
@@ -1729,7 +1925,7 @@ void dequant_rows(const void* q, const float* scale, int rows, int K, ActT* out,
   const long long total16 = (long long)rows * K / 16;
   if (total16 > 0)
     dequant_rows_kernel<<<unsigned((total16 + 255) / 256), 256, 0, stream>>>(
-        static_cast<const __nv_fp8_storage_t*>(q), scale, K, total16, out);
+        static_cast<const uint8_t*>(q), scale, K, total16, out);
   CUDA_CHECK(cudaGetLastError());
 }
 

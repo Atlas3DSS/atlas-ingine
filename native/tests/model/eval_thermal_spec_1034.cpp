@@ -14,8 +14,7 @@
 #include "kernels/draft/draft.h"
 #include "text/chat.h"
 
-#include <cuda_fp8.h>
-#include <cuda_runtime.h>
+#include "core/gpu_compat.h"
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
@@ -466,8 +465,8 @@ nlohmann::json run_unit_tests() {
     for (auto& v : h_q) v = act::host_from_float(dist(rng));
     std::vector<std::uint8_t> h_k(std::size_t(ctx) * kd::KV_DIM), h_v(std::size_t(ctx) * kd::KV_DIM);
     for (std::size_t i = 0; i < h_k.size(); ++i) {
-      h_k[i] = static_cast<std::uint8_t>(__nv_cvt_float_to_fp8(dist(rng), __NV_SATFINITE, __NV_E4M3));
-      h_v[i] = static_cast<std::uint8_t>(__nv_cvt_float_to_fp8(dist(rng), __NV_SATFINITE, __NV_E4M3));
+      h_k[i] = ingine::gpu::float_to_e4m3fn_sat_portable(dist(rng));
+      h_v[i] = ingine::gpu::float_to_e4m3fn_sat_portable(dist(rng));
     }
     DeviceBuffer dq(h_q.size() * sizeof(ActT)), dk(h_k.size()), dv(h_v.size());
     dq.copy_from_host(h_q.data(), dq.bytes);
@@ -513,8 +512,8 @@ nlohmann::json run_unit_tests() {
     const std::size_t slot_bytes = std::size_t(ctx) * kd::KV_DIM;
     std::vector<std::uint8_t> h_k(std::size_t(B) * slot_bytes), h_v(std::size_t(B) * slot_bytes);
     for (std::size_t i = 0; i < h_k.size(); ++i) {
-      h_k[i] = static_cast<std::uint8_t>(__nv_cvt_float_to_fp8(dist(rng), __NV_SATFINITE, __NV_E4M3));
-      h_v[i] = static_cast<std::uint8_t>(__nv_cvt_float_to_fp8(dist(rng), __NV_SATFINITE, __NV_E4M3));
+      h_k[i] = ingine::gpu::float_to_e4m3fn_sat_portable(dist(rng));
+      h_v[i] = ingine::gpu::float_to_e4m3fn_sat_portable(dist(rng));
     }
     std::vector<kd::BatchSlotDraftMeta> meta(static_cast<std::size_t>(B));
     for (int b = 0; b < B; ++b) {
@@ -574,12 +573,12 @@ nlohmann::json run_unit_tests() {
       for (int c = 0; c < kd::KV_DIM; ++c) {
         const std::size_t idx = std::size_t(pos) * kd::KV_DIM + c;
         const float kv = dist(rng), vv = dist(rng);
-        const auto ke = __nv_cvt_float_to_fp8(kv, __NV_SATFINITE, __NV_E4M3);
-        const auto ve = __nv_cvt_float_to_fp8(vv, __NV_SATFINITE, __NV_E4M3);
-        h_k_fp8[idx] = static_cast<std::uint8_t>(ke);
-        h_v_fp8[idx] = static_cast<std::uint8_t>(ve);
-        h_k_ring[idx] = act::host_from_float(__half2float(__half(__nv_cvt_fp8_to_halfraw(ke, __NV_E4M3))));
-        h_v_ring[idx] = act::host_from_float(__half2float(__half(__nv_cvt_fp8_to_halfraw(ve, __NV_E4M3))));
+        const auto ke = ingine::gpu::float_to_e4m3fn_sat_portable(kv);
+        const auto ve = ingine::gpu::float_to_e4m3fn_sat_portable(vv);
+        h_k_fp8[idx] = ke;
+        h_v_fp8[idx] = ve;
+        h_k_ring[idx] = act::host_from_float(ingine::gpu::e4m3fn_to_float_portable(ke));
+        h_v_ring[idx] = act::host_from_float(ingine::gpu::e4m3fn_to_float_portable(ve));
       }
     }
     for (int r = 0; r < kd::BLOCK; ++r) {

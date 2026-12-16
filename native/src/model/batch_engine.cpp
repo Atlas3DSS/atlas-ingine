@@ -538,11 +538,12 @@ class BatchDecoder {
         max_batch_(max_batch),
         max_verify_width_(spec_enabled ? std::max(1, max_verify_width) : 1),
         max_rows_(max_batch * max_verify_width_),
+        embed_rows_(std::max(max_rows_, 8)),
         spec_enabled_(spec_enabled),
         vram_limit_bytes_(vram_limit_bytes),
         free_at_entry_(free_at_entry),
         gemm_(std::make_unique<pk::Gemm>()),
-        tokens_host_(std::size_t(max_rows_) * sizeof(std::int64_t)),
+        tokens_host_(std::size_t(embed_rows_) * sizeof(std::int64_t)),
         slots_host_(std::size_t(max_batch_) * sizeof(std::int32_t)),
         wlim_host_(std::size_t(max_batch_) * sizeof(std::int32_t)) {
     auto alloc = [&](std::size_t bytes) {
@@ -552,14 +553,15 @@ class BatchDecoder {
     };
     const std::size_t B = std::size_t(max_batch_);
     const std::size_t M = std::size_t(max_rows_);
+    const std::size_t ME = std::size_t(embed_rows_);
     auto f32 = [&](std::size_t n) { return static_cast<float*>(alloc(n * sizeof(float))); };
     auto bf16 = [&](std::size_t n) { return static_cast<ActT*>(alloc(n * sizeof(ActT))); };
     auto i32 = [&](std::size_t n) { return static_cast<int*>(alloc(n * sizeof(int))); };
 
-    tokens_dev_ = static_cast<std::int64_t*>(alloc(M * sizeof(std::int64_t)));
+    tokens_dev_ = static_cast<std::int64_t*>(alloc(ME * sizeof(std::int64_t)));
     slot_ids_dev_ = static_cast<std::int32_t*>(alloc(B * sizeof(std::int32_t)));
     slot_w_limit_dev_ = static_cast<std::int32_t*>(alloc(B * sizeof(std::int32_t)));
-    B0_ = f32(M * H), B1_ = f32(M * H);
+    B0_ = f32(ME * H), B1_ = f32(M * H);
     for (int p = 0; p < PASSES; ++p) B2_[p] = f32(M * H), E_[p] = f32(M * H);
     hid_ = f32(M * H), part_ = f32(M * H), y_ = f32(M * H), y2_ = f32(M * H);
     xin_ = bf16(3 * M * H), xm_ = bf16(M * H), xf_ = bf16(M * H);
@@ -632,7 +634,7 @@ class BatchDecoder {
     const std::vector<int> buckets = build_batch_buckets(max_batch_);
 
     // Warmup & capture with all slot_ids = -1 so ZERO state is modified.
-    std::vector<std::int64_t> ztok(std::size_t(max_rows_), 0);
+    std::vector<std::int64_t> ztok(std::size_t(embed_rows_), 0);
     std::vector<std::int32_t> nslot(std::size_t(max_batch_), -1);
     CUDA_CHECK(cudaMemcpyAsync(tokens_dev_, ztok.data(), ztok.size() * sizeof(std::int64_t), cudaMemcpyHostToDevice, stream));
     CUDA_CHECK(cudaMemcpyAsync(slot_ids_dev_, nslot.data(), nslot.size() * sizeof(std::int32_t), cudaMemcpyHostToDevice, stream));
@@ -676,7 +678,11 @@ class BatchDecoder {
       ht[i] = inputs[i].token;
       hs[i] = inputs[i].slot;
     }
-    const int tok_copy = ((spec_enabled_ || B_cap > 1) && B_cap < 8 && max_rows_ >= 8) ? 8 : B_cap;
+#if defined(INGINE_BACKEND_HIP) && INGINE_BACKEND_HIP
+    const int tok_copy = (B_cap < 8) ? 8 : B_cap;
+#else
+    const int tok_copy = ((spec_enabled_ || B_cap > 1) && B_cap < 8) ? 8 : B_cap;
+#endif
     for (int i = B_active; i < B_cap; ++i) {
       ht[i] = 0;
       hs[i] = -1;
@@ -726,7 +732,7 @@ class BatchDecoder {
       for (int w = 0; w < W; ++w) ht[b * W + w] = tokens_host_bw[b * W + w];
     }
     const int n_rows = B_cap * W;
-    const int tok_copy = (n_rows < 8 && max_rows_ >= 8) ? 8 : n_rows;
+    const int tok_copy = (n_rows < 8) ? 8 : n_rows;
     for (int b = B_active; b < B_cap; ++b) {
       hs[b] = -1;
       hw[b] = 1;
@@ -790,7 +796,7 @@ class BatchDecoder {
     auto* ht = static_cast<std::int64_t*>(tokens_host_.data());
     auto* hs = static_cast<std::int32_t*>(slots_host_.data());
     auto* hw = static_cast<std::int32_t*>(wlim_host_.data());
-    const int n_tok = (B_cap * W < 8 && max_rows_ >= 8) ? 8 : (B_cap * W);
+    const int n_tok = (B_cap * W < 8) ? 8 : (B_cap * W);
     std::memset(ht, 0, std::size_t(n_tok) * sizeof(std::int64_t));
     for (int b = 0; b < B_cap; ++b) {
       hs[b] = -1;
@@ -841,15 +847,23 @@ class BatchDecoder {
     const std::size_t slab = std::size_t(M) * H;
     const bool use_gemv = (M <= 8);
     const bool save_hist = (verify_mode && W > 1);
-    // Non-speculative B=1 continuous batching uses the native single-stream fast path
+    // Non-speculative B=1 continuous batching uses the native single-stream fast path on CUDA
     // (unpadded M=1 GEMV/embed, fused cluster message_gates, and parallel 16-split attention);
     // speculative batching preserves B/W-invariant kernels across B=1..max_batch and W=1..8.
-    // On FP16-activation builds (INGINE_ACT_FP16=1, e.g. sm_70 Volta), keep wproj and wo on the
+    // On FP16-activation CUDA builds (INGINE_ACT_FP16=1, e.g. sm_70 Volta), keep wproj and wo on the
     // M=1->2 padded gemv_mma_kernel so B=8 vs B=1 parity stays exact while preserving embed, head,
     // b1_fast_gates, router_m1, and 16-split sliding-window attention.
+    // On ROCm HIP (e.g. gfx1151 BF16 Wave32), keep B=1 on the exact B/W-invariant kernel path so
+    // B=1/B=2/B=8/B=32/B=64 match without SIMT-vs-WMMA or split-reduction divergence.
+#if defined(INGINE_BACKEND_HIP) && INGINE_BACKEND_HIP
+    const bool fast_m1 = false;
+    const bool fast_m1_gemv = false;
+    const bool b1_fast_gates = false;
+#else
     const bool fast_m1 = (!spec_enabled_ && !verify_mode && M == 1);
     const bool fast_m1_gemv = (!INGINE_ACT_FP16) && fast_m1;
     const bool b1_fast_gates = (!spec_enabled_ && B == 1 && M <= 8);
+#endif
 
     if (save_hist) {
       bk::batched_verify_save(state_ptrs(), bk_buf_, slot_ids_dev_, slot_w_limit_dev_, B, W, stream);
@@ -905,8 +919,9 @@ class BatchDecoder {
       return 8;
     };
 
-    // Keep embed RMSNorm on fixed BW=64 (M >= 8) for batched/verify rows; plain M=1 avoids 8-row padding.
-    const int M_embed = (!fast_m1 && M < 8 && max_rows_ >= 8) ? 8 : M;
+    // Keep embed RMSNorm on fixed BW=64 (M >= 8) for batched/verify rows (including max_batch < 8);
+    // plain CUDA M=1 avoids 8-row padding.
+    const int M_embed = (!fast_m1 && M < 8) ? 8 : M;
     if (w.embed_q8()) {
       dense::embed_q8(tokens_dev_, M_embed, w.embed.data, f32p(w.embed_norm), B0_, false, stream);
     } else if (w.embed_q4()) {
@@ -1071,7 +1086,11 @@ class BatchDecoder {
           a.window = WINDOW;
           a.log_scaling = false;
         }
+#if defined(INGINE_BACKEND_HIP) && INGINE_BACKEND_HIP
+        a.bw_invariant_single_split = true;
+#else
         a.bw_invariant_single_split = (spec_enabled_ || B > 1);
+#endif
         bk::batched_attn_decode(a, stream);
       } else {
         bk::BatchedVerifyAttnArgs va;
@@ -1256,6 +1275,7 @@ class BatchDecoder {
   int max_batch_;
   int max_verify_width_;
   int max_rows_;
+  int embed_rows_;
   bool spec_enabled_;
   std::optional<std::size_t> vram_limit_bytes_;
   std::size_t free_at_entry_ = 0;

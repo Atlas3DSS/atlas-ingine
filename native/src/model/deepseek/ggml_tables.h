@@ -12,7 +12,7 @@
 #include <cstring>
 #endif
 
-#if defined(__CUDACC__)
+#if defined(__CUDACC__) || defined(__HIPCC__)
 #define DS_HD __host__ __device__ __forceinline__
 #define DS_TABLE static __constant__ const
 #else
@@ -23,7 +23,7 @@
 namespace ingine::model::deepseek::ggml_tables {
 
 DS_HD float u32_bits_to_f32(uint32_t bits) {
-#ifdef __CUDA_ARCH__
+#if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)
   return __uint_as_float(bits);
 #else
   float out = 0.0f;
@@ -33,7 +33,7 @@ DS_HD float u32_bits_to_f32(uint32_t bits) {
 }
 
 DS_HD uint32_t f32_to_u32_bits(float x) {
-#ifdef __CUDA_ARCH__
+#if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)
   return __float_as_uint(x);
 #else
   uint32_t bits = 0;

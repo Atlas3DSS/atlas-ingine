@@ -17,7 +17,7 @@
 
 #include <cmath>
 
-#ifdef __CUDACC__
+#if defined(__CUDACC__) || defined(__HIPCC__)
 #define INGINE_TAU_HD __host__ __device__
 #else
 #define INGINE_TAU_HD

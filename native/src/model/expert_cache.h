@@ -14,7 +14,7 @@
 #include "model/expert_swap_queue.h"
 #include "model/model_data.h"
 
-#include <cuda_runtime.h>
+#include "core/gpu_compat.h"
 
 #include <array>
 #include <cstddef>

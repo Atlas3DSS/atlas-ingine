@@ -122,6 +122,67 @@ void test_buffers() {
     INGINE_CHECK(attrs.type == cudaMemoryTypeHost);
 }
 
+void test_pinned_stream_coherency() {
+    // Regression test for small PinnedHostBuffer H2D/D2H overwrite coherency across stream graph replays
+    // and event synchronizations (ROCm 7.2 coarse-grain L2 staleness when hipHostMallocCoherent is omitted).
+    cudaStream_t stream = nullptr;
+    cudaEvent_t done = nullptr;
+    INGINE_TEST_CUDA(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
+    INGINE_TEST_CUDA(cudaEventCreateWithFlags(&done, cudaEventDisableTiming));
+
+    constexpr std::size_t kRecordWords = 10;  // 40 bytes (matches SpecLoop VerifyRecord)
+    ingine::PinnedHostBuffer h_id_in(sizeof(std::int32_t));
+    ingine::PinnedHostBuffer h_id_out(sizeof(std::int32_t));
+    ingine::PinnedHostBuffer h_rec_in(kRecordWords * sizeof(std::uint32_t));
+    ingine::PinnedHostBuffer h_rec_out(kRecordWords * sizeof(std::uint32_t));
+    DeviceBuffer d_id_a(sizeof(std::int32_t));
+    DeviceBuffer d_id_b(sizeof(std::int32_t));
+    DeviceBuffer d_rec_a(kRecordWords * sizeof(std::uint32_t));
+    DeviceBuffer d_rec_b(kRecordWords * sizeof(std::uint32_t));
+
+    cudaGraph_t graph = nullptr;
+    cudaGraphExec_t exec = nullptr;
+    INGINE_TEST_CUDA(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal));
+    INGINE_TEST_CUDA(cudaMemcpyAsync(d_id_b.p, d_id_a.p, sizeof(std::int32_t), cudaMemcpyDeviceToDevice, stream));
+    INGINE_TEST_CUDA(cudaMemcpyAsync(d_rec_b.p, d_rec_a.p, kRecordWords * sizeof(std::uint32_t),
+                                     cudaMemcpyDeviceToDevice, stream));
+    INGINE_TEST_CUDA(cudaStreamEndCapture(stream, &graph));
+    INGINE_TEST_CUDA(cudaGraphInstantiate(&exec, graph, 0));
+    INGINE_TEST_CUDA(cudaGraphDestroy(graph));
+
+    auto* id_in = static_cast<std::int32_t*>(h_id_in.data());
+    auto* id_out = static_cast<const std::int32_t*>(h_id_out.data());
+    auto* rec_in = static_cast<std::uint32_t*>(h_rec_in.data());
+    auto* rec_out = static_cast<const std::uint32_t*>(h_rec_out.data());
+
+    for (std::int32_t iter = 0; iter < 256; ++iter) {
+        const std::int32_t want_id = 10000 + iter * 37;
+        *id_in = want_id;
+        for (std::size_t w = 0; w < kRecordWords; ++w) {
+            rec_in[w] = static_cast<std::uint32_t>(iter * 997 + int(w) * 13 + 1);
+        }
+        INGINE_TEST_CUDA(cudaMemcpyAsync(d_id_a.p, h_id_in.data(), sizeof(std::int32_t),
+                                         cudaMemcpyHostToDevice, stream));
+        INGINE_TEST_CUDA(cudaMemcpyAsync(d_rec_a.p, h_rec_in.data(), kRecordWords * sizeof(std::uint32_t),
+                                         cudaMemcpyHostToDevice, stream));
+        INGINE_TEST_CUDA(cudaGraphLaunch(exec, stream));
+        INGINE_TEST_CUDA(cudaMemcpyAsync(h_id_out.data(), d_id_b.p, sizeof(std::int32_t),
+                                         cudaMemcpyDeviceToHost, stream));
+        INGINE_TEST_CUDA(cudaMemcpyAsync(h_rec_out.data(), d_rec_b.p, kRecordWords * sizeof(std::uint32_t),
+                                         cudaMemcpyDeviceToHost, stream));
+        INGINE_TEST_CUDA(cudaEventRecord(done, stream));
+        INGINE_TEST_CUDA(cudaEventSynchronize(done));
+        INGINE_CHECK(*id_out == want_id);
+        for (std::size_t w = 0; w < kRecordWords; ++w) {
+            INGINE_CHECK(rec_out[w] == rec_in[w]);
+        }
+    }
+
+    INGINE_TEST_CUDA(cudaGraphExecDestroy(exec));
+    INGINE_TEST_CUDA(cudaEventDestroy(done));
+    INGINE_TEST_CUDA(cudaStreamDestroy(stream));
+}
+
 } // namespace
 
 int main() {
@@ -130,6 +191,7 @@ int main() {
     ingine::DeviceContext ctx(0);
     test_arena();
     test_buffers();
+    test_pinned_stream_coherency();
     std::printf("PASS core_arena\n");
     return 0;
 }

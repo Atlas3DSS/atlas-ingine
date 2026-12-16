@@ -8,7 +8,7 @@
 #include "kernels/draft/draft.h"
 #include "kernels/draft/draft_device.cuh"
 
-#include <cuda_fp16.h>
+#include "core/gpu_compat.h"
 
 #include <algorithm>
 #include <cmath>
@@ -51,7 +51,12 @@ __device__ __forceinline__ uint4 mix_row(const ActT* f, int c, const float (&a)[
                                          float* scratch) {
   uint4 fv[4];
 #pragma unroll
-  for (int j = 0; j < 4; ++j) fv[j] = *reinterpret_cast<const uint4*>(f + j * H + c);
+  for (int j = 0; j < 4; ++j)
+#if defined(__HIP_DEVICE_COMPILE__)
+    fv[j] = ingine::gpu::ld_mut(reinterpret_cast<const uint4*>(f + j * H + c));
+#else
+    fv[j] = *reinterpret_cast<const uint4*>(f + j * H + c);
+#endif
   float m[8];
 #pragma unroll
   for (int j = 0; j < 4; ++j) {
@@ -75,20 +80,20 @@ __device__ __forceinline__ void load_alpha(const ActT* alpha, int part, float (&
 // ---- parameters (ordinary launches) ------------------------------------------------------------------
 
 __global__ void set_draft_inputs_kernel(DraftParams* p, int anchor, int P, float temperature) {
-  p->anchor = anchor;
-  p->P = P;
-  p->round_start = P;
-  p->temperature = temperature;
+  ingine::gpu::st_mut(&p->anchor, anchor);
+  ingine::gpu::st_mut(&p->P, P);
+  ingine::gpu::st_mut(&p->round_start, P);
+  ingine::gpu::st_mut(&p->temperature, temperature);
 }
-__global__ void set_commit_start_kernel(DraftParams* p, int start) { p->start = start; }
+__global__ void set_commit_start_kernel(DraftParams* p, int start) { ingine::gpu::st_mut(&p->start, start); }
 __global__ void set_seed_kernel(DraftParams* p, std::uint64_t seed) {
-  p->seed = seed;
-  p->draws = 0;
+  ingine::gpu::st_mut(&p->seed, seed);
+  ingine::gpu::st_mut(&p->draws, std::uint64_t{0});
 }
 __global__ void set_commit_kernel(DraftParams* p, const ActT* feats, int n, int start) {
-  p->commit_feats = feats;
-  p->ncommit = n;
-  p->start = start;
+  ingine::gpu::st_mut(&p->commit_feats, feats);
+  ingine::gpu::st_mut(&p->ncommit, n);
+  ingine::gpu::st_mut(&p->start, start);
 }
 
 // ---- context -------------------------------------------------------------------------------------------
@@ -137,14 +142,14 @@ __global__ void __launch_bounds__(HEAD_DIM) ctx_kv_store_kernel(const ActT* kv, 
   pdl_trigger();
   pdl_wait();
   const int r = keep_from + blockIdx.x, g = blockIdx.y, d = threadIdx.x;
-  const int pos = p->start + row0 + r;
+  const int pos = ingine::gpu::ld_mut(&p->start) + row0 + r;
   const int slot = pos % size;
   const ActT* row = kv + size_t(r) * 2 * KV_DIM;
   const float k = norm_rope_head(bf(row[g * HEAD_DIM + d]), k_norm, pos, scratch, pair);
   const size_t at = (size_t(slot) * KV_HEADS + g) * HEAD_DIM + d;
   store_cache(k_cache, at, k, fp8);
   store_cache(v_cache, at, bf(row[KV_DIM + g * HEAD_DIM + d]), fp8);
-  if (ctx_pos != nullptr && g == 0 && d == 0) ctx_pos[slot] = pos;
+  if (ctx_pos != nullptr && g == 0 && d == 0) ingine::gpu::st_mut(ctx_pos + slot, pos);
 }
 
 // The row work at a round's start, grid (BLOCK rows, parts) with part = part0 + blockIdx.y:
@@ -192,23 +197,24 @@ __global__ void __launch_bounds__(ROW_THREADS) round_rows_kernel(DraftParams* p,
   int n, anchor;
   const ActT* feats;
   if constexpr (ROUND) {
-    const int m = *in.m, start = p->round_start;
-    n = *in.accepted + 1;
+    const int m = ingine::gpu::ld_mut(in.m), start = ingine::gpu::ld_mut(&p->round_start);
+    n = ingine::gpu::ld_mut(in.accepted) + 1;
     feats = in.taps[0];
     for (int i = 0; i < in.nwidths; ++i)
       if (in.widths[i] == m) feats = in.taps[i];
-    anchor = p->temperature > 0.f ? *in.next_sampled : *in.next_greedy;
+    anchor = ingine::gpu::ld_mut(&p->temperature) > 0.f ? ingine::gpu::ld_mut(in.next_sampled)
+                                                        : ingine::gpu::ld_mut(in.next_greedy);
     if (r == 0 && blockIdx.y == 0 && threadIdx.x == 0) {
-      p->commit_feats = feats;
-      p->ncommit = n;
-      p->start = start;
-      p->anchor = anchor;
-      p->P = start + n;
+      ingine::gpu::st_mut(&p->commit_feats, feats);
+      ingine::gpu::st_mut(&p->ncommit, n);
+      ingine::gpu::st_mut(&p->start, start);
+      ingine::gpu::st_mut(&p->anchor, anchor);
+      ingine::gpu::st_mut(&p->P, start + n);
     }
   } else {
-    n = p->ncommit;
-    feats = p->commit_feats;
-    anchor = p->anchor;
+    n = ingine::gpu::ld_mut(&p->ncommit);
+    feats = ingine::gpu::ld_mut(&p->commit_feats);
+    anchor = ingine::gpu::ld_mut(&p->anchor);
   }
 
   if (part == 4) {
@@ -235,22 +241,22 @@ __global__ void __launch_bounds__(ROW_THREADS) round_rows_kernel(DraftParams* p,
     } else {
       unpack8(aux[0], x);
     }
-    *reinterpret_cast<uint4*>(O.res + size_t(r) * H + c) = pack8(x);
-    *reinterpret_cast<uint4*>(O.xn + size_t(r) * H + c) = rms_norm(x, wv, scratch);
-    if (r == 0 && threadIdx.x < GAMMA) O.picks[threadIdx.x] = 0ull;
+    ingine::gpu::st_mut(reinterpret_cast<uint4*>(O.res + size_t(r) * H + c), pack8(x));
+    ingine::gpu::st_mut(reinterpret_cast<uint4*>(O.xn + size_t(r) * H + c), rms_norm(x, wv, scratch));
+    if (r == 0 && threadIdx.x < GAMMA) ingine::gpu::st_mut(O.picks + threadIdx.x, 0ull);
     return;
   }
   const ActT* f = feats + size_t(r) * 4 * H;
   if (part == 3) {
-    if (r == n - 1) *reinterpret_cast<uint4*>(O.f_rnn + c) = mix_row(f, c, a, wv, scratch);
+    if (r == n - 1) ingine::gpu::st_mut(reinterpret_cast<uint4*>(O.f_rnn + c), mix_row(f, c, a, wv, scratch));
     return;
   }
   uint4* out = reinterpret_cast<uint4*>(O.xin + (size_t(part) * BLOCK + r) * H + c);
   if (r >= n) {
-    *out = make_uint4(0, 0, 0, 0);
+    ingine::gpu::st_mut(out, make_uint4(0, 0, 0, 0));
     return;
   }
-  *out = mix_row(f, c, a, wv, scratch);
+  ingine::gpu::st_mut(out, mix_row(f, c, a, wv, scratch));
 }
 
 // grid (BLOCK rows, KV_HEADS, 3 layers), block 128
@@ -260,15 +266,15 @@ __global__ void __launch_bounds__(HEAD_DIM) commit_store_kernel(const float* kv,
   pdl_trigger();
   pdl_wait();
   const int r = blockIdx.x, g = blockIdx.y, l = blockIdx.z, d = threadIdx.x;
-  if (r >= p->ncommit) return;
-  const int pos = p->start + r;
+  if (r >= ingine::gpu::ld_mut(&p->ncommit)) return;
+  const int pos = ingine::gpu::ld_mut(&p->start) + r;
   const int slot = pos % L.size[l];
   const float* row = kv + size_t(r) * 3 * 2 * KV_DIM + size_t(l) * 2 * KV_DIM;
   const float k = norm_rope_head(row[g * HEAD_DIM + d], L.k_norm_ctx[l], pos, scratch, pair);
   const size_t at = (size_t(slot) * KV_HEADS + g) * HEAD_DIM + d;
   store_cache(L.k_cache[l], at, k, L.fp8[l]);
   store_cache(L.v_cache[l], at, row[KV_DIM + g * HEAD_DIM + d], L.fp8[l]);
-  if (L.ctx_pos[l] != nullptr && g == 0 && d == 0) L.ctx_pos[l][slot] = pos;
+  if (L.ctx_pos[l] != nullptr && g == 0 && d == 0) ingine::gpu::st_mut(L.ctx_pos[l] + slot, pos);
 }
 
 // ---- draft block ---------------------------------------------------------------------------------------
@@ -284,7 +290,7 @@ __global__ void __launch_bounds__(HEAD_DIM) qkv_rope_kernel(const float* qkv, co
   pdl_trigger();
   pdl_wait();
   const int r = blockIdx.x, h = blockIdx.y, d = threadIdx.x;
-  const int pos = p->P + r;
+  const int pos = ingine::gpu::ld_mut(&p->P) + r;
   const float* row = qkv + size_t(r) * QKV_ROWS;
   const int slot = local ? WINDOW + r : pos % ctx;
   if (h < HEADS) {
@@ -316,8 +322,8 @@ __global__ void __launch_bounds__(ROW_THREADS) add_rmsnorm_kernel(ActT* res, con
   const float d[8] = {d0.x, d0.y, d0.z, d0.w, d1.x, d1.y, d1.z, d1.w};
 #pragma unroll
   for (int j = 0; j < 8; ++j) x[j] = bf_round(__fadd_rn(x[j], d[j]));
-  *reinterpret_cast<uint4*>(res + at) = pack8(x);
-  *reinterpret_cast<uint4*>(xn + at) = rms_norm(x, wv, scratch);
+  ingine::gpu::st_mut(reinterpret_cast<uint4*>(res + at), pack8(x));
+  ingine::gpu::st_mut(reinterpret_cast<uint4*>(xn + at), rms_norm(x, wv, scratch));
 }
 
 __global__ void silu_mul_kernel(const float* gu, int rows, int inter, ActT* out) {
@@ -333,7 +339,13 @@ __global__ void silu_mul_kernel(const float* gu, int rows, int inter, ActT* out)
 
 __global__ void fill_kernel(float* x, size_t n, float value) {
   for (size_t i = size_t(blockIdx.x) * blockDim.x + threadIdx.x; i < n; i += size_t(gridDim.x) * blockDim.x)
-    x[i] = value;
+    ingine::gpu::st_mut(x + i, value);
+}
+
+__global__ void set_segment_rows_kernel(int* seg, int rows) {
+  ingine::gpu::st_mut(seg + 0, 0);
+  ingine::gpu::st_mut(seg + 1, rows);
+  ingine::gpu::st_mut(seg + 2, 0);
 }
 
 void check_launch() { CUDA_CHECK(cudaGetLastError()); }
@@ -442,6 +454,11 @@ void fill(float* x, std::size_t n, float value, cudaStream_t stream) {
   if (n == 0) return;
   const unsigned blocks = unsigned(std::min<std::size_t>((n + 255) / 256, 4096));
   fill_kernel<<<blocks, 256, 0, stream>>>(x, n, value);
+  check_launch();
+}
+
+void set_segment_rows(int* seg, int rows, cudaStream_t stream) {
+  set_segment_rows_kernel<<<1, 1, 0, stream>>>(seg, rows);
   check_launch();
 }
 
