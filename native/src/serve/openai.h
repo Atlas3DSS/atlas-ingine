@@ -5,6 +5,7 @@
 #include "image/image.h"
 #include "ingine/generator.h"
 #include "ingine/verified_ledger_recall.h"
+#include "serve/lfg_bestfit.h"
 #include "text/chat.h"
 
 #include <nlohmann/json.hpp>
@@ -79,7 +80,10 @@ struct ChatRequest {
   std::string user_id;                 // optional non-empty string `user` (or Anthropic `metadata.user_id`)
   bool return_first_logits_b64 = false;  // opt-in first-step FP32 logits payload (stream=false only)
   std::optional<QsaWidenRequestConfig> qsa_widen;  // optional per-request Verified-Ledger QSA widen config
+  std::optional<LfgBestFitRequestConfig> lfg_bestfit;  // optional per-request LFG-v1.0-BestFit override
+  text::JsonFormatSpec json_format_spec;               // preserved to construct fresh FSM maskers on retry
   ledger::RecallRequestOutcome recall_outcome;     // X-Ingine-Recall resolution & post-root injection telemetry
+  std::vector<std::pair<std::string, std::string>> recalled_ledger_vars;  // recalled kind="var" (key, canonical_value)
   // Per-request tri-state policy overrides (highest precedence in runtime_policy.h).
   model::PolicyLayer policy_overrides;
   std::optional<model::LoopAction> loop_action_override;
@@ -95,6 +99,10 @@ struct ChatRequest {
 
 // Parses and validates optional top-level JSON `"qsa_widen"` object (throws BadRequest on invalid schema).
 std::optional<QsaWidenRequestConfig> parse_qsa_widen_request(const Json& body);
+
+// Parses and validates optional top-level JSON `"lfg_bestfit"` boolean or object.
+// Fail-closed: rejects unknown keys, per-request URLs, shared RMSNorm requests, and Brine Pool NOGOOD-LFG-01..07.
+std::optional<LfgBestFitRequestConfig> parse_lfg_bestfit_request(const Json& body);
 
 // Validates `body` (a JSON object) and renders the prompt. Throws BadRequest or text::ChatError. Sampling fields
 // the request omits (temperature, top_p, top_k) take their values from `defaults`.

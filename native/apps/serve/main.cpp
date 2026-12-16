@@ -172,6 +172,14 @@ int main(int argc, char** argv) {
   std::string auto_scale_dc_url, auto_scale_dc_model, auto_scale_dc_key_env;
   int auto_scale_connect_timeout_ms = 2500, auto_scale_read_timeout_ms = 60000;
   int auto_scale_desktop_ctx = 2048, auto_scale_home_ctx = 8192, auto_scale_dc_ctx = 32768;
+  bool lfg_bestfit = false, lfg_bestfit_no_snark_kill = false, lfg_bestfit_allow_remote = false;
+  int lfg_bestfit_max_retries = ingine::serve::kLfgDefaultMaxRetries;
+  std::string lfg_bestfit_sparse_poke = "t1_t4";
+  std::string lfg_bestfit_critic_url, lfg_bestfit_critic_model, lfg_bestfit_critic_key_env;
+  double lfg_bestfit_critic_threshold = ingine::serve::kLfgDefaultCriticThreshold;
+  int lfg_bestfit_critic_timeout_ms = 5000;
+  std::string lfg_bestfit_escalate_url, lfg_bestfit_escalate_model, lfg_bestfit_escalate_key_env;
+  int lfg_bestfit_escalate_timeout_ms = 60000;
   std::string cli_loop_guard = "auto", cli_loop_action = "ban";
   int cli_loop_max_period = 512;
   bool cli_loop_strict_5gram = false, cli_loop_simhash = false;
@@ -561,6 +569,44 @@ int main(int argc, char** argv) {
             &auto_scale_home_ctx);
   ap.option("--auto-scale-dc-ctx", "", "prompt token threshold to escalate to dc (default 32768)",
             &auto_scale_dc_ctx);
+  ap.flag("--lfg-bestfit",
+          "OPT-IN LFG-v1.0-BestFit live mode: Verified Ledger + Monotonic Keep-Best verify-and-retry (SNARK-Kill + "
+          "full-KV T1/T4 sparse poke, r_to_w=0) + optional 1-token critic escalation (default OFF = exact 0.0 KLD parity)",
+          &lfg_bestfit);
+  ap.option("--lfg-bestfit-max-retries", "",
+            "LFG-v1.0-BestFit maximum deterministic verify-and-retry attempts per turn (0..4, default 2)",
+            &lfg_bestfit_max_retries);
+  ap.flag("--lfg-bestfit-no-snark-kill",
+          "disable SNARK-Kill loop/empty/CALL-frame gate inside LFG-v1.0-BestFit (default: enabled)",
+          &lfg_bestfit_no_snark_kill);
+  ap.option("--lfg-bestfit-sparse-poke", "{t1_t4,t1,t4,off}",
+            "LFG-v1.0-BestFit non-destructive full-KV retry poke mode (default: t1_t4)",
+            &lfg_bestfit_sparse_poke, {"t1_t4", "t1", "t4", "off"});
+  ap.option("--lfg-bestfit-critic-url", "",
+            "optional 1-token Atlas/LFG-Critic-4B OpenAI base URL (loopback-only unless --lfg-bestfit-allow-remote)",
+            &lfg_bestfit_critic_url);
+  ap.option("--lfg-bestfit-critic-model", "", "optional model id override for 1-token LFG critic endpoint",
+            &lfg_bestfit_critic_model);
+  ap.option("--lfg-bestfit-critic-key-env", "", "optional env var name holding Bearer API key for LFG critic endpoint",
+            &lfg_bestfit_critic_key_env);
+  ap.option("--lfg-bestfit-critic-threshold", "",
+            "OOF-calibrated 1-token critic p_fail escalation threshold in [0.0, 1.0] (default 0.50)",
+            &lfg_bestfit_critic_threshold);
+  ap.option("--lfg-bestfit-critic-timeout-ms", "", "1-token LFG critic read timeout ms (default 5000)",
+            &lfg_bestfit_critic_timeout_ms);
+  ap.option("--lfg-bestfit-escalate-url", "",
+            "optional stronger-tier OpenAI base URL for critic/verifier escalation (loopback-only unless --lfg-bestfit-allow-remote)",
+            &lfg_bestfit_escalate_url);
+  ap.option("--lfg-bestfit-escalate-model", "", "optional model id override for LFG escalation endpoint",
+            &lfg_bestfit_escalate_model);
+  ap.option("--lfg-bestfit-escalate-key-env", "",
+            "optional env var name holding Bearer API key for LFG escalation endpoint",
+            &lfg_bestfit_escalate_key_env);
+  ap.option("--lfg-bestfit-escalate-timeout-ms", "", "LFG escalation read timeout ms (default 60000)",
+            &lfg_bestfit_escalate_timeout_ms);
+  ap.flag("--lfg-bestfit-allow-remote",
+          "allow non-loopback HTTP(S) URLs for --lfg-bestfit-critic-url and --lfg-bestfit-escalate-url (default OFF)",
+          &lfg_bestfit_allow_remote);
   ap.option("--loop-guard", "{auto,on,off,force_on,force_off}",
             "exact deterministic loop detector policy (default: auto; off guarantees 0-diff bypass)",
             &cli_loop_guard, {"auto", "on", "off", "force_on", "force_off"});
@@ -617,6 +663,51 @@ int main(int argc, char** argv) {
       "    unsupported: --spec --max-batch > 1 --kv-cache-mode last_full --loopcd --platos-key\n"
       "                 --ablation --persona-spec\n");
   ap.parse(argc, argv);
+  {
+    auto read_required_env_key = [](const std::string& env_name, const char* flag_name) -> std::string {
+      if (env_name.empty()) return {};
+      const char* val = std::getenv(env_name.c_str());
+      if (!val || val[0] == '\0') {
+        throw std::invalid_argument(std::string(flag_name) + " references unset or empty environment variable '" +
+                                    env_name + "'");
+      }
+      return std::string(val);
+    };
+    ingine::serve::LfgBestFitOptions eager_lfg;
+    eager_lfg.enabled = lfg_bestfit;
+    eager_lfg.max_retries = lfg_bestfit_max_retries;
+    eager_lfg.snark_kill = !lfg_bestfit_no_snark_kill;
+    try {
+      if (lfg_bestfit && mode == "tandem-array") {
+        throw std::invalid_argument("--lfg-bestfit cannot be combined with --mode tandem-array");
+      }
+      const std::string critic_key = read_required_env_key(lfg_bestfit_critic_key_env, "--lfg-bestfit-critic-key-env");
+      const std::string escalate_key =
+          read_required_env_key(lfg_bestfit_escalate_key_env, "--lfg-bestfit-escalate-key-env");
+      eager_lfg.sparse_poke = ingine::serve::parse_lfg_sparse_poke_mode(lfg_bestfit_sparse_poke);
+      eager_lfg.critic_threshold = lfg_bestfit_critic_threshold;
+      eager_lfg.critic = {lfg_bestfit_critic_url, critic_key, lfg_bestfit_critic_model, 2500,
+                          lfg_bestfit_critic_timeout_ms};
+      eager_lfg.escalate = {lfg_bestfit_escalate_url, escalate_key, lfg_bestfit_escalate_model, 2500,
+                            lfg_bestfit_escalate_timeout_ms};
+      eager_lfg.allow_remote_urls = lfg_bestfit_allow_remote;
+      eager_lfg.require_separate_rmsnorm_slot = true;
+      ingine::serve::validate_lfg_bestfit_options(eager_lfg);
+      if (lfg_bestfit_allow_remote) {
+        auto warn_plain_http_key = [](const char* name, const std::string& url, const std::string& key) {
+          if (!key.empty() && url.rfind("http://", 0) == 0) {
+            std::cerr << "ingine-serve: warning: " << name
+                      << " sends a Bearer API key over unencrypted http:// with --lfg-bestfit-allow-remote\n";
+          }
+        };
+        warn_plain_http_key("--lfg-bestfit-critic-url", lfg_bestfit_critic_url, critic_key);
+        warn_plain_http_key("--lfg-bestfit-escalate-url", lfg_bestfit_escalate_url, escalate_key);
+      }
+    } catch (const std::invalid_argument& e) {
+      std::cerr << "ingine-serve: error: " << e.what() << "\n";
+      return 2;
+    }
+  }
   if (cli_loop_max_period < 1 || cli_loop_max_period > 2048) {
     std::cerr << "ingine-serve: error: --loop-max-period must be in [1, 2048]\n";
     return 2;
@@ -1564,6 +1655,18 @@ int main(int argc, char** argv) {
       server_options.auto_scale.thresholds.desktop_prompt_tokens = auto_scale_desktop_ctx;
       server_options.auto_scale.thresholds.home_prompt_tokens = auto_scale_home_ctx;
       server_options.auto_scale.thresholds.dc_prompt_tokens = auto_scale_dc_ctx;
+
+      server_options.lfg_bestfit.enabled = lfg_bestfit;
+      server_options.lfg_bestfit.max_retries = lfg_bestfit_max_retries;
+      server_options.lfg_bestfit.snark_kill = !lfg_bestfit_no_snark_kill;
+      server_options.lfg_bestfit.sparse_poke = ingine::serve::parse_lfg_sparse_poke_mode(lfg_bestfit_sparse_poke);
+      server_options.lfg_bestfit.critic_threshold = lfg_bestfit_critic_threshold;
+      server_options.lfg_bestfit.critic = {lfg_bestfit_critic_url, read_env_key(lfg_bestfit_critic_key_env),
+                                           lfg_bestfit_critic_model, 2500, lfg_bestfit_critic_timeout_ms};
+      server_options.lfg_bestfit.escalate = {lfg_bestfit_escalate_url, read_env_key(lfg_bestfit_escalate_key_env),
+                                             lfg_bestfit_escalate_model, 2500, lfg_bestfit_escalate_timeout_ms};
+      server_options.lfg_bestfit.allow_remote_urls = lfg_bestfit_allow_remote;
+      server_options.lfg_bestfit.require_separate_rmsnorm_slot = true;
     }
 
     // In --mode tandem-array, load Deep AFTER Fast is already resident on GPU 0 so auto-balanced PP=2 sees exact
