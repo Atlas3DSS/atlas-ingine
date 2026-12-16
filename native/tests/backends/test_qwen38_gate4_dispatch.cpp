@@ -216,7 +216,11 @@ void test_resolve_qwen38_runtime_options() {
       [](auto& o) { o.spec = true; },
       [](auto& o) { o.max_batch = 0; },
       [](auto& o) { o.max_batch = 33; },
-      [](auto& o) { o.kv_fp8 = true; },
+      [](auto& o) { o.kv_fp4v = true; },
+      [](auto& o) {
+        o.kv_fp8 = true;
+        o.qsa_sidecar = "/tmp/qsa.bin";
+      },
       [](auto& o) {
         o.strict_dense = true;
         o.kv_q4 = true;

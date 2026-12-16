@@ -73,6 +73,13 @@ class QsaLayerStateGpu {
   void reset(cudaStream_t stream = nullptr);
 
   // Captures the tiny incomplete tail block (< block_size tokens) on host for exact checkpoint/truncate.
+  [[nodiscard]] std::size_t tail_floats() const noexcept {
+    const int tail_len = valid_tokens_ % block_size_;
+    return (tail_len > 0) ? (static_cast<std::size_t>(tail_len) * static_cast<std::size_t>(head_dim_)) : 0u;
+  }
+  cudaError_t enqueue_save_tail_to_host_checked(float* dst_host, std::size_t dst_floats,
+                                                cudaStream_t stream = nullptr) const noexcept;
+  void reset_device_noexcept(cudaStream_t stream = nullptr) noexcept;
   std::vector<float> save_tail_to_host(cudaStream_t stream = nullptr) const;
   void truncate(int new_token_count, const std::vector<float>& saved_tail_host, cudaStream_t stream = nullptr);
 

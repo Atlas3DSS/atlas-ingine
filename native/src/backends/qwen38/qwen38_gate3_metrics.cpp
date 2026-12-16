@@ -90,6 +90,20 @@ std::vector<std::size_t> Qwen38CheckpointIndex::prune_above(std::size_t max_len)
   return removed;
 }
 
+std::optional<std::size_t> Qwen38CheckpointIndex::evict_oldest_checkpoint() {
+  if (checkpoint_lengths_.empty()) return std::nullopt;
+  const std::size_t oldest = checkpoint_lengths_.front();
+  checkpoint_lengths_.erase(checkpoint_lengths_.begin());
+  return oldest;
+}
+
+bool Qwen38CheckpointIndex::evict_checkpoint_len(std::size_t token_count) noexcept {
+  const auto it = std::find(checkpoint_lengths_.begin(), checkpoint_lengths_.end(), token_count);
+  if (it == checkpoint_lengths_.end()) return false;
+  checkpoint_lengths_.erase(it);
+  return true;
+}
+
 std::vector<std::size_t> Qwen38CheckpointIndex::evict_all_checkpoints() {
   std::vector<std::size_t> evicted = std::move(checkpoint_lengths_);
   checkpoint_lengths_.clear();

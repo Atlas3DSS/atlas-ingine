@@ -79,7 +79,11 @@ struct Qwen38DenseLoadOptions {
   bool use_gdn_conv_ring = true;      // Coalesced zero-copy 3-tap GDN conv1d ring (INGINE_QWEN38_GDN_CONV_RING=0 off)
   int park_mb = 0;                // Tier-0 VRAM conversation parking + cold Q4 pool MiB (-1 auto, 0 off, >0 cap)
   int park_host_mb = 0;           // Tier-1 pinned host RAM conversation parking MiB (0 off, >0 cap)
+  bool kv_fp8 = false;            // Native FP8 E4M3 full-attention active & parked KV cache (half VRAM/bandwidth)
+  bool use_park_gdn_int8 = true;  // Per-(head,k) INT8 GDN recurrent-state compression (~3.88x smaller at v_dim=128; conv+KV separate)
   bool thermal_enabled = false;   // Phase 2 H256 rotated Q4_0 Thermal KV overflow (up to 5M logical context)
+  bool auto_size_dense_window = false;  // Scale hot dense window from free VRAM; escalate to Thermal only on overflow
+  int dense_vram_max_tokens = 0;  // When > 0, active dense window ceiling before Thermal overflow triggers
   int thermal_vram_max_tokens = kQwen38DefaultThermalVramMax;
   int thermal_vram_target_tokens = kQwen38DefaultThermalVramTarget;
   int thermal_q_tail_tokens = kQwen38DefaultThermalQTail;
@@ -185,6 +189,7 @@ class Qwen38DenseSession final : public ingine::model::BackendSession {
   const ingine::model::BackendStateIdentity& identity() const noexcept override;
   void truncate(std::size_t new_token_count) override;
   std::size_t restorable_prefix_len(std::size_t max_prefix_len) const noexcept override;
+  bool try_restore_prefix(std::size_t prefix_len) override;
 
   // Test/telemetry helpers for Gate 3 checkpoint inspection and capacity control.
   [[nodiscard]] const Qwen38CheckpointIndex& checkpoint_index() const noexcept;
@@ -193,11 +198,13 @@ class Qwen38DenseSession final : public ingine::model::BackendSession {
   [[nodiscard]] double last_restore_seconds() const noexcept;
   [[nodiscard]] double last_reset_ms() const noexcept;
   int save_checkpoint();
+  std::optional<std::uint64_t> evict_one_checkpoint();
   std::uint64_t evict_checkpoints();
 
  private:
   friend class Qwen38DenseBackend;
-  explicit Qwen38DenseSession(Qwen38DenseBackend& owner, std::size_t max_checkpoints = 4);
+  explicit Qwen38DenseSession(Qwen38DenseBackend& owner, std::size_t max_checkpoints = 4,
+                              int kv_capacity_override = 0);
 
   struct StateImpl;
   Qwen38DenseBackend& owner_;

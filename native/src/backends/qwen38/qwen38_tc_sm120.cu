@@ -14,6 +14,16 @@
 #include <stdexcept>
 #include <string>
 
+#define TC_SM120_CUDA_CHECK(expr)                                                                             \
+  do {                                                                                                        \
+    const cudaError_t tc_sm120_err_ = (expr);                                                                 \
+    if (tc_sm120_err_ != cudaSuccess) {                                                                       \
+      (void)cudaGetLastError();                                                                               \
+      throw std::runtime_error(std::string("qwen38_tc_sm120: ") + #expr + " failed at " + __FILE__ + ":" +    \
+                               std::to_string(__LINE__) + ": " + cudaGetErrorString(tc_sm120_err_));          \
+    }                                                                                                         \
+  } while (0)
+
 namespace ingine::backends::qwen38 {
 namespace tc_sm120_detail {
 
@@ -959,11 +969,11 @@ void qwen38_tc_sm120_repack_weights(const std::uint8_t* src_w, const std::uint8_
     const std::int64_t total_lanes = static_cast<std::int64_t>(n / 8) * (k / 128) * 32;
     tc_sm120_detail::repack_nvfp4_m16n8k16_kernel<<<static_cast<int>((total_lanes + 255) / 256), 256, 0, stream>>>(
         src_w, dst_w, n, k);
-    CUDA_CHECK(cudaGetLastError());
+    TC_SM120_CUDA_CHECK(cudaGetLastError());
     const std::int64_t total_sc = static_cast<std::int64_t>(n / 8) * (k / 128) * 8;
     tc_sm120_detail::repack_nvfp4_scales_m16n8k16_kernel<<<static_cast<int>((total_sc + 255) / 256), 256, 0, stream>>>(
         src_s, dst_s, n, k);
-    CUDA_CHECK(cudaGetLastError());
+    TC_SM120_CUDA_CHECK(cudaGetLastError());
     return;
   }
   if ((k % 64) != 0) throw std::invalid_argument("qwen38_tc_sm120_repack_weights FP8 requires k % 64 == 0");
@@ -974,7 +984,7 @@ void qwen38_tc_sm120_repack_weights(const std::uint8_t* src_w, const std::uint8_
   } else {
     tc_sm120_detail::repack_fp8_m16n8k16_kernel<<<blocks, 256, 0, stream>>>(src_w, dst_w, n, k);
   }
-  CUDA_CHECK(cudaGetLastError());
+  TC_SM120_CUDA_CHECK(cudaGetLastError());
 }
 
 void qwen38_tc_sm120_dequant_fp8_to_bf16(const std::uint8_t* w_repacked, int n, int k, __nv_bfloat16* out_bf16,
@@ -986,7 +996,7 @@ void qwen38_tc_sm120_dequant_fp8_to_bf16(const std::uint8_t* w_repacked, int n, 
   const bool aligned4 = ((reinterpret_cast<std::uintptr_t>(out_bf16) & 3u) == 0u);
   tc_sm120_detail::dequant_fp8_m16n8k32_to_bf16_kernel<<<static_cast<int>((total_blks + 7) / 8), 256, 0, stream>>>(
       reinterpret_cast<const uint4*>(w_repacked), n, k, reinterpret_cast<std::uint16_t*>(out_bf16), aligned4);
-  CUDA_CHECK(cudaGetLastError());
+  TC_SM120_CUDA_CHECK(cudaGetLastError());
 }
 
 void qwen38_tc_sm120_unpack_fp8_to_rowmajor(const std::uint8_t* w_repacked, int n, int k, std::uint8_t* out_u8,
@@ -998,7 +1008,7 @@ void qwen38_tc_sm120_unpack_fp8_to_rowmajor(const std::uint8_t* w_repacked, int 
   const bool aligned2 = ((reinterpret_cast<std::uintptr_t>(out_u8) & 1u) == 0u);
   tc_sm120_detail::unpack_fp8_m16n8k32_to_rowmajor_kernel<<<static_cast<int>((total_blks + 7) / 8), 256, 0, stream>>>(
       reinterpret_cast<const uint4*>(w_repacked), n, k, out_u8, aligned2);
-  CUDA_CHECK(cudaGetLastError());
+  TC_SM120_CUDA_CHECK(cudaGetLastError());
 }
 
 void qwen38_tc_sm120_dequant_nvfp4_to_bf16(const std::uint8_t* w_repacked, const std::uint8_t* s_repacked, int n, int k,
@@ -1011,7 +1021,7 @@ void qwen38_tc_sm120_dequant_nvfp4_to_bf16(const std::uint8_t* w_repacked, const
   tc_sm120_detail::dequant_nvfp4_m16n8k16_to_bf16_kernel<<<static_cast<int>((total_blks + 7) / 8), 256, 0, stream>>>(
       reinterpret_cast<const uint4*>(w_repacked), reinterpret_cast<const uint2*>(s_repacked), n, k,
       reinterpret_cast<std::uint16_t*>(out_bf16), aligned8);
-  CUDA_CHECK(cudaGetLastError());
+  TC_SM120_CUDA_CHECK(cudaGetLastError());
 }
 
 void qwen38_tc_sm120_produce_e4m3(const float* x_f32, std::uint8_t* x_e4m3, float* inv_f32, int m, int k,
@@ -1023,7 +1033,7 @@ void qwen38_tc_sm120_produce_e4m3(const float* x_f32, std::uint8_t* x_e4m3, floa
   const std::int64_t total = static_cast<std::int64_t>(m) * k;
   tc_sm120_detail::produce_e4m3_kernel<<<static_cast<int>((total + 255) / 256), 256, 0, stream>>>(
       x_f32, x_e4m3, inv_f32, m, k, fp8_input_scale);
-  CUDA_CHECK(cudaGetLastError());
+  TC_SM120_CUDA_CHECK(cudaGetLastError());
 }
 
 void qwen38_tc_sm120_produce_f16(const float* x_f32, __half* x_f16, float* inv_f32, int m, int k,
@@ -1033,7 +1043,7 @@ void qwen38_tc_sm120_produce_f16(const float* x_f32, __half* x_f16, float* inv_f
     throw std::invalid_argument("qwen38_tc_sm120_produce_f16 invalid arguments");
   }
   tc_sm120_detail::produce_f16_kernel<<<m, 256, 0, stream>>>(x_f32, x_f16, inv_f32, m, k);
-  CUDA_CHECK(cudaGetLastError());
+  TC_SM120_CUDA_CHECK(cudaGetLastError());
 }
 
 void qwen38_tc_sm120_project(const std::uint8_t* x_e4m3, const __half* x_f16, const float* inv_f32,
@@ -1116,13 +1126,13 @@ void qwen38_tc_sm120_project(const std::uint8_t* x_e4m3, const __half* x_f16, co
       }
     }
   }
-  CUDA_CHECK(cudaGetLastError());
+  TC_SM120_CUDA_CHECK(cudaGetLastError());
 
   if (plan.split > 1) {
     const std::int64_t mn = static_cast<std::int64_t>(m) * n;
     tc_sm120_detail::finish_split_f32_kernel<<<static_cast<int>((mn + 255) / 256), 256, 0, stream>>>(
         partial_f32, inv_f32, column_gains, gain, y_f32, m, n, plan.split);
-    CUDA_CHECK(cudaGetLastError());
+    TC_SM120_CUDA_CHECK(cudaGetLastError());
   }
 }
 

@@ -638,6 +638,15 @@ struct BatchSlotStep {
   int max_tokens = 0;
 };
 
+// Thrown by step_slots() when core batched decode & token publication committed cleanly for every slot,
+// but a post-commit per-slot external callback (masker advance or on_logprob) threw for one or more slots.
+// Healthy sibling slots remain valid with their committed tokens already written to out_tokens.
+struct BatchPostCommitError : std::runtime_error {
+  std::vector<int> failed_slots;
+  BatchPostCommitError(const std::string& msg, std::vector<int> slots)
+      : std::runtime_error(msg), failed_slots(std::move(slots)) {}
+};
+
 // Runtime telemetry for the --mtp-max-concurrency automatic batched speculation cutoff.
 struct MtpCutoffStats {
   bool active = false;                    // true when batched speculative/MTP decoding is enabled
@@ -849,7 +858,18 @@ class Generator {
   virtual void step_slots_multi(std::span<const BatchSlotStep> inputs, std::span<BatchSlotResult> out) {
     if (out.size() < inputs.size()) throw std::invalid_argument("step_slots_multi: out too small");
     std::vector<int32_t> toks(inputs.size(), 0);
-    step_slots(inputs, toks);
+    try {
+      step_slots(inputs, toks);
+    } catch (const BatchPostCommitError& e) {
+      for (std::size_t i = 0; i < inputs.size(); ++i) {
+        const int sid = inputs[i].slot;
+        if (std::find(e.failed_slots.begin(), e.failed_slots.end(), sid) != e.failed_slots.end()) continue;
+        out[i] = BatchSlotResult{};
+        out[i].tokens[0] = toks[i];
+        out[i].count = 1;
+      }
+      throw;
+    }
     for (std::size_t i = 0; i < inputs.size(); ++i) {
       out[i] = BatchSlotResult{};
       out[i].tokens[0] = toks[i];
