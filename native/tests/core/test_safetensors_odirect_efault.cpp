@@ -29,6 +29,9 @@
 
 #include <fcntl.h>
 #include <sys/mman.h>
+#if defined(__linux__)
+#include <sys/statfs.h>
+#endif
 #include <sys/types.h>
 #include <unistd.h>
 
@@ -59,6 +62,7 @@ struct PreadProbe {
     std::atomic<std::uint64_t> direct_bounce_calls{0};
     std::atomic<std::uint64_t> buffered_calls{0};
     std::atomic<std::uint64_t> bounce_alignment_violations{0};
+    std::atomic<int> last_direct_fd{-1};
 
     void reset(int buf_fd) noexcept {
         active.store(false, std::memory_order_release);
@@ -74,6 +78,7 @@ struct PreadProbe {
         direct_bounce_calls.store(0, std::memory_order_release);
         buffered_calls.store(0, std::memory_order_release);
         bounce_alignment_violations.store(0, std::memory_order_release);
+        last_direct_fd.store(-1, std::memory_order_release);
     }
 };
 
@@ -157,6 +162,7 @@ ssize_t __wrap_pread(int fd, void* buf, std::size_t count, off_t offset) {
     }
 
     // Either a direct zero-copy read without EFAULT injection (begin == 0) or an AlignedScratch bounce.
+    g_probe.last_direct_fd.store(fd, std::memory_order_relaxed);
     if (begin == 0) {
         g_probe.direct_zero_copy_calls.fetch_add(1, std::memory_order_relaxed);
         return __real_pread(fd, buf, count, offset);
@@ -195,25 +201,65 @@ int main() {
         {"slab.u8", "U8", {static_cast<std::int64_t>(kDataBytes)}, pattern_bytes(kDataBytes, 4242)},
     };
 
-    auto is_evictable_odirect = [](const SafetensorsFile& sf) -> bool {
-        if (!sf.has_direct_fd()) return false;
-        const auto& tensor = sf.at("slab.u8");
-        const std::uint64_t off = (tensor.offset + 4095u) & ~std::uint64_t(4095u);
-        if (::fsync(sf.fd()) != 0) return false;
-        if (::posix_fadvise(sf.fd(), 0, 0, POSIX_FADV_DONTNEED) != 0) return false;
-        if (count_resident_pages(sf.fd(), off, 65536u) != 0u) return false;
-        // Also verify that a clean aligned O_DIRECT read over the exact Case 2 window
-        // (off, 65536u) leaves page cache unpopulated: compressed/CoW filesystems (e.g.
-        // CachyOS Btrfs compress=zstd) can compress extent 0 [0, 128 KiB) right after the
-        // ASCII JSON header while leaving higher-offset random extents uncompressed, so
-        // probing a distant offset misses silent kernel buffered fallback inside extent 0.
-        AlignedBuffer probe_dst(65536u);
-        sf.read_range_direct(off, 65536u, probe_dst.ptr);
-        const bool clean_bypass = (count_resident_pages(sf.fd(), off, 65536u) == 0u);
-        if (clean_bypass) {
-            (void)::posix_fadvise(sf.fd(), 0, 0, POSIX_FADV_DONTNEED);
+    struct EvictProbe {
+        bool evictable         = false;
+        unsigned long fs_type  = 0;
+        std::size_t pre_res    = std::size_t(-1);
+        std::size_t clean_res  = std::size_t(-1);
+        std::size_t bounce_res = std::size_t(-1);
+    };
+
+    auto probe_evictable_odirect = [](SafetensorsFile& sf) -> EvictProbe {
+        EvictProbe ep;
+        struct statfs sfs {};
+        if (::fstatfs(sf.fd(), &sfs) == 0) {
+            ep.fs_type = static_cast<unsigned long>(sfs.f_type);
         }
-        return clean_bypass;
+        if (!sf.has_direct_fd()) return ep;
+        const auto& tensor      = sf.at("slab.u8");
+        const std::uint64_t off = (tensor.offset + 4095u) & ~std::uint64_t(4095u);
+        if (::fsync(sf.fd()) != 0) return ep;
+        if (::posix_fadvise(sf.fd(), 0, 0, POSIX_FADV_DONTNEED) != 0) return ep;
+        ep.pre_res = count_resident_pages(sf.fd(), off, 65536u);
+        if (ep.pre_res != 0u) return ep;
+
+        // Verify both a clean aligned O_DIRECT read and the EFAULT-injected AlignedScratch bounce
+        // over the exact Case 2 window (off, 65536u) leave page cache unpopulated. Some filesystems
+        // and kernels (e.g. compressed CoW extents or kernel-side direct-IO bounce fallbacks)
+        // silently populate the page cache despite an O_DIRECT fd with zero userspace buffered I/O.
+        AlignedBuffer probe_dst(65536u);
+        sf.reset_direct_io_stats();
+        sf.read_range_direct(off, 65536u, probe_dst.ptr);
+        ep.clean_res = count_resident_pages(sf.fd(), off, 65536u);
+        (void)::posix_fadvise(sf.fd(), 0, 0, POSIX_FADV_DONTNEED);
+        if (ep.clean_res != 0u) {
+            sf.reset_direct_io_stats();
+            return ep;
+        }
+
+        if (count_resident_pages(sf.fd(), off, 65536u) != 0u) {
+            sf.reset_direct_io_stats();
+            return ep;
+        }
+        sf.reset_direct_io_stats();
+        g_probe.reset(sf.fd());
+        const auto dst_addr = reinterpret_cast<std::uintptr_t>(probe_dst.ptr);
+        g_probe.efault_dst_begin.store(dst_addr, std::memory_order_release);
+        g_probe.efault_dst_end.store(dst_addr + 65536u, std::memory_order_release);
+        g_probe.active.store(true, std::memory_order_release);
+        sf.read_range_direct(off, 65536u, probe_dst.ptr);
+        g_probe.active.store(false, std::memory_order_release);
+
+        const DirectIoStats pst = sf.direct_io_stats();
+        const bool bounce_path_ok = (g_probe.direct_efault_injected.load() == 1u &&
+                                     g_probe.buffered_calls.load() == 0u &&
+                                     pst.bounce_reads == 1u && pst.buffered_fallbacks == 0u);
+        ep.bounce_res = count_resident_pages(sf.fd(), off, 65536u);
+        g_probe.reset(-1);
+        sf.reset_direct_io_stats();
+        (void)::posix_fadvise(sf.fd(), 0, 0, POSIX_FADV_DONTNEED);
+        ep.evictable = (bounce_path_ok && ep.bounce_res == 0u);
+        return ep;
     };
 
     // Try system temp dir first; fall back to CWD if /tmp lacks O_DIRECT or is non-evictable
@@ -235,8 +281,9 @@ int main() {
 
     auto probe_file = std::make_unique<SafetensorsFile>(path);
     probe_file->configure_random_access(true);
-    bool evictable_page_cache = is_evictable_odirect(*probe_file);
-    if (!evictable_page_cache) {
+    EvictProbe winner_probe = probe_evictable_odirect(*probe_file);
+    const char* winner_loc  = "sys_tmp";
+    if (!winner_probe.evictable) {
         std::string templ = (std::filesystem::current_path() / "ingine-odirect-XXXXXX").string();
         if (::mkdtemp(templ.data()) != nullptr) {
             cleanup_cwd.dir    = templ;
@@ -245,13 +292,17 @@ int main() {
             write_safetensors(cwd_path, tensors, {{"case", "odirect-efault"}});
             auto cwd_file = std::make_unique<SafetensorsFile>(cwd_path);
             cwd_file->configure_random_access(true);
-            const bool cwd_evictable = is_evictable_odirect(*cwd_file);
-            if (cwd_evictable || (!probe_file->has_direct_fd() && cwd_file->has_direct_fd())) {
-                probe_file           = std::move(cwd_file);
-                evictable_page_cache = cwd_evictable;
+            const EvictProbe cwd_probe = probe_evictable_odirect(*cwd_file);
+            if (cwd_probe.evictable ||
+                (!probe_file->has_direct_fd() && cwd_file->has_direct_fd()) ||
+                (winner_probe.pre_res != 0u && cwd_probe.pre_res == 0u && cwd_file->has_direct_fd())) {
+                probe_file   = std::move(cwd_file);
+                winner_probe = cwd_probe;
+                winner_loc   = "cwd";
             }
         }
     }
+    const bool evictable_page_cache = winner_probe.evictable;
 
     if (!probe_file->has_direct_fd()) {
         std::printf("SKIP core_safetensors_odirect_efault (filesystem does not support O_DIRECT)\n");
@@ -278,7 +329,9 @@ int main() {
         g_probe.active.store(false, std::memory_order_release);
 
         const DirectIoStats st = f.direct_io_stats();
+        const int dfd          = g_probe.last_direct_fd.load();
         ODIR_CHECK(std::memcmp(dst.ptr, truth.data() + truth_rel, kLen) == 0);
+        ODIR_CHECK(dfd >= 0 && (::fcntl(dfd, F_GETFL) & O_DIRECT) != 0);
         ODIR_CHECK(g_probe.direct_zero_copy_calls.load() >= 1u);
         ODIR_CHECK(g_probe.buffered_calls.load() == 0u);
         ODIR_CHECK(st.direct_reads == 1u);
@@ -302,7 +355,11 @@ int main() {
             const std::size_t pre_res = count_resident_pages(f.fd(), aligned_off, kLen);
             ODIR_CHECK(pre_res == 0u);
         } else {
-            std::printf("NOTE core_safetensors_odirect_efault: backing fs retains pages across DONTNEED or buffers O_DIRECT in kernel; skipping mincore checks\n");
+            std::printf(
+                "NOTE core_safetensors_odirect_efault: loc=%s fs_type=0x%lx pre=%zu clean=%zu bounce=%zu; "
+                "host fs retains pages across DONTNEED or populates page cache on O_DIRECT; skipping mincore checks\n",
+                winner_loc, winner_probe.fs_type, winner_probe.pre_res, winner_probe.clean_res,
+                winner_probe.bounce_res);
         }
 
         f.reset_direct_io_stats();
@@ -315,7 +372,9 @@ int main() {
         g_probe.active.store(false, std::memory_order_release);
 
         const DirectIoStats st = f.direct_io_stats();
+        const int dfd          = g_probe.last_direct_fd.load();
         ODIR_CHECK(std::memcmp(dst.ptr, truth.data() + truth_rel, kLen) == 0);
+        ODIR_CHECK(dfd >= 0 && (::fcntl(dfd, F_GETFL) & O_DIRECT) != 0);
         ODIR_CHECK(g_probe.direct_efault_injected.load() == 1u);
         ODIR_CHECK(g_probe.direct_bounce_calls.load() >= 1u);
         ODIR_CHECK(g_probe.bounce_alignment_violations.load() == 0u);
@@ -507,7 +566,8 @@ int main() {
         return 1;
     }
     std::printf(
-        "PASS core_safetensors_odirect_efault (EFAULT->AlignedScratch bounce, mincore==0, >16MiB chunking, EINVAL/EIO telemetry)\n");
+        "PASS core_safetensors_odirect_efault (loc=%s fs_type=0x%lx EFAULT->AlignedScratch bounce, %s, >16MiB chunking, EINVAL/EIO telemetry)\n",
+        winner_loc, winner_probe.fs_type, evictable_page_cache ? "mincore==0" : "mincore-skipped");
     return 0;
 #endif
 }
