@@ -174,6 +174,7 @@ All CLI validation failures print a diagnostic to `stderr` and exit with status 
 | `--ple-overlay <path>` | `.pleovl` or `.json` file | unset | `qwen4exp` `--engine` startup only (`--ple-overlay` on non-`qwen4exp` or with `--fake` exits **`2`**). Read-only `O_NOFOLLOW` open; rejects `..` traversal, symlinks, non-regular files, `> 64 MiB`, nested `path`/`save_path`, duplicate `row_idx`, wrong `ple_head_dim`, OOB `row_idx`, and `NaN`/`Inf`. |
 | `--max-ctx <int>` | int `> 0` | `8192` (`qwen4exp`) | Dense full-attention KV positions allocated in VRAM. |
 | `--kv-q4` | flag | off (`BF16`) | Symmetric Q4_0 full-attention KV cache (`3.56×` smaller than BF16; requires `head_dim == 256`; also `INGINE_QWEN4EXP_KV_Q4=1`). |
+| `INGINE_QWEN4EXP_GDN_TC` | env (`0`/`1`) | `1` (`sm_80+`, `m >= 64`) | Approximate BF16 Tensor Core GDN prefill (`head_dim == 128`, `num_v_heads == 2 * num_k_heads`; see `qwen4exp_cuda_ops.h` for all scalar FP32 fallback conditions); set `0` for exact FP32 scalar recurrence parity independent of chunk boundaries or VRAM headroom. |
 | `--qsa-sidecar <path>` | `.safetensors` path | unset | Optional model-agnostic FP32 QSA indexer sidecar for non-native models (leaves base weights untouched). |
 | `--qsa-top-k <int>` | int `>= 0` | `2048` | Foveal sparse-page decode budget `K` (`0` = dense decode; `< 0` exits `2`). |
 | `--qsa-block-size <int>` | int `>= 0` | `0` (meta or `4`) | Key-block compression ratio `B` (`< 0` exits `2`). |

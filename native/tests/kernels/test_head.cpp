@@ -9,6 +9,7 @@
 #include "core/gpu_compat.h"
 
 #include <algorithm>
+#include <limits>
 #include <numeric>
 
 using namespace ingine::test;
@@ -364,6 +365,108 @@ bool test_banned_tokens(Rng& rng) {
   return ok;
 }
 
+bool test_fast_top20_edges(Rng& rng) {
+  const int rows = 9;
+  const std::int64_t aligned_stride = (V + 3) & ~3;  // 16-byte aligned rows -> hits float4 fast path on all rows
+  const std::int64_t odd_stride = V + 1;             // exercises unaligned row fallback when stride is odd
+  const float pos_nan = std::numeric_limits<float>::quiet_NaN();
+  const float neg_nan = -std::numeric_limits<float>::quiet_NaN();
+
+  head::BannedTokens ban0{};
+  ban0.count = 1;
+  ban0.ids[0] = 0;
+
+  bool ok = true;
+  for (const std::int64_t stride : {aligned_stride, odd_stride}) {
+    std::vector<float> l = randn(rng, size_t(rows) * stride, 2.5);
+    // Row 0: strictly negative background with +/-0.0f tie cluster as the true maximum
+    for (int v = 0; v < V; ++v) l[size_t(0) * stride + v] = -1.0f - std::fabs(l[size_t(0) * stride + v]);
+    for (int i = 0; i < 64; ++i) l[size_t(0) * stride + i * 2999 + 5] = (i & 1) ? -0.0f : +0.0f;
+    // Row 1: exact kth-boundary tie (300 tokens tied at the 20th largest value)
+    for (int i = 0; i < 15; ++i) l[size_t(1) * stride + (i * 1009 + 7) % V] = 25.0f - 0.1f * i;
+    for (int i = 0; i < 300; ++i) l[size_t(1) * stride + (i * 503 + 19) % V] = 20.0f;
+    // Row 2: all-equal +/-0.0f row
+    for (int v = 0; v < V; ++v) l[size_t(2) * stride + v] = (v & 1) ? -0.0f : +0.0f;
+    // Row 3: only 5 finite tokens (rest -inf)
+    std::fill(l.begin() + size_t(3) * stride, l.begin() + size_t(3) * stride + V, -INFINITY);
+    for (int i = 0; i < 5; ++i) l[size_t(3) * stride + i * 31337 + 3] = 5.0f + float(i);
+    // Row 4: all -inf with banned token 0 (must pick token 1, matching dist_kernel<0>)
+    std::fill(l.begin() + size_t(4) * stride, l.begin() + size_t(4) * stride + V, -INFINITY);
+    // Row 5: heavy ties at top-1 (40 tokens tied at max)
+    for (int i = 0; i < 40; ++i) l[size_t(5) * stride + i * 4001 + 11] = 30.0f;
+    // Row 6: +NaN at id 5 with finite max at id 123 (tests top_k=1 -> 0 and top_p<1 no-cut parity)
+    l[size_t(6) * stride + 5] = pos_nan;
+    l[size_t(6) * stride + 123] = 50.0f;
+    // Row 7: [+NaN at id 1, rest -inf] (with ban0 and top_k=2 must match dist_kernel<0> returning id 2)
+    std::fill(l.begin() + size_t(7) * stride, l.begin() + size_t(7) * stride + V, -INFINITY);
+    l[size_t(7) * stride + 1] = pos_nan;
+    // Row 8: extra row so rows=9 runs dist_kernel<0>
+    l[size_t(8) * stride + 77] = 10.0f;
+
+    // Second 9-row batch covering -NaN rows at row indices 0..1 (compared directly with rows=4 fast path).
+    std::vector<float> l_nan = randn(rng, size_t(rows) * stride, 2.5);
+    // Row 0: -NaN at id 77 with finite max at id 123
+    l_nan[size_t(0) * stride + 77] = neg_nan;
+    l_nan[size_t(0) * stride + 123] = 50.0f;
+    // Row 1: [-NaN at id 1, rest -inf] with ban0
+    std::fill(l_nan.begin() + size_t(1) * stride, l_nan.begin() + size_t(1) * stride + V, -INFINITY);
+    l_nan[size_t(1) * stride + 1] = neg_nan;
+    // Row 2: both +NaN and -NaN with finite max
+    l_nan[size_t(2) * stride + 3] = pos_nan;
+    l_nan[size_t(2) * stride + 9] = neg_nan;
+    l_nan[size_t(2) * stride + 200] = 40.0f;
+    // Row 3: banned +NaN at id 0 (non-banned entries all finite)
+    l_nan[size_t(3) * stride + 0] = pos_nan;
+
+    DeviceArray<float> dl(l), dl_nan(l_nan);
+    DeviceArray<int> s9(rows), s8(8), s4(4);
+
+    for (const head::SamplingParams p : {head::SamplingParams{0.8f, 20, 1.0f, ban0},
+                                         head::SamplingParams{0.8f, 20, 0.95f, ban0},
+                                         head::SamplingParams{1.0f, 10, 0.8f, ban0},
+                                         head::SamplingParams{1.0f, 2, 1.0f, ban0},
+                                         head::SamplingParams{1.0f, 1, 1.0f, ban0}}) {
+      int same = 0;
+      for (int c = 0; c < 10; ++c) {
+        head::SamplerRng r1{9001, std::uint64_t(c)}, r2{9001, std::uint64_t(c)};
+        head::sample(dl.get(), rows, V, stride, p, r1, s9.get(), g_stream);
+        head::sample(dl.get(), 8, V, stride, p, r2, s8.get(), g_stream);
+        sync();
+        const auto A = s9.download(), B = s8.download();
+        for (int r = 0; r < 8; ++r) {
+          if (A[r] == B[r]) {
+            ++same;
+          } else {
+            std::printf("  MISMATCH stride=%lld k=%d p=%.2f c=%d r=%d: dist=%d (z=%.6g) top20=%d (z=%.6g)\n",
+                        static_cast<long long>(stride), p.top_k, p.top_p, c, r, A[r], l[size_t(r) * stride + A[r]],
+                        B[r], l[size_t(r) * stride + B[r]]);
+          }
+        }
+        ok &= (B[4] == 1);
+
+        head::SamplerRng r3{9002, std::uint64_t(c)}, r4{9002, std::uint64_t(c)};
+        head::sample(dl_nan.get(), rows, V, stride, p, r3, s9.get(), g_stream);
+        head::sample(dl_nan.get(), 4, V, stride, p, r4, s4.get(), g_stream);
+        sync();
+        const auto An = s9.download(), Bn = s4.download();
+        for (int r = 0; r < 4; ++r) {
+          if (An[r] == Bn[r]) {
+            ++same;
+          } else {
+            std::printf("  MISMATCH(nan) stride=%lld k=%d p=%.2f c=%d r=%d: dist=%d top20=%d\n",
+                        static_cast<long long>(stride), p.top_k, p.top_p, c, r, An[r], Bn[r]);
+          }
+        }
+      }
+      const bool pass = (same == 120);
+      std::printf("%s top20_edges T=%.1f k=%d p=%.2f (stride=%lld): %d/120 exact parity\n", pass ? "PASS" : "FAIL",
+                  p.temperature, p.top_k, p.top_p, static_cast<long long>(stride), same);
+      ok &= pass;
+    }
+  }
+  return ok;
+}
+
 }  // namespace
 
 int main() {
@@ -382,6 +485,7 @@ int main() {
   ok &= test_fast_distribution(rng);
   ok &= test_fast_truncation(rng);
   ok &= test_banned_tokens(rng);
+  ok &= test_fast_top20_edges(rng);
   INGINE_TEST_CUDA(cudaStreamDestroy(g_stream));
   std::printf("%s\n", ok ? "ALL PASS" : "SOME FAILED");
   return ok ? 0 : 1;
