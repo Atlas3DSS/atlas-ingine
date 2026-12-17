@@ -1,3 +1,7 @@
+// Qwen4-MoE / Qwen4Exp CUDA GPU backend and session runtime.
+// Async off-TTFT stream-ordered recurrent snapshot D2D copies adapted from qwengine
+// (github.com/satellitedown/qwengine@40c0f48d412d5ba582bab9be8947e54bb14d8a61, Apache-2.0;
+// @monsterlag, @saddestmartian (Michael Enochian), @SSHdotCodes, @patp) and modified by Atlas3DSS.
 #include "backends/qwen4exp/qwen4exp_gpu.h"
 #include "backends/qwen4exp/qwen4exp_cpu_ops.h"
 #include "backends/qwen4exp/qwen4exp_cuda_ops.h"
@@ -899,6 +903,12 @@ struct Qwen4ExpGpuSession::StateImpl {
   bool bypass_prefix_cache = false;
   std::size_t total_state_bytes = 0;
   std::vector<std::uint64_t> stage_state_bytes;
+  struct StageSnapEvent {
+    int device_id = -1;
+    cudaEvent_t ev = nullptr;
+    bool recorded = false;
+  };
+  std::vector<StageSnapEvent> stage_snap_events;
 
   // Compact recurrent/conv snapshot (0 B KV duplication) enabling safe O(1) truncate() and
   // zero-copy KV speculative verification rollback without requiring an external checkpoint.
@@ -1209,6 +1219,12 @@ Qwen4ExpGpuSession::Qwen4ExpGpuSession(Qwen4ExpGpuBackend& owner) : owner_(owner
   state_->idx_k_pooled_caches.resize(n_visits);
   state_->idx_k_pooled_valid_blocks.assign(n_visits, 0);
   state_->stage_state_bytes.assign(n_stages, 0ull);
+  state_->stage_snap_events.resize(n_stages);
+  for (std::size_t si = 0; si < n_stages; ++si) {
+    if (owner_.impl_->stages[si]) {
+      state_->stage_snap_events[si].device_id = owner_.impl_->stages[si]->device_id;
+    }
+  }
 
   ScopedCudaDevice dev_guard(owner_.impl_->stages[0]->device_id);
   std::size_t bytes = 0;
@@ -1259,11 +1275,39 @@ Qwen4ExpGpuSession::Qwen4ExpGpuSession(Qwen4ExpGpuBackend& owner) : owner_(owner
   reset();
 }
 
-Qwen4ExpGpuSession::~Qwen4ExpGpuSession() = default;
+Qwen4ExpGpuSession::~Qwen4ExpGpuSession() {
+  // Drain this session's own per-stage async snapshot events without dereferencing owner_; member DevBuf destructors
+  // then release their allocations afterwards (cudaFree may still implicitly synchronize).
+  if (!state_ || state_->stage_snap_events.empty()) return;
+  int prev_dev = -1;
+  if (cudaGetDevice(&prev_dev) != cudaSuccess) {
+    (void)cudaGetLastError();
+    prev_dev = -1;
+  }
+  for (auto& se : state_->stage_snap_events) {
+    if (se.ev == nullptr) continue;
+    if (se.device_id >= 0) {
+      if (cudaSetDevice(se.device_id) == cudaSuccess) {
+        if (se.recorded) {
+          if (cudaEventSynchronize(se.ev) != cudaSuccess) (void)cudaGetLastError();
+        }
+        if (cudaEventDestroy(se.ev) != cudaSuccess) (void)cudaGetLastError();
+      } else {
+        (void)cudaGetLastError();
+      }
+    }
+    se.ev = nullptr;
+    se.recorded = false;
+  }
+  if (prev_dev >= 0) {
+    if (cudaSetDevice(prev_dev) != cudaSuccess) (void)cudaGetLastError();
+  }
+}
 
 void Qwen4ExpGpuSession::reset() {
   const auto& c = owner_.config();
   ScopedCudaDevice dev_guard(owner_.impl_->stages[0]->device_id);
+  if (!state_->recurrent_snaps.empty()) owner_.impl_->sync_all_stages();
   state_->committed_tokens.clear();
   state_->has_last_logits = false;
   state_->bypass_prefix_cache = false;
@@ -1328,6 +1372,8 @@ void Qwen4ExpGpuSession::save_recurrent_snapshot() {
       st.recurrent_snaps.emplace_back();
       slot = &st.recurrent_snaps.back();
     } else {
+      // Drain async copies into the oldest slot before its DevBufs are freed.
+      owner_.impl_->sync_all_stages();
       st.recurrent_snaps.erase(st.recurrent_snaps.begin());
       st.recurrent_snaps.emplace_back();
       slot = &st.recurrent_snaps.back();
@@ -1367,7 +1413,19 @@ void Qwen4ExpGpuSession::save_recurrent_snapshot() {
     copy_d2d(st.gdn_conv_states[sv], slot->gdn_conv[sv]);
     copy_d2d(st.gdn_recurrent_states[sv], slot->gdn_rec[sv]);
   }
-  owner_.impl_->sync_all_stages();
+  for (std::size_t si = 0; si < owner_.impl_->stages.size(); ++si) {
+    auto& sctx = *owner_.impl_->stages[si];
+    auto& se = st.stage_snap_events[si];
+    CUDA_CHECK(cudaSetDevice(sctx.device_id));
+    if (se.ev == nullptr) {
+      CUDA_CHECK(cudaEventCreateWithFlags(&se.ev, cudaEventDisableTiming));
+    }
+    CUDA_CHECK(cudaEventRecord(se.ev, sctx.stream));
+    se.recorded = true;
+  }
+  // Async off-TTFT snapshot (adapted from qwengine@40c0f48, Apache-2.0): every D2D copy is enqueued on
+  // the owning stage's stream, so subsequent stage kernels and restore_from_snap are strictly ordered
+  // without stalling the host. Eviction/reset/prune drain stage streams and the destructor drains per-stage events.
 }
 
 void Qwen4ExpGpuSession::truncate(std::size_t new_token_count) {
@@ -1421,10 +1479,13 @@ void Qwen4ExpGpuSession::truncate(std::size_t new_token_count) {
   };
 
   auto prune_above = [&](std::size_t keep_len) {
-    st.recurrent_snaps.erase(
-        std::remove_if(st.recurrent_snaps.begin(), st.recurrent_snaps.end(),
-                       [keep_len](const StateImpl::RecurrentSnap& s) { return !s.valid || s.token_count > keep_len; }),
-        st.recurrent_snaps.end());
+    auto should_drop = [keep_len](const StateImpl::RecurrentSnap& s) { return !s.valid || s.token_count > keep_len; };
+    if (std::any_of(st.recurrent_snaps.begin(), st.recurrent_snaps.end(), should_drop)) {
+      // Drain in-flight async snapshot copies before remove_if move-assigns or erases any DevBuf.
+      owner_.impl_->sync_all_stages();
+      st.recurrent_snaps.erase(std::remove_if(st.recurrent_snaps.begin(), st.recurrent_snaps.end(), should_drop),
+                               st.recurrent_snaps.end());
+    }
     if (st.verify_snap.valid && st.verify_snap.token_count > keep_len) {
       st.verify_snap.valid = false;
     }
@@ -5749,7 +5810,17 @@ GenerateStats Qwen4ExpGpuBackend::generate_request(const BackendRequest& req, in
       copy_d2d(st.gdn_conv_states[sv], vsnap.gdn_conv[sv]);
       copy_d2d(st.gdn_recurrent_states[sv], vsnap.gdn_rec[sv]);
     }
-    impl_->sync_all_stages();
+    for (std::size_t si = 0; si < impl_->stages.size(); ++si) {
+      auto& sctx_l = *impl_->stages[si];
+      auto& se = st.stage_snap_events[si];
+      CUDA_CHECK(cudaSetDevice(sctx_l.device_id));
+      if (se.ev == nullptr) {
+        CUDA_CHECK(cudaEventCreateWithFlags(&se.ev, cudaEventDisableTiming));
+      }
+      CUDA_CHECK(cudaEventRecord(se.ev, sctx_l.stream));
+      se.recorded = true;
+    }
+    // Stream-ordered D2D copies on each stage's own stream require no host stall per verify round.
   };
 
   std::array<std::int32_t, ingine::model::kNgramDraftMaxGamma> draft_buf{};

@@ -16,6 +16,7 @@ if(INGINE_BACKEND STREQUAL "CUDA")
     safetensors_io.cpp
     safetensors_upload_cuda.cpp
     tensor.cpp
+    vmm_buffer.cu
     weight_pack.cpp
   )
   ingine_cuda_target(ingine_core)

@@ -35,6 +35,7 @@ CUDA_ONLY_FILES: set[str] = {
     "native/src/core/safetensors_upload_cuda.cpp",
     "native/src/core/ops_cuda.cpp",
     "native/src/core/platos_key_cuda.cu",
+    "native/src/core/vmm_buffer.cu",
     "native/src/core/cuda_compat.h",
     "native/src/core/nvtx.h",
     "native/src/model/deepseek/cuda_ops.cu",
@@ -62,6 +63,7 @@ NON_HIP_BACKEND_FILES: set[str] = {
 # Test directories/files gated strictly on INGINE_BACKEND == CUDA in CMakeLists.txt.
 CUDA_ONLY_TEST_PREFIXES: tuple[str, ...] = (
     "native/tests/backends/",
+    "native/tests/core/test_vmm_buffer.cu",
     "native/tests/deepseek/",
     "native/tests/embedding_gemma2/",
     "native/tests/glm5/",

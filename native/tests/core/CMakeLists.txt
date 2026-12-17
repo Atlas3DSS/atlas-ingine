@@ -63,6 +63,9 @@ if(INGINE_BACKEND STREQUAL "CUDA" OR INGINE_BACKEND STREQUAL "HIP")
   ingine_add_test(NAME hal_embed_q4_capture SOURCES test_embed_q4_capture.cpp LIBS ingine_ops ingine_core ${INGINE_GPU_RUNTIME_TARGET}
                   GPU)
   ingine_add_test(NAME core_arena SOURCES test_arena.cpp LIBS ingine_core GPU)
+  if(INGINE_BACKEND STREQUAL "CUDA")
+    ingine_add_test(NAME core_vmm_buffer SOURCES test_vmm_buffer.cu LIBS ingine_core ${INGINE_GPU_RUNTIME_TARGET} GPU ORACLE)
+  endif()
   ingine_add_test(NAME core_paged_tier SOURCES test_paged_tier.cpp LIBS ingine_core GPU)
   ingine_add_test(NAME core_upload SOURCES test_upload.cpp LIBS ingine_core GPU)
   ingine_add_test(NAME core_baremetal_cpu SOURCES test_baremetal_cpu.cpp LIBS ingine_ops ingine_core ${INGINE_GPU_RUNTIME_TARGET}

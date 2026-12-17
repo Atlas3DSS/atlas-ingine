@@ -21,6 +21,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <numeric>
 #include <random>
 #include <tuple>
@@ -3096,6 +3097,349 @@ void test_qwen4_35b_stage2a_cuda_ops(std::mt19937& rng, cudaStream_t stream) {
   std::printf("PASS test_qwen4_35b_stage2a_cuda_ops\n");
 }
 
+void test_top8_router_qsa_policy_and_gdn_tc_prefill_parity(std::mt19937& rng, cudaStream_t stream) {
+  // 1. Single-warp top-8-before-softmax MoE router (E <= 256, top_k == 8) vs reference semantics
+  //    including +/-0.0f, exact ties, extreme range, <= -1e30f, -INF, NaN, and +INF (-1 sentinel & NaN weight parity).
+  for (int E : {8, 128, 256}) {
+    constexpr int kM = 64;
+    constexpr int kTopK = 8;
+    std::vector<float> rlog = rand_f32(rng, static_cast<std::size_t>(kM) * E, 3.0f);
+    for (int e = 0; e < E; ++e) rlog[static_cast<std::size_t>(1) * E + e] = (e & 1) ? -0.0f : +0.0f;
+    for (int e = 0; e < E; ++e) rlog[static_cast<std::size_t>(2) * E + e] = -42.5f;
+    for (int e = 0; e < E; ++e) rlog[static_cast<std::size_t>(3) * E + e] = -500.0f + float(e % 16) * 60.0f;
+    for (int e = 0; e < std::min(E, 20); ++e) rlog[static_cast<std::size_t>(4) * E + e] = 17.25f;
+    // Row 5: only 5 finite logits (> -1e30f), rest -INF -> slots 5..7 must be (-1, 0.0f).
+    std::fill(rlog.begin() + static_cast<std::size_t>(5) * E, rlog.begin() + static_cast<std::size_t>(6) * E, -INFINITY);
+    for (int i = 0; i < 5; ++i) rlog[static_cast<std::size_t>(5) * E + i] = 1.0f + float(i);
+    // Row 6: 4 finite logits + -1e30f + NaN -> ids match {2,4,1,3,-1,-1,-1,-1}, all 8 weights NaN (matches ref).
+    std::fill(rlog.begin() + static_cast<std::size_t>(6) * E, rlog.begin() + static_cast<std::size_t>(7) * E, -1e30f);
+    rlog[static_cast<std::size_t>(6) * E + 0] = std::numeric_limits<float>::quiet_NaN();
+    rlog[static_cast<std::size_t>(6) * E + 1] = 3.0f;
+    rlog[static_cast<std::size_t>(6) * E + 2] = 5.0f;
+    rlog[static_cast<std::size_t>(6) * E + 3] = 2.0f;
+    rlog[static_cast<std::size_t>(6) * E + 4] = 4.0f;
+    // Row 7: +INF at id 3 + finite logits -> id 3 selected first, all 8 weights NaN (matches ref).
+    std::fill(rlog.begin() + static_cast<std::size_t>(7) * E, rlog.begin() + static_cast<std::size_t>(8) * E, -1e30f);
+    rlog[static_cast<std::size_t>(7) * E + 1] = 1.0f;
+    rlog[static_cast<std::size_t>(7) * E + 2] = 4.0f;
+    rlog[static_cast<std::size_t>(7) * E + 3] = INFINITY;
+    rlog[static_cast<std::size_t>(7) * E + 4] = 2.0f;
+    // Row 8: all -INF -> ids all -1, all 8 weights NaN (matches ref).
+    std::fill(rlog.begin() + static_cast<std::size_t>(8) * E, rlog.begin() + static_cast<std::size_t>(9) * E, -INFINITY);
+    // Row 9: all exactly -1e30f -> ids all -1, all 8 weights scale/8 (matches ref).
+    std::fill(rlog.begin() + static_cast<std::size_t>(9) * E, rlog.begin() + static_cast<std::size_t>(10) * E, -1e30f);
+
+    DevVec<float> drlog(rlog), dw(static_cast<std::size_t>(kM) * kTopK);
+    DevVec<std::int32_t> dexp(static_cast<std::size_t>(kM) * kTopK);
+    route_top_k_softmax_batched_f32_cuda(drlog.p, kM, E, kTopK, 1.0f, dexp.p, dw.p, stream);
+    CUDA_CHECK(cudaStreamSynchronize(stream));
+    const auto gexp = dexp.to_host();
+    const auto gw = dw.to_host();
+
+    float max_w_diff = 0.0f;
+    for (int t = 0; t < kM; ++t) {
+      if (t >= 5 && t <= 9) {
+        // Mirror route_top_k_softmax_batched_kernel reference semantics exactly for non-finite / sparse rows.
+        const float* lt = rlog.data() + static_cast<std::size_t>(t) * E;
+        float max_v = -1e30f;
+        for (int i = 0; i < E; ++i) max_v = std::fmax(max_v, lt[i]);
+        double sum_e = 0.0;
+        for (int i = 0; i < E; ++i) sum_e += std::exp(static_cast<double>(lt[i] - max_v));
+        int best_id[kTopK];
+        float best_val[kTopK];
+        for (int k = 0; k < kTopK; ++k) {
+          best_id[k] = -1;
+          best_val[k] = -1e30f;
+        }
+        for (int i = 0; i < E; ++i) {
+          const float v = lt[i];
+          if (v > best_val[kTopK - 1]) {
+            int pos = kTopK - 1;
+            while (pos > 0 && v > best_val[pos - 1]) {
+              best_val[pos] = best_val[pos - 1];
+              best_id[pos] = best_id[pos - 1];
+              --pos;
+            }
+            best_val[pos] = v;
+            best_id[pos] = i;
+          }
+        }
+        double top_sum = 0.0;
+        double probs[kTopK];
+        for (int k = 0; k < kTopK; ++k) {
+          probs[k] = std::exp(static_cast<double>(best_val[k] - max_v)) / sum_e;
+          top_sum += probs[k];
+        }
+        const double denom = top_sum > 1e-12 ? top_sum : 1e-12;
+        for (int k = 0; k < kTopK; ++k) {
+          const int got_e = gexp[static_cast<std::size_t>(t) * kTopK + k];
+          const float got_w = gw[static_cast<std::size_t>(t) * kTopK + k];
+          const float ref_w = static_cast<float>(probs[k] / denom);
+          CHECK(got_e == best_id[k]);
+          if (std::isnan(ref_w)) {
+            CHECK(std::isnan(got_w));
+          } else {
+            CHECK(std::fabs(got_w - ref_w) < 1e-5f);
+          }
+        }
+        continue;
+      }
+      std::vector<float> row(rlog.begin() + static_cast<std::size_t>(t) * E,
+                             rlog.begin() + static_cast<std::size_t>(t + 1) * E);
+      const auto ref = route_top_k_softmax(row, kTopK, 1.0f);
+      for (int k = 0; k < kTopK; ++k) {
+        CHECK(gexp[static_cast<std::size_t>(t) * kTopK + k] == ref[static_cast<std::size_t>(k)].expert);
+        max_w_diff = std::max(max_w_diff, std::fabs(gw[static_cast<std::size_t>(t) * kTopK + k] -
+                                                    ref[static_cast<std::size_t>(k)].weight));
+      }
+    }
+    CHECK(max_w_diff < 1e-5f);
+  }
+  std::printf("PASS top8_router_parity (E=8/128/256 top_k=8, ties/zeros/NaN/+INF/-INF/-1e30)\n");
+
+  // 2. Fused 12+10+10-bit __match_any_sync QSA policy selector vs exact CPU stable_sort oracle
+  //    Covers sink+local pinning, cross-warp exact ties, +/-0.0f, -INF, incomplete tail, and -1 padding.
+  {
+    struct PolicyCase {
+      int n_blocks;
+      int cr;
+      int tail_len;
+      int top_k_budget;
+      int sink_tokens;
+      int local_tokens;
+      bool inject_nans;
+    };
+    const std::vector<PolicyCase> cases = {
+        {16, 4, 2, 32, 8, 8, false},       // n_blocks=16 > k_budget=8, sink=2, local=2, mid_k=4, tail=2
+        {8, 4, 3, 2, 0, 0, true},          // pad_width=5 < 7 candidate outputs (tests truncation clamp + NaN->key 0)
+        {257, 4, 3, 64, 16, 12, true},     // non-multiple-of-256 block count + sink/local + tail=3 + NaN scores
+        {2048, 4, 1, 256, 32, 64, false},  // multi-pass chunk loop + cross-warp ties + tail=1
+        {4096, 4, 0, 512, 16, 32, false},  // full 4K blocks + exact divisible tail=0
+    };
+    for (const auto& pc : cases) {
+      const int pos = pc.n_blocks * pc.cr + pc.tail_len - 1;
+      const int pad_width = pc.top_k_budget + pc.cr - 1;
+      std::vector<float> scores = rand_f32(rng, static_cast<std::size_t>(pc.n_blocks), 1.5f);
+      // Inject dense exact ties spanning multiple warps, +/-0.0f, -INF, and optional NaN scores.
+      for (int b = 0; b < pc.n_blocks; ++b) {
+        if (pc.inject_nans && (b % 5 == 0)) scores[static_cast<std::size_t>(b)] = std::numeric_limits<float>::quiet_NaN();
+        else if (b % 7 == 0) scores[static_cast<std::size_t>(b)] = 3.25f;
+        else if (b % 11 == 0) scores[static_cast<std::size_t>(b)] = (b & 1) ? -0.0f : +0.0f;
+        else if (b % 13 == 0) scores[static_cast<std::size_t>(b)] = -INFINITY;
+      }
+
+      // Exact CPU oracle mirroring qsa_select_policy_device_body contract (NaN maps to lowest key 0).
+      const int k_budget_blks = std::max(1, pc.top_k_budget / pc.cr);
+      const int req_sink = (pc.sink_tokens > 0) ? ((pc.sink_tokens + pc.cr - 1) / pc.cr) : 0;
+      const int req_local = (pc.local_tokens > 0) ? ((pc.local_tokens + pc.cr - 1) / pc.cr) : 0;
+      const int max_sink = (req_local > 0) ? std::max(0, k_budget_blks - 1) : k_budget_blks;
+      const int sink_blks = std::min(pc.n_blocks, std::min(req_sink, max_sink));
+      const int allowed_local = std::max(0, std::min(k_budget_blks, pc.n_blocks) - sink_blks);
+      const int local_blks = std::min(req_local, allowed_local);
+      const int cand_begin = sink_blks;
+      const int cand_end = pc.n_blocks - local_blks;
+      const int k_need = std::min(std::max(0, cand_end - cand_begin), std::max(0, k_budget_blks - sink_blks - local_blks));
+
+      auto score_key = [](float x) -> std::uint32_t {
+        if (std::isnan(x)) return 0u;
+        if (x == 0.0f) x = 0.0f;
+        std::uint32_t u = 0;
+        std::memcpy(&u, &x, sizeof(u));
+        return (u & 0x80000000u) ? ~u : (u ^ 0x80000000u);
+      };
+      std::vector<int> cand;
+      for (int b = cand_begin; b < cand_end; ++b) cand.push_back(b);
+      std::stable_sort(cand.begin(), cand.end(), [&](int a, int b) {
+        const std::uint32_t ka = score_key(scores[static_cast<std::size_t>(a)]);
+        const std::uint32_t kb = score_key(scores[static_cast<std::size_t>(b)]);
+        if (ka != kb) return ka > kb;
+        return a < b;
+      });
+      cand.resize(static_cast<std::size_t>(k_need));
+      std::sort(cand.begin(), cand.end());
+
+      std::vector<std::int32_t> expected;
+      expected.reserve(static_cast<std::size_t>(pad_width));
+      auto push_clamped = [&](std::int32_t v) {
+        if (static_cast<int>(expected.size()) < pad_width) expected.push_back(v);
+      };
+      for (int b = 0; b < sink_blks; ++b)
+        for (int off = 0; off < pc.cr; ++off) push_clamped(b * pc.cr + off);
+      for (int b : cand)
+        for (int off = 0; off < pc.cr; ++off) push_clamped(b * pc.cr + off);
+      for (int b = cand_end; b < pc.n_blocks; ++b)
+        for (int off = 0; off < pc.cr; ++off) push_clamped(b * pc.cr + off);
+      for (int t = 0; t < pc.tail_len; ++t) push_clamped(pc.n_blocks * pc.cr + t);
+      while (static_cast<int>(expected.size()) < pad_width) expected.push_back(-1);
+
+      DevVec<float> d_sc(scores);
+      DevVec<std::int32_t> d_out(static_cast<std::size_t>(pad_width));
+      qsa_select_policy_positions_cuda(d_sc.p, pc.n_blocks, pc.cr, pos, pc.top_k_budget, pad_width, pc.sink_tokens,
+                                       pc.local_tokens, d_out.p, stream);
+      CUDA_CHECK(cudaStreamSynchronize(stream));
+      const auto got = d_out.to_host();
+      CHECK(got == expected);
+    }
+  }
+  std::printf("PASS qsa_policy_selector_parity (16/257/2048/4096 blks, sink+local+ties)\n");
+
+  // 3. L2-striped BF16 TC GDN prefill (num_k_heads=16, num_v_heads=32, head_dim=128) vs single-step oracle
+  //    Covers exact chunk (M=64), chunk+scalar tail (M=100), cross-stripe (M=1088), INGINE_QWEN4EXP_GDN_TC=0
+  //    exact FP32 kill-switch, and m > 65535 L2-norm grid safety.
+  const bool tc_supported = gdn_tc_prefill_supported_cuda();
+  const char* orig_tc_env = std::getenv("INGINE_QWEN4EXP_GDN_TC");
+  const std::string saved_tc_env = orig_tc_env ? orig_tc_env : "";
+  const bool had_orig_tc_env = (orig_tc_env != nullptr);
+  ::setenv("INGINE_QWEN4EXP_GDN_TC", "1", 1);
+  for (bool repeat_interleave : {true, false}) {
+    for (int M : {64, 100, 1088}) {
+      constexpr int kKh = 16, kVh = 32, kHd = 128, kCk = 4;
+      const int conv_dim = 2 * kKh * kHd + kVh * kHd;
+      const int v_dim = kVh * kHd;
+      const auto qkv = rand_f32(rng, static_cast<std::size_t>(M) * conv_dim, 0.25f);
+      const auto z = rand_f32(rng, static_cast<std::size_t>(M) * v_dim, 0.3f);
+      const auto al = rand_f32(rng, static_cast<std::size_t>(M) * kVh, 0.25f);
+      const auto be = rand_f32(rng, static_cast<std::size_t>(M) * kVh, 0.25f);
+      const auto wconv = rand_f32(rng, static_cast<std::size_t>(conv_dim) * kCk, 0.2f);
+      const auto dtb = rand_f32(rng, kVh, 0.1f);
+      const auto nw = rand_f32(rng, kHd, 1.0f);
+      std::vector<float> ssm_a(kVh, -0.5f);
+      const auto cst0 = rand_f32(rng, static_cast<std::size_t>(kCk) * conv_dim, 0.1f);
+      const auto rst0 = rand_f32(rng, static_cast<std::size_t>(kVh) * kHd * kHd, 0.05f);
+
+      DevVec<float> dqkv(qkv), dz(z), dal(al), dbe(be), dwconv(wconv), ddtb(dtb), da(ssm_a), dnw(nw);
+      DevVec<float> dcst_b(cst0), drst_b(rst0), dtmp_b(static_cast<std::size_t>(M) * conv_dim),
+          dout_b(static_cast<std::size_t>(M) * v_dim);
+      DevVec<float> dcst_s(cst0), drst_s(rst0), dtmp_s(conv_dim), dout_s(static_cast<std::size_t>(M) * v_dim);
+
+      const std::uint64_t tc_before = gdn_tc_prefill_launch_count_cuda();
+      gdn_prefill_sigmoid_f32_cuda(dqkv.p, dz.p, dal.p, dbe.p, dwconv.p, ddtb.p, da.p, dnw.p, 1e-6f, M, kCk, kKh, kVh,
+                                   kHd, dcst_b.p, drst_b.p, dtmp_b.p, dout_b.p, stream, false, repeat_interleave);
+      const std::uint64_t tc_after = gdn_tc_prefill_launch_count_cuda();
+      for (int t = 0; t < M; ++t) {
+        gdn_step_sigmoid_f32_cuda(dqkv.p + static_cast<std::size_t>(t) * conv_dim,
+                                  dz.p + static_cast<std::size_t>(t) * v_dim, dal.p + static_cast<std::size_t>(t) * kVh,
+                                  dbe.p + static_cast<std::size_t>(t) * kVh, dwconv.p, ddtb.p, da.p, dnw.p, 1e-6f, kCk,
+                                  kKh, kVh, kHd, dcst_s.p, drst_s.p, dtmp_s.p,
+                                  dout_s.p + static_cast<std::size_t>(t) * v_dim, stream, repeat_interleave);
+      }
+      CUDA_CHECK(cudaStreamSynchronize(stream));
+      const auto h_ref = dout_s.to_host();
+      const auto h_got = dout_b.to_host();
+      const float out_diff = max_abs_diff(h_ref, h_got);
+      double num_sq = 0.0, den_sq = 0.0;
+      for (std::size_t i = 0; i < h_ref.size(); ++i) {
+        const double d = static_cast<double>(h_got[i]) - static_cast<double>(h_ref[i]);
+        num_sq += d * d;
+        den_sq += static_cast<double>(h_ref[i]) * static_cast<double>(h_ref[i]);
+      }
+      const float out_rel = static_cast<float>(std::sqrt(num_sq / std::max(den_sq, 1e-24)));
+      const float cst_diff = max_abs_diff(dcst_s.to_host(), dcst_b.to_host());
+      const float rst_diff = max_abs_diff(drst_s.to_host(), drst_b.to_host());
+      std::printf("  GDN prefill (M=%d, repeat_interleave=%d, tc=%d): out_rel=%.3e out_abs=%.3e conv_diff=%.3e rec_diff=%.3e\n",
+                  M, int(repeat_interleave), int(tc_after > tc_before), out_rel, out_diff, cst_diff, rst_diff);
+      if (tc_supported) {
+        CHECK(tc_after == tc_before + 1u);
+      } else {
+        CHECK(tc_after == tc_before);
+      }
+      CHECK(cst_diff == 0.0f);
+      CHECK(out_rel < 1e-2f);
+      CHECK(out_diff < 5e-2f);
+      CHECK(rst_diff < 5e-3f);
+
+      if (repeat_interleave && M == 64) {
+        // Verify CUDA graph capture forces scalar FP32 fallback (zero TC launches / no cudaMallocAsync in graph).
+        cudaStream_t cap_stream = nullptr;
+        CUDA_CHECK(cudaStreamCreateWithFlags(&cap_stream, cudaStreamNonBlocking));
+        DevVec<float> dcst_cap(cst0), drst_cap(rst0), dtmp_cap(static_cast<std::size_t>(M) * conv_dim),
+            dout_cap(static_cast<std::size_t>(M) * v_dim);
+        cudaGraph_t gdn_graph = nullptr;
+        cudaGraphExec_t gdn_exec = nullptr;
+        const std::uint64_t tc_cap_before = gdn_tc_prefill_launch_count_cuda();
+        CUDA_CHECK(cudaStreamBeginCapture(cap_stream, cudaStreamCaptureModeGlobal));
+        gdn_prefill_sigmoid_f32_cuda(dqkv.p, dz.p, dal.p, dbe.p, dwconv.p, ddtb.p, da.p, dnw.p, 1e-6f, M, kCk, kKh, kVh,
+                                     kHd, dcst_cap.p, drst_cap.p, dtmp_cap.p, dout_cap.p, cap_stream, false, true);
+        CUDA_CHECK(cudaStreamEndCapture(cap_stream, &gdn_graph));
+        const std::uint64_t tc_cap_after = gdn_tc_prefill_launch_count_cuda();
+        CUDA_CHECK(cudaGraphInstantiate(&gdn_exec, gdn_graph, nullptr, nullptr, 0));
+        CUDA_CHECK(cudaGraphLaunch(gdn_exec, cap_stream));
+        CUDA_CHECK(cudaStreamSynchronize(cap_stream));
+        CUDA_CHECK(cudaGraphExecDestroy(gdn_exec));
+        CUDA_CHECK(cudaGraphDestroy(gdn_graph));
+        CUDA_CHECK(cudaStreamDestroy(cap_stream));
+        CHECK(tc_cap_after == tc_cap_before);
+        const float cap_out_diff = max_abs_diff(h_ref, dout_cap.to_host());
+        const float cap_rst_diff = max_abs_diff(drst_s.to_host(), drst_cap.to_host());
+        std::printf("  GDN prefill CUDA-graph capture fallback (M=64): out_abs=%.3e rec_diff=%.3e\n", cap_out_diff,
+                    cap_rst_diff);
+        CHECK(cap_out_diff < 1e-5f);
+        CHECK(cap_rst_diff < 1e-5f);
+      }
+
+      if (repeat_interleave && M == 100) {
+        // Verify INGINE_QWEN4EXP_GDN_TC=0 forces exact FP32 scalar recurrence parity with single-step oracle.
+        ::setenv("INGINE_QWEN4EXP_GDN_TC", "0", 1);
+        DevVec<float> dcst_off(cst0), drst_off(rst0), dout_off(static_cast<std::size_t>(M) * v_dim);
+        const std::uint64_t tc_off_before = gdn_tc_prefill_launch_count_cuda();
+        gdn_prefill_sigmoid_f32_cuda(dqkv.p, dz.p, dal.p, dbe.p, dwconv.p, ddtb.p, da.p, dnw.p, 1e-6f, M, kCk, kKh, kVh,
+                                     kHd, dcst_off.p, drst_off.p, dtmp_b.p, dout_off.p, stream, false, true);
+        const std::uint64_t tc_off_after = gdn_tc_prefill_launch_count_cuda();
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+        ::setenv("INGINE_QWEN4EXP_GDN_TC", "1", 1);
+        CHECK(tc_off_after == tc_off_before);
+        const float off_out_diff = max_abs_diff(h_ref, dout_off.to_host());
+        const float off_rst_diff = max_abs_diff(drst_s.to_host(), drst_off.to_host());
+        std::printf("  GDN prefill INGINE_QWEN4EXP_GDN_TC=0 (M=100): out_abs=%.3e rec_diff=%.3e\n", off_out_diff,
+                    off_rst_diff);
+        CHECK(off_out_diff < 1e-5f);
+        CHECK(off_rst_diff < 1e-5f);
+      }
+    }
+  }
+  if (had_orig_tc_env) ::setenv("INGINE_QWEN4EXP_GDN_TC", saved_tc_env.c_str(), 1);
+  else ::unsetenv("INGINE_QWEN4EXP_GDN_TC");
+
+  // 4. L2-norm gridDim.x > 65535 safety check (m=70000 vs split 35000+35000).
+  {
+    constexpr int kM = 70000, kHalf = 35000, kKh = 1, kVh = 2, kHd = 4, kCk = 4;
+    const int conv_dim = 2 * kKh * kHd + kVh * kHd;
+    const int v_dim = kVh * kHd;
+    const auto qkv = rand_f32(rng, static_cast<std::size_t>(kM) * conv_dim, 0.2f);
+    const auto z = rand_f32(rng, static_cast<std::size_t>(kM) * v_dim, 0.2f);
+    const auto al = rand_f32(rng, static_cast<std::size_t>(kM) * kVh, 0.2f);
+    const auto be = rand_f32(rng, static_cast<std::size_t>(kM) * kVh, 0.2f);
+    const auto wconv = rand_f32(rng, static_cast<std::size_t>(conv_dim) * kCk, 0.2f);
+    const auto dtb = rand_f32(rng, kVh, 0.1f);
+    const auto nw = rand_f32(rng, kHd, 1.0f);
+    std::vector<float> ssm_a(kVh, -0.5f);
+    std::vector<float> cst0(static_cast<std::size_t>(kCk) * conv_dim, 0.0f);
+    std::vector<float> rst0(static_cast<std::size_t>(kVh) * kHd * kHd, 0.0f);
+
+    DevVec<float> dqkv(qkv), dz(z), dal(al), dbe(be), dwconv(wconv), ddtb(dtb), da(ssm_a), dnw(nw);
+    DevVec<float> dcst1(cst0), drst1(rst0), dtmp1(static_cast<std::size_t>(kM) * conv_dim),
+        dout1(static_cast<std::size_t>(kM) * v_dim);
+    DevVec<float> dcst2(cst0), drst2(rst0), dtmp2(static_cast<std::size_t>(kHalf) * conv_dim),
+        dout2(static_cast<std::size_t>(kM) * v_dim);
+
+    gdn_prefill_sigmoid_f32_cuda(dqkv.p, dz.p, dal.p, dbe.p, dwconv.p, ddtb.p, da.p, dnw.p, 1e-6f, kM, kCk, kKh, kVh,
+                                 kHd, dcst1.p, drst1.p, dtmp1.p, dout1.p, stream, false, true);
+    gdn_prefill_sigmoid_f32_cuda(dqkv.p, dz.p, dal.p, dbe.p, dwconv.p, ddtb.p, da.p, dnw.p, 1e-6f, kHalf, kCk, kKh, kVh,
+                                 kHd, dcst2.p, drst2.p, dtmp2.p, dout2.p, stream, false, true);
+    gdn_prefill_sigmoid_f32_cuda(dqkv.p + static_cast<std::size_t>(kHalf) * conv_dim,
+                                 dz.p + static_cast<std::size_t>(kHalf) * v_dim,
+                                 dal.p + static_cast<std::size_t>(kHalf) * kVh,
+                                 dbe.p + static_cast<std::size_t>(kHalf) * kVh, dwconv.p, ddtb.p, da.p, dnw.p, 1e-6f,
+                                 kHalf, kCk, kKh, kVh, kHd, dcst2.p, drst2.p, dtmp2.p,
+                                 dout2.p + static_cast<std::size_t>(kHalf) * v_dim, stream, false, true);
+    CUDA_CHECK(cudaStreamSynchronize(stream));
+    CHECK(max_abs_diff(dout1.to_host(), dout2.to_host()) < 1e-5f);
+    CHECK(max_abs_diff(drst1.to_host(), drst2.to_host()) < 1e-5f);
+    CHECK(max_abs_diff(dcst1.to_host(), dcst2.to_host()) == 0.0f);
+  }
+  std::printf("PASS gdn_tc_prefill_parity (M=64/100/1088, TC=0 opt-out, M=70000 grid)\n");
+}
+
 }  // namespace
 
 int main() {
@@ -3118,6 +3462,7 @@ int main() {
   test_prefill_optimizations_parity_and_bench(rng, stream);
   test_pooled_qsa_rings_fused_pairs_and_kv_q4(rng, stream);
   test_qwen4_35b_stage2a_cuda_ops(rng, stream);
+  test_top8_router_qsa_policy_and_gdn_tc_prefill_parity(rng, stream);
   CUDA_CHECK(cudaStreamDestroy(stream));
   std::printf("qwen4exp_cuda_ops: PASS\n");
   return 0;
