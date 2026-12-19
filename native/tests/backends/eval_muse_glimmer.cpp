@@ -351,7 +351,18 @@ int main(int argc, char** argv) {
     std::printf("[DFLASH2] exact_t0_parity=%d decode=%.2f tok/s (%.2fx vs plain) rounds=%d accepted=%d\n",
                 int(exact_parity), tok_s, speedup, st.spec_rounds, st.spec_accepted);
     if (!exact_parity) {
-      std::fprintf(stderr, "FAIL: DFlash-2 T=0 parity mismatch!\n");
+      std::size_t first_diff = std::min(plain_toks.size(), spec_toks.size());
+      for (std::size_t i = 0; i < first_diff; ++i) {
+        if (plain_toks[i] != spec_toks[i]) {
+          first_diff = i;
+          break;
+        }
+      }
+      std::fprintf(stderr, "FAIL: DFlash-2 T=0 parity mismatch at pos=%zu (plain=%d spec=%d, lens=%zu/%zu)!\n",
+                   first_diff,
+                   first_diff < plain_toks.size() ? plain_toks[first_diff] : -1,
+                   first_diff < spec_toks.size() ? spec_toks[first_diff] : -1,
+                   plain_toks.size(), spec_toks.size());
       return 1;
     }
   }

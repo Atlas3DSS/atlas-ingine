@@ -346,16 +346,13 @@ int main() {
       CHECK(max_diff < 5e-3f);
       CHECK(argmax_of(gpu_batched) == argmax_of(cpu_logits));
 
-      // Verify 1-by-1 incremental decode == batched prefill (tests SWA ring headroom!)
+      // Verify 1-by-1 incremental decode == batched prefill at 0-ULP bitwise parity (tests SWA ring headroom!)
       std::vector<float> gpu_inc;
       for (std::size_t i = 0; i < prompt.size(); ++i) {
         gpu_inc = eng.forward_logits_gpu(std::span<const std::int32_t>(&prompt[i], 1), /*reset_kv=*/(i == 0));
       }
-      float max_inc = 0.0f;
-      for (std::size_t i = 0; i < gpu_batched.size(); ++i) {
-        max_inc = std::max(max_inc, std::fabs(gpu_batched[i] - gpu_inc[i]));
-      }
-      CHECK(max_inc < 1e-4f);
+      CHECK(gpu_batched.size() == gpu_inc.size());
+      CHECK(std::memcmp(gpu_batched.data(), gpu_inc.data(), gpu_batched.size() * sizeof(float)) == 0);
     }
   }
 
@@ -391,16 +388,13 @@ int main() {
     CHECK(argmax_of(gpu_logits) == argmax_of(cpu_logits));
     CHECK(tap_count == 2);
 
-    // Verify 1-by-1 NVFP4 coalesced decode (`k_gemv_nvfp4_256_f32_1`) == batched `smem<16>` prefill
+    // Verify 1-by-1 NVFP4 coalesced decode (`k_gemv_nvfp4_256_f32_1`) == batched `smem<16>` prefill at 0-ULP!
     std::vector<float> gpu_inc;
     for (std::size_t i = 0; i < prompt.size(); ++i) {
       gpu_inc = eng.forward_logits_gpu(std::span<const std::int32_t>(&prompt[i], 1), /*reset_kv=*/(i == 0));
     }
-    float max_inc = 0.0f;
-    for (std::size_t i = 0; i < gpu_logits.size(); ++i) {
-      max_inc = std::max(max_inc, std::fabs(gpu_logits[i] - gpu_inc[i]));
-    }
-    CHECK(max_inc < 1e-4f);
+    CHECK(gpu_logits.size() == gpu_inc.size());
+    CHECK(std::memcmp(gpu_logits.data(), gpu_inc.data(), gpu_logits.size() * sizeof(float)) == 0);
   }
 
   // 3. DFlash-2 lossless T=0 greedy parity: plain 1-token == DFlash-2 speculative BIT-FOR-BIT!

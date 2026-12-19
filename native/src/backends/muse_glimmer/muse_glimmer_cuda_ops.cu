@@ -278,14 +278,21 @@ __global__ void k_gemv_nvfp4_256_f32_1(const std::uint8_t* __restrict__ packed, 
   for (int bi = 0; bi < n_blocks; ++bi) {
     const float sc = dev_fp8_e4m3fn_to_f32(s_row[(bi << 4) + (lane >> 1)]) * global_scale;
     const std::uint32_t q4 = reinterpret_cast<const std::uint32_t*>(p_row + (bi << 7))[lane];
+    const float w0 = dev_e2m1(q4 & 0x0Fu) * sc;
+    const float w1 = dev_e2m1((q4 >> 4) & 0x0Fu) * sc;
+    const float w2 = dev_e2m1((q4 >> 8) & 0x0Fu) * sc;
+    const float w3 = dev_e2m1((q4 >> 12) & 0x0Fu) * sc;
+    const float w4 = dev_e2m1((q4 >> 16) & 0x0Fu) * sc;
+    const float w5 = dev_e2m1((q4 >> 20) & 0x0Fu) * sc;
+    const float w6 = dev_e2m1((q4 >> 24) & 0x0Fu) * sc;
+    const float w7 = dev_e2m1((q4 >> 28) & 0x0Fu) * sc;
     const float* xb = x_row + (bi << 8) + (lane << 3);
     const float4 xv0 = *reinterpret_cast<const float4*>(xb);
     const float4 xv1 = *reinterpret_cast<const float4*>(xb + 4);
-    const float dot = dev_e2m1(q4 & 0x0Fu) * xv0.x + dev_e2m1((q4 >> 4) & 0x0Fu) * xv0.y +
-                      dev_e2m1((q4 >> 8) & 0x0Fu) * xv0.z + dev_e2m1((q4 >> 12) & 0x0Fu) * xv0.w +
-                      dev_e2m1((q4 >> 16) & 0x0Fu) * xv1.x + dev_e2m1((q4 >> 20) & 0x0Fu) * xv1.y +
-                      dev_e2m1((q4 >> 24) & 0x0Fu) * xv1.z + dev_e2m1((q4 >> 28) & 0x0Fu) * xv1.w;
-    acc += dot * sc;
+    // Match k_gemv_nvfp4_256_f32_smem<TK> instruction-for-instruction so m==1 plain decode and m>1
+    // DFlash-2 verification have 0-ULP bitwise parity (no 1-ULP tie flips on near-tie logits).
+    acc += w0 * xv0.x + w1 * xv0.y + w2 * xv0.z + w3 * xv0.w +
+           w4 * xv1.x + w5 * xv1.y + w6 * xv1.z + w7 * xv1.w;
   }
   acc = warp_sum(acc);
   if (lane == 0) y[static_cast<std::size_t>(tok) * rows + row] = acc;
