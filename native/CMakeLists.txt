@@ -191,6 +191,7 @@ ingine_add_component(src/engine)
 ingine_add_component(src/backends/qwen38)
 ingine_add_component(src/backends/qwen4exp)
 ingine_add_component(src/backends/embedding_gemma2)
+ingine_add_component(src/backends/muse_glimmer)
 ingine_add_component(src/model/deepseek)
 ingine_add_component(src/glm5)
 

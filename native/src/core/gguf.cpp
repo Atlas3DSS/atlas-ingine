@@ -393,6 +393,15 @@ void ggml_dequantize(GgmlType t, const std::byte* src, std::int64_t n, float* y)
                 }
                 break;
             }
+            case GgmlType::Q4_1: {
+                const float d = fp16_to_f32(rd16(blk));
+                const float m = fp16_to_f32(rd16(blk + 2));
+                for (int j = 0; j < 16; ++j) {
+                    y[j] = float(b[4 + j] & 0xF) * d + m;
+                    y[j + 16] = float(b[4 + j] >> 4) * d + m;
+                }
+                break;
+            }
             case GgmlType::Q5_0: {
                 const float d = fp16_to_f32(rd16(blk));
                 std::uint32_t qh;

@@ -58,6 +58,7 @@ enum class ChatFormatKind : std::uint8_t {
   EmbeddingGemma2 = 2,
   DeepSeekV4 = 3,
   Glm5 = 4,
+  MuseGlimmer = 5,
 };
 
 // Invalid chat request (HTTP 400); `param` names the offending request field. what() is the Python message.
@@ -177,6 +178,11 @@ class StreamParser {
   void set_external_loop_witness(model::LoopWitness witness);
   const std::optional<model::LoopWitness>& loop_witness() const noexcept { return loop_witness_; }
   int tool_loop_hits() const noexcept;
+  // Optional reasoning token budget guard (MG-H10/H11: prevents infinite to=self burnout returning empty content).
+  // <= 0 disables budget clamping. When exceeded inside Kind::Thinking, transitions cleanly or records guard trigger.
+  void set_reasoning_budget(int max_reasoning_tokens) noexcept { reasoning_budget_tokens_ = max_reasoning_tokens; }
+  int reasoning_tokens_burned() const noexcept { return reasoning_tokens_burned_; }
+  bool empty_content_guard_triggered() const noexcept { return empty_content_guard_triggered_; }
 
  private:
   friend class ChatFormat;
@@ -209,6 +215,7 @@ class StreamParser {
   void tool_text(const std::string& text, std::vector<Delta>& out);
   void close_tool(std::vector<Delta>& out);
   void close_qwen_tool(std::vector<Delta>& out, bool complete);
+  void close_muse_tool(std::vector<Delta>& out, bool complete);
   void route_deepseek_text(std::string text, std::vector<Delta>& out);
   void close_deepseek_tool(std::vector<Delta>& out, bool complete);
   bool check_tool_loop(const ToolCall& tc, std::size_t idx);
@@ -230,6 +237,9 @@ class StreamParser {
   std::string reasoning_, content_;
   std::vector<ToolCall> tool_calls_;
   int num_tokens_ = 0;
+  int reasoning_budget_tokens_ = 0;
+  int reasoning_tokens_burned_ = 0;
+  bool empty_content_guard_triggered_ = false;
   bool forbid_thinking_ = false;
   bool saw_stop_token_ = false;  // an end-of-turn / foreign-role token was generated
   bool stopped_by_string_ = false;

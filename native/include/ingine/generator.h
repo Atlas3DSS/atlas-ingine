@@ -544,6 +544,10 @@ struct RuntimeOptions {
   bool phase1_kvarn_kv = false;
   int phase1_kvarn_sink = 8;
   int phase1_kvarn_recent = 64;
+  // Muse-Glimmer-1.5-30B full-suite options: 3:1 hybrid KV policy, mmproj ViT-G/14 path, reasoning budget guard.
+  std::string kv_hybrid_policy;        // "", "dense_bf16", "global_q4_local_bf16", "local_q4_global_bf16", "global_q4_local_q4"
+  std::filesystem::path mmproj_path;   // optional mmproj GGUF or HF directory
+  int reasoning_budget_tokens = 2048;  // <= 0 disables reasoning burnout guard
 };
 
 inline int effective_draft_thermal_budget(const RuntimeOptions& opt) noexcept {
@@ -741,6 +745,8 @@ class Generator {
   virtual AttnRequantMode attn_requant_mode() const { return AttnRequantMode::Off; }
   virtual std::string backend_name() const { return {}; }
   virtual std::string device_arch() const { return {}; }
+  // Optional backend-specific structured telemetry JSON (e.g. atlas-muse-glimmer-telemetry/v1).
+  virtual std::string telemetry_json() const { return {}; }
   virtual std::optional<std::string> content_sha256() const { return std::nullopt; }
   virtual std::string offload_summary() const { return {}; }
   virtual PrefixCacheStats cache_stats() const { return {}; }

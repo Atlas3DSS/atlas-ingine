@@ -1,0 +1,258 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://atlas3dss.local/schemas/muse-glimmer-telemetry.schema.json",
+  "title": "Atlas Ingine Muse-Glimmer-1.5-30B Telemetry & Preflight Contract (v1)",
+  "description": "Shared telemetry block emitted on /health, /v1/models, and /v1/preflight/quant for Muse-Glimmer-1.5-30B backends (core <-> Omni UX).",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "model_family",
+    "certifies_zero_unknowns",
+    "hybrid_kv",
+    "drafter",
+    "vision_mmproj",
+    "preflight_quant",
+    "reasoning_guard"
+  ],
+  "properties": {
+    "schema_version": {
+      "const": "atlas-muse-glimmer-telemetry/v1"
+    },
+    "model_family": {
+      "const": "muse_glimmer"
+    },
+    "certifies_zero_unknowns": {
+      "const": false
+    },
+    "hybrid_kv": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "pattern",
+        "policy",
+        "local_quant",
+        "global_quant",
+        "kv_mem_saved_pct",
+        "layers_total",
+        "global_layers",
+        "sliding_window"
+      ],
+      "properties": {
+        "pattern": {
+          "const": "3:1_local_rope_global_nope"
+        },
+        "policy": {
+          "type": "string",
+          "enum": [
+            "dense_bf16",
+            "global_q4_local_bf16",
+            "local_q4_global_bf16",
+            "global_q4_local_q4"
+          ]
+        },
+        "local_quant": {
+          "type": "string",
+          "enum": ["bf16", "fp16", "q4_1", "q4_0", "fractional_q4", "fp8"]
+        },
+        "global_quant": {
+          "type": "string",
+          "enum": ["bf16", "fp16", "q4_1", "q4_0", "fractional_q4", "fp8"]
+        },
+        "kv_mem_saved_pct": {
+          "type": "number",
+          "minimum": 0.0,
+          "maximum": 100.0
+        },
+        "layers_total": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 256
+        },
+        "global_layers": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 256
+        },
+        "sliding_window": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 1048576
+        }
+      }
+    },
+    "drafter": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "kind",
+        "enabled",
+        "active",
+        "block_size",
+        "acceptance_pct",
+        "auto_bypass_threshold_pct",
+        "bypass_reason",
+        "tok_per_s"
+      ],
+      "properties": {
+        "kind": {
+          "type": "string",
+          "enum": ["none", "dflash2"]
+        },
+        "enabled": {
+          "type": "boolean"
+        },
+        "active": {
+          "type": "boolean"
+        },
+        "block_size": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 64
+        },
+        "acceptance_pct": {
+          "type": ["number", "null"],
+          "minimum": 0.0,
+          "maximum": 100.0
+        },
+        "auto_bypass_threshold_pct": {
+          "type": "number",
+          "minimum": 0.0,
+          "maximum": 100.0
+        },
+        "bypass_reason": {
+          "type": ["string", "null"],
+          "maxLength": 160
+        },
+        "tok_per_s": {
+          "type": ["number", "null"],
+          "minimum": 0.0
+        }
+      }
+    },
+    "vision_mmproj": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "loaded",
+        "kind",
+        "vram_mib",
+        "mm2_erank",
+        "image_prefill_tok_s",
+        "advisory_only"
+      ],
+      "properties": {
+        "loaded": {
+          "type": "boolean"
+        },
+        "kind": {
+          "type": "string",
+          "enum": ["none", "vit_g14"]
+        },
+        "vram_mib": {
+          "type": ["number", "null"],
+          "minimum": 0.0
+        },
+        "mm2_erank": {
+          "type": ["number", "null"],
+          "minimum": 0.0,
+          "maximum": 1.0
+        },
+        "image_prefill_tok_s": {
+          "type": ["number", "null"],
+          "minimum": 0.0
+        },
+        "advisory_only": {
+          "const": true
+        }
+      }
+    },
+    "preflight_quant": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "format",
+        "gguf_version",
+        "quant_mix",
+        "regime",
+        "median_eff_kurtosis",
+        "p999_over_med",
+        "vram_est_mib",
+        "warnings"
+      ],
+      "properties": {
+        "format": {
+          "type": "string",
+          "enum": ["gguf", "fractional_q4", "nvfp4", "bf16", "ingpack1", "exl3"]
+        },
+        "gguf_version": {
+          "type": ["integer", "null"],
+          "minimum": 2,
+          "maximum": 3
+        },
+        "quant_mix": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "integer",
+            "minimum": 0
+          }
+        },
+        "regime": {
+          "type": "string",
+          "enum": ["qad", "ptq", "bf16", "unknown"]
+        },
+        "median_eff_kurtosis": {
+          "type": ["number", "null"],
+          "minimum": 0.0
+        },
+        "p999_over_med": {
+          "type": ["number", "null"],
+          "minimum": 0.0
+        },
+        "vram_est_mib": {
+          "type": "number",
+          "minimum": 0.0
+        },
+        "warnings": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "maxLength": 240
+          },
+          "maxItems": 32
+        }
+      }
+    },
+    "reasoning_guard": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "reasoning_budget_tokens",
+        "tokens_burned",
+        "empty_content_triggered",
+        "microkernel_routed"
+      ],
+      "properties": {
+        "reasoning_budget_tokens": {
+          "type": ["integer", "null"],
+          "minimum": 0
+        },
+        "tokens_burned": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "empty_content_triggered": {
+          "type": "boolean"
+        },
+        "microkernel_routed": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "enum": ["ipa_lexicon", "verified_ledger", "av_lock"]
+          },
+          "uniqueItems": true
+        }
+      }
+    }
+  }
+}

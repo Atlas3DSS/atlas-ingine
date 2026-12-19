@@ -298,6 +298,28 @@ int main() {
     expect(threw_neg && threw_unaligned, "ggml_row_bytes rejects negative and unaligned widths");
   }
 
+  // 8. Q4_1 dequantization (block_q4_1: fp16 d, fp16 m, 16B packed nibbles -> 32 floats).
+  {
+    std::uint8_t blk[20] = {};
+    // d = 0.5 (fp16 0x3800), m = -2.0 (fp16 0xC000)
+    blk[0] = 0x00u; blk[1] = 0x38u;
+    blk[2] = 0x00u; blk[3] = 0xC0u;
+    for (int j = 0; j < 16; ++j) {
+      const std::uint8_t lo = static_cast<std::uint8_t>(j & 0xF);
+      const std::uint8_t hi = static_cast<std::uint8_t>((15 - j) & 0xF);
+      blk[4 + j] = static_cast<std::uint8_t>(lo | (hi << 4));
+    }
+    float out[32] = {};
+    ingine::ggml_dequantize(GgmlType::Q4_1, reinterpret_cast<const std::byte*>(blk), 32, out);
+    bool q41_ok = true;
+    for (int j = 0; j < 16; ++j) {
+      const float exp_lo = float(j) * 0.5f - 2.0f;
+      const float exp_hi = float(15 - j) * 0.5f - 2.0f;
+      if (out[j] != exp_lo || out[j + 16] != exp_hi) q41_ok = false;
+    }
+    expect(q41_ok, "Q4_1 dequantize exact bit match");
+  }
+
   std::filesystem::remove_all(dir, ec);
   std::printf("%s core_gguf\n", ok ? "PASS" : "FAIL");
   return ok ? 0 : 1;
