@@ -571,7 +571,14 @@ ModelFamily detect_model_family(const std::filesystem::path& model_path) {
   if (gguf_family.has_value()) return *gguf_family;
 
   // Inkling checkpoints may omit config.json and ship tokenizer.json + chat_template.jinja.
-  const std::filesystem::path tok_path = model_path / "tokenizer.json";
+  std::filesystem::path tok_path = model_path / "tokenizer.json";
+  {
+    std::error_code ec;
+    if (!std::filesystem::is_regular_file(tok_path, ec)) {
+      const auto compat = model_path / "tokenizer-compat" / "tokenizer.json";
+      if (std::filesystem::is_regular_file(compat, ec)) tok_path = compat;
+    }
+  }
   if (std::filesystem::is_regular_file(tok_path)) {
     nlohmann::json tok;
     try {

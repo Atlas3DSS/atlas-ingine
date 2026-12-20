@@ -71,7 +71,13 @@ void handle_signal(int) {
 
 // tokenizer_config.json "model_max_length" (the Python server's fallback context limit), else 1 << 20.
 int tokenizer_max_length(const std::filesystem::path& model_dir) {
-  std::ifstream in(model_dir / "tokenizer_config.json");
+  std::filesystem::path cfg_path = model_dir / "tokenizer_config.json";
+  std::error_code ec;
+  if (!std::filesystem::is_regular_file(cfg_path, ec)) {
+    const auto compat = model_dir / "tokenizer-compat" / "tokenizer_config.json";
+    if (std::filesystem::is_regular_file(compat, ec)) cfg_path = compat;
+  }
+  std::ifstream in(cfg_path);
   if (!in) return 1 << 20;
   try {
     const auto cfg = nlohmann::json::parse(in);
@@ -1012,8 +1018,13 @@ int main(int argc, char** argv) {
     if (!persona_spec.empty()) {
       ingine::persona::ModelRuntimeIdentity runtime_id;
       runtime_id.prompt_renderer = prompt_renderer;
-      const std::filesystem::path tmpl_path = std::filesystem::path(model_dir) / "chat_template.jinja";
-      if (std::filesystem::is_regular_file(tmpl_path)) {
+      std::filesystem::path tmpl_path = std::filesystem::path(model_dir) / "chat_template.jinja";
+      std::error_code tmpl_ec;
+      if (!std::filesystem::is_regular_file(tmpl_path, tmpl_ec)) {
+        const auto compat_tmpl = std::filesystem::path(model_dir) / "tokenizer-compat" / "chat_template.jinja";
+        if (std::filesystem::is_regular_file(compat_tmpl, tmpl_ec)) tmpl_path = compat_tmpl;
+      }
+      if (std::filesystem::is_regular_file(tmpl_path, tmpl_ec)) {
         runtime_id.chat_template_sha256 = ingine::persona::sha256_file_hex(tmpl_path);
       }
       personas = std::make_shared<ingine::persona::PersonaCatalog>(

@@ -414,9 +414,12 @@ ChatFormat ChatFormat::load(const std::filesystem::path& model_dir, const std::f
   std::filesystem::path tok_path = tokenizer_override;
   if (tok_path.empty()) {
     const auto direct = model_dir / "tokenizer.json";
+    const auto compat = model_dir / "tokenizer-compat" / "tokenizer.json";
     std::error_code ec;
     if (std::filesystem::is_regular_file(direct, ec)) {
       tok_path = direct;
+    } else if (std::filesystem::is_regular_file(compat, ec)) {
+      tok_path = compat;
     } else if (std::filesystem::is_regular_file(model_dir, ec) && model_dir.extension() == ".gguf" &&
                std::filesystem::is_regular_file(model_dir.parent_path() / "tokenizer.json", ec)) {
       tok_path = model_dir.parent_path() / "tokenizer.json";
@@ -427,7 +430,14 @@ ChatFormat ChatFormat::load(const std::filesystem::path& model_dir, const std::f
     }
   }
   Tokenizer loaded_tok = Tokenizer::load_file(tok_path);
-  const std::filesystem::path tmpl_path = model_dir / "chat_template.jinja";
+  std::filesystem::path tmpl_path = model_dir / "chat_template.jinja";
+  {
+    std::error_code ec;
+    if (!std::filesystem::is_regular_file(tmpl_path, ec)) {
+      const auto compat_tmpl = model_dir / "tokenizer-compat" / "chat_template.jinja";
+      if (std::filesystem::is_regular_file(compat_tmpl, ec)) tmpl_path = compat_tmpl;
+    }
+  }
   const bool is_gemma_bpe = (loaded_tok.split_mode() == Tokenizer::SplitMode::GemmaBpe);
   const bool is_deepseek = loaded_tok.token_id("<｜begin▁of▁sentence｜>").has_value() &&
                            loaded_tok.token_id("<｜end▁of▁sentence｜>").has_value() &&
