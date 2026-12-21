@@ -172,30 +172,69 @@ void test_platonic_catalog_and_suggestions() {
   REQUIRE(cat_dino.at("suggestions")[0].at("pack_status") == "full_weight_verified");
   REQUIRE(cat_dino.at("suggestions")[0].at("belnap") == "10");
 
-  PlatonicSuggestionQuery q_ears;
-  q_ears.vram_gb = 24.0;
-  q_ears.sm_arch = 89;
-  q_ears.family_filter = "atlas_ears";
-  q_ears.require_full_weight_only = true;
-  const nlohmann::json cat_ears = ingine::wave37::emit_platonic_catalog_json(q_ears);
-  REQUIRE(cat_ears.at("suggestions")[0].at("recommended_size") == "small");
+  // Wave-4 v2 + Wave-9 full-weight verified packs -> belnap="10"
+  PlatonicSuggestionQuery q_ears_base;
+  q_ears_base.vram_gb = 24.0;
+  q_ears_base.sm_arch = 89;
+  q_ears_base.family_filter = "atlas_ears";
+  q_ears_base.require_full_weight_only = true;
+  const nlohmann::json cat_ears = ingine::wave37::emit_platonic_catalog_json(q_ears_base);
+  REQUIRE(cat_ears.at("suggestions")[0].at("recommended_size") == "base");
   REQUIRE(cat_ears.at("suggestions")[0].at("recommended_quant") == "balanced_awq_int4_g64");
   REQUIRE(cat_ears.at("suggestions")[0].at("pack_status") == "full_weight_verified");
   REQUIRE(cat_ears.at("suggestions")[0].at("belnap") == "10");
-  bool found_ears_awq_sha = false;
-  for (const auto& f : cat_ears.at("families")) {
-    if (f.at("family") != "atlas_ears") continue;
+
+  PlatonicSuggestionQuery q_ears_small;
+  q_ears_small.vram_gb = 8.0;
+  q_ears_small.sm_arch = 89;
+  q_ears_small.family_filter = "atlas_ears";
+  q_ears_small.require_full_weight_only = true;
+  const nlohmann::json cat_ears_small = ingine::wave37::emit_platonic_catalog_json(q_ears_small);
+  REQUIRE(cat_ears_small.at("suggestions")[0].at("recommended_size") == "small");
+  REQUIRE(cat_ears_small.at("suggestions")[0].at("recommended_quant") == "balanced_awq_int4_g64");
+  REQUIRE(cat_ears_small.at("suggestions")[0].at("belnap") == "10");
+
+  PlatonicSuggestionQuery q_dit;
+  q_dit.vram_gb = 24.0;
+  q_dit.sm_arch = 89;
+  q_dit.family_filter = "dit_vae";
+  q_dit.require_full_weight_only = true;
+  const nlohmann::json cat_dit = ingine::wave37::emit_platonic_catalog_json(q_dit);
+  REQUIRE(cat_dit.at("suggestions")[0].at("recommended_size") == "base");
+  REQUIRE(cat_dit.at("suggestions")[0].at("recommended_quant") == "balanced_awq_int4_g64");
+  REQUIRE(cat_dit.at("suggestions")[0].at("pack_status") == "full_weight_verified");
+  REQUIRE(cat_dit.at("suggestions")[0].at("belnap") == "10");
+
+  int verified_count = 0;
+  bool found_ears_awq = false;
+  bool found_whisper_awq = false;
+  bool found_qwen_dit_awq = false;
+  for (const auto& f : cat_dit.at("families")) {
+    const std::string fam = f.at("family");
     for (const auto& v : f.at("variants")) {
-      if (v.at("size_tier") == "small" && v.at("quant_tier") == "balanced_awq_int4_g64") {
-        REQUIRE(v.at("artifact_sha256") ==
-                "11745759d6d06b4cc1174577ff88c84d518195128527817d499f6fcf730ab35a");
-        REQUIRE(v.at("pack_bytes") == 33308822);
+      if (v.at("pack_status") == "full_weight_verified") {
+        ++verified_count;
         REQUIRE(v.at("sha256_verified") == true);
-        found_ears_awq_sha = true;
+      }
+      if (fam == "atlas_ears" && v.at("size_tier") == "small" && v.at("quant_tier") == "balanced_awq_int4_g64") {
+        REQUIRE(v.at("artifact_sha256") == "11745759d6d06b4cc1174577ff88c84d518195128527817d499f6fcf730ab35a");
+        REQUIRE(v.at("pack_bytes") == 33308822);
+        found_ears_awq = true;
+      }
+      if (fam == "atlas_ears" && v.at("size_tier") == "base" && v.at("quant_tier") == "balanced_awq_int4_g64") {
+        REQUIRE(v.at("artifact_sha256") == "f313219ed0bc950c6676a550263c9436e908a6498e7a9a517025cd1167acfd75");
+        REQUIRE(v.at("pack_bytes") == 105777648);
+        found_whisper_awq = true;
+      }
+      if (fam == "dit_vae" && v.at("size_tier") == "base" && v.at("quant_tier") == "balanced_awq_int4_g64") {
+        REQUIRE(v.at("artifact_sha256") == "bec8802adf293a837b64c0ac746b701346e4d28ae295c9752e55fcc5fd69137a");
+        REQUIRE(v.at("pack_bytes") == 3773226560LL);
+        found_qwen_dit_awq = true;
       }
     }
   }
-  REQUIRE(found_ears_awq_sha);
+  REQUIRE(verified_count == 16);
+  REQUIRE(found_ears_awq && found_whisper_awq && found_qwen_dit_awq);
 
   PlatonicSuggestionQuery q_lt25;
   q_lt25.vram_gb = 8.0;

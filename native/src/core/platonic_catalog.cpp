@@ -194,7 +194,26 @@ std::vector<PlatonicFamilyCatalogEntry> default_platonic_family_catalog() {
                "Wave-4 v2 full-weight verified .w2.xz (cos=0.8035, disk reload diff=0.0).");
   out.push_back(std::move(siglip));
 
-  out.push_back(make_family_entry("dit_vae", "diffusion_vae", 12.0, false, enc_sidecars, true));
+  auto dit = make_family_entry("dit_vae", "diffusion_vae", 14.2, false, enc_sidecars, true);
+  pin_verified(dit, "nano", "balanced_awq_int4_g64", 45037680,
+               "5328700df470f60771bc47a5ba008518dac7ebdb37fba4794bdd8a7696a1d87d",
+               "Wave-9 Flux2 Image VAE 84M (cos=0.9935, 69/69 AWQ>RTN, 0 mismatches, HF Atlas3D/platonic-te-vae@241b09bb16c5; Wan v2 RGB f93be2344897 also verified).");
+  pin_verified(dit, "nano", "weyl_a2_3bpw", 32706788,
+               "4892bdd00d05730649a3844641f0fb2568e5c8faf8d124b210f8ded8120d9b80",
+               "Wave-9 Flux2 Image VAE 84M .w2.xz (cos=0.9788, 5.135x, 0 mismatches, HF Atlas3D/platonic-te-vae@241b09bb16c5; Wan v2 RGB c3c519ebd32a also verified).");
+  pin_verified(dit, "small", "balanced_awq_int4_g64", 392405000,
+               "cf45884edbb7bfc9bb21a581b20a6776859a21e1cf21211157f49eaa08405a3f",
+               "Wave-9 LTX-2.5 Video VAE 736M (cos=0.9895, 174/179 AWQ>RTN, 0 mismatches, HF Atlas3D/platonic-te-vae@241b09bb16c5).");
+  pin_verified(dit, "small", "weyl_a2_3bpw", 266901572,
+               "0aa87bfd337e450caf6d43bdef6186af665b84fd618f97dbfc449038b1f0d637",
+               "Wave-9 LTX-2.5 Video VAE 736M .w2.xz (cos=0.9708, 5.514x, 0 mismatches, HF Atlas3D/platonic-te-vae@241b09bb16c5).");
+  pin_verified(dit, "base", "balanced_awq_int4_g64", 3773226560,
+               "bec8802adf293a837b64c0ac746b701346e4d28ae295c9752e55fcc5fd69137a",
+               "Wave-9 Qwen-Image 2.1 DiT 7.1B (cos=0.9936, 199/199 AWQ>RTN, 0 mismatches, HF Atlas3D/platonic-dit-vit-laces@cdb3a337f587).");
+  pin_verified(dit, "base", "weyl_a2_3bpw", 2835073884,
+               "4060330757458afbd84d0bbf2cee73520e95db0fa46b387277961cbdcce9d451",
+               "Wave-9 Qwen-Image 2.1 DiT 7.1B .w2.xz (cos=0.9811, 5.008x, 0 mismatches, HF Atlas3D/platonic-dit-vit-laces@cdb3a337f587).");
+  out.push_back(std::move(dit));
 
   auto te = make_family_entry("text_encoder", "embedding_encoder", 2.0, false, enc_sidecars, true);
   pin_verified(te, "nano", "balanced_awq_int4_g64", 35446504,
@@ -212,6 +231,12 @@ std::vector<PlatonicFamilyCatalogEntry> default_platonic_family_catalog() {
   pin_verified(ears, "small", "weyl_a2_3bpw", 15640772,
                "0dcb4a75722613c99519ea2d7bb441effa8e6529c701770a2c1e910f4748effd",
                "Wave-4 v2 Atlas-Ears-45M full-weight verified .w2.xz (cos=0.9971, disk reload diff=0.0, HF Atlas3D/atlas-ears).");
+  pin_verified(ears, "base", "balanced_awq_int4_g64", 105777648,
+               "f313219ed0bc950c6676a550263c9436e908a6498e7a9a517025cd1167acfd75",
+               "Wave-9 Whisper-small.en 244M (enc cos=0.9941, dec logit cos=0.99998, WER=0.0159 vs FP32, 0 mismatches, HF Atlas3D/atlas-ears@84cc6fc83527).");
+  pin_verified(ears, "base", "weyl_a2_3bpw", 75087840,
+               "ad4feb9d2455a4e0468fa0bad46ff4ce1e4b5326d3538c927661ed2eff23d5df",
+               "Wave-9 Whisper-small.en 244M .w2.xz (enc cos=0.9658, dec logit cos=0.9997, WER=0.0 vs FP32, 0 mismatches, HF Atlas3D/atlas-ears@84cc6fc83527).");
   out.push_back(std::move(ears));
 
   out.push_back(make_family_entry("atlas_tts", "audio_speech", 2.2, false, audio_sidecars, true));
