@@ -20,6 +20,7 @@
 
 #include "ingine/graph_peel.h"
 #include "ingine/wave37_contracts.h"
+#include "ingine/weyl_a2_container.h"
 
 namespace {
 
@@ -268,7 +269,8 @@ int run_flat_proj_stdin() {
 int main(int argc, char** argv) {
   try {
     if (argc < 2) {
-      std::cerr << "Usage: ingine-wave37-emit [--golden-bundle <dir> | --inspect-kkvz <file> | --flat-proj-stdin]\n";
+      std::cerr << "Usage: ingine-wave37-emit [--golden-bundle <dir> | --inspect-kkvz <file> | "
+                   "--flat-proj-stdin | --inspect-w2xz <file> | --dump-w2-tensor <file> <name> <out_f32>]\n";
       return 2;
     }
     const std::string_view cmd = argv[1];
@@ -290,6 +292,37 @@ int main(int argc, char** argv) {
     }
     if (cmd == "--flat-proj-stdin") {
       return run_flat_proj_stdin();
+    }
+    if (cmd == "--inspect-w2xz") {
+      if (argc < 3) {
+        std::cerr << "--inspect-w2xz requires <path>\n";
+        return 2;
+      }
+      const ingine::wave37::W2Container c = ingine::wave37::load_w2_xz_file(argv[2]);
+      std::cout << ingine::wave37::summarize_w2_container_json(c).dump(2) << '\n';
+      return 0;
+    }
+    if (cmd == "--dump-w2-tensor") {
+      if (argc < 5) {
+        std::cerr << "--dump-w2-tensor requires <w2xz_path> <tensor_name> <out_f32_path>\n";
+        return 2;
+      }
+      const ingine::wave37::W2Container c = ingine::wave37::load_w2_xz_file(argv[2]);
+      const std::string_view target = argv[3];
+      for (const auto& ent : c.entries) {
+        if (ent.name == target) {
+          const std::vector<float> vals = ingine::wave37::dequantize_w2_entry_f32(ent);
+          std::ofstream ofs(argv[4], std::ios::binary | std::ios::trunc);
+          if (!ofs.is_open()) {
+            throw std::runtime_error("Cannot open dump output file");
+          }
+          ofs.write(reinterpret_cast<const char*>(vals.data()),
+                    static_cast<std::streamsize>(vals.size() * sizeof(float)));
+          return 0;
+        }
+      }
+      std::cerr << "Tensor not found in .w2.xz: " << target << '\n';
+      return 1;
     }
     std::cerr << "Unknown option: " << cmd << '\n';
     return 2;

@@ -198,12 +198,17 @@ if(INGINE_KLEIDIAI_TARGET)
 endif()
 
 target_sources(ingine_core PRIVATE
+  direct_range_coder.cpp
   graph_peel.cpp
   plovl_store.cpp
   thermal_kv_multi.cpp
   wave37_contracts.cpp
+  weyl_a2_container.cpp
   ${PROJECT_SOURCE_DIR}/src/model/qsa_sidecar.cpp
 )
+if(UNIX)
+  target_link_libraries(ingine_core PUBLIC ${CMAKE_DL_LIBS})
+endif()
 if(INGINE_BACKEND STREQUAL "CUDA")
   target_sources(ingine_core PRIVATE ${PROJECT_SOURCE_DIR}/src/model/qsa_sidecar_cuda.cu)
 endif()
