@@ -1,5 +1,7 @@
 #include "serve/chat_server.h"
 
+#include "ingine/platonic_catalog.h"
+
 #include "core/sha256.h"
 #include "engine/log.h"
 #include "serve/anthropic.h"
@@ -933,6 +935,7 @@ Json ChatServer::model_card() const {
             {"num_tap_layers", num_tap_layers_},
             {"platos_key_loaded", has_platos_key_},
             {"platos_key_out_dim", platos_key_out_dim_},
+            {"platonic_support", ingine::wave37::platonic_model_card_support_json(model_family_)},
             {"input_modalities", std::move(modalities)}};
   if (is_encoder_only_) card["encoder_only"] = true;
   if (!backend_name_.empty()) card["backend"] = backend_name_;
@@ -2496,6 +2499,43 @@ void ChatServer::handle_get(const httplib::Request& req, httplib::Response& res)
     send_json(res, 200, model_card());
   } else if (path == "/v1/personas") {
     send_json(res, 200, personas_list());
+  } else if (path == "/v1/platonic/catalog") {
+    try {
+      ingine::wave37::PlatonicSuggestionQuery q;
+      if (req.has_param("vram_gb")) q.vram_gb = std::stod(req.get_param_value("vram_gb"));
+      if (req.has_param("sm")) q.sm_arch = std::stoi(req.get_param_value("sm"));
+      if (req.has_param("family") && !req.get_param_value("family").empty()) {
+        q.family_filter = req.get_param_value("family");
+      }
+      if (req.has_param("multiscript")) {
+        const std::string v = req.get_param_value("multiscript");
+        q.prefer_multiscript = (v == "1" || v == "true");
+      }
+      if (req.has_param("static_params_m")) {
+        q.static_model_params_m = std::stod(req.get_param_value("static_params_m"));
+      }
+      if (req.has_param("require_full_weight_only")) {
+        const std::string v = req.get_param_value("require_full_weight_only");
+        q.require_full_weight_only = (v == "1" || v == "true");
+      }
+      send_json(res, 200, ingine::wave37::emit_platonic_catalog_json(q));
+    } catch (const std::exception& ex) {
+      send_error(res, 400, std::string("invalid /v1/platonic/catalog query: ") + ex.what());
+    }
+  } else if (path == "/v1/platonic/controls") {
+    try {
+      const double freq = req.has_param("frequency_mhz") ? std::stod(req.get_param_value("frequency_mhz")) : 101.7;
+      const std::string mode = req.has_param("monkey_ball_mode") ? req.get_param_value("monkey_ball_mode") : "11_both_ratchet";
+      const std::string sz = req.has_param("model_size") ? req.get_param_value("model_size") : "small";
+      const std::string qt = req.has_param("quant_tier") ? req.get_param_value("quant_tier") : "balanced_awq_int4_g64";
+      const std::string tok = req.has_param("tokenizer_id") ? req.get_param_value("tokenizer_id") : "flat_bpe_default";
+      const int rank = req.has_param("subspace_rank") ? std::stoi(req.get_param_value("subspace_rank")) : 8;
+      const int la = req.has_param("lookahead_frames") ? std::stoi(req.get_param_value("lookahead_frames")) : 4;
+      const auto payload = ingine::wave37::build_platonic_controls_preset(freq, mode, sz, qt, tok, rank, la);
+      send_json(res, 200, ingine::wave37::emit_platonic_controls_json(payload));
+    } catch (const std::exception& ex) {
+      send_error(res, 400, std::string("invalid /v1/platonic/controls query: ") + ex.what());
+    }
   } else if (path == "/v1/ledger/status") {
     send_json(res, 200, verified_ledger_status_json(verified_ledger_->status()));
   } else if (path == "/v1/ple-overlay" || path == "/v1/ngram-overlay") {

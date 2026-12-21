@@ -19,6 +19,7 @@
 #include <nlohmann/json.hpp>
 
 #include "ingine/graph_peel.h"
+#include "ingine/platonic_catalog.h"
 #include "ingine/wave37_contracts.h"
 #include "ingine/weyl_a2_container.h"
 
@@ -323,6 +324,71 @@ int main(int argc, char** argv) {
       }
       std::cerr << "Tensor not found in .w2.xz: " << target << '\n';
       return 1;
+    }
+    if (cmd == "--platonic-catalog") {
+      ingine::wave37::PlatonicSuggestionQuery q;
+      for (int i = 2; i < argc; ++i) {
+        const std::string_view arg = argv[i];
+        if (arg == "--vram-gb" && i + 1 < argc) {
+          q.vram_gb = std::stod(argv[++i]);
+        } else if (arg == "--sm" && i + 1 < argc) {
+          q.sm_arch = std::stoi(argv[++i]);
+        } else if (arg == "--family" && i + 1 < argc) {
+          q.family_filter = argv[++i];
+        } else if (arg == "--multiscript") {
+          q.prefer_multiscript = true;
+        } else if (arg == "--static-params-m" && i + 1 < argc) {
+          q.static_model_params_m = std::stod(argv[++i]);
+        } else if (arg == "--require-full-weight-only") {
+          q.require_full_weight_only = true;
+        } else {
+          std::cerr << "Unknown --platonic-catalog option: " << arg << '\n';
+          return 2;
+        }
+      }
+      std::cout << ingine::wave37::emit_platonic_catalog_json(q).dump(2) << '\n';
+      return 0;
+    }
+    if (cmd == "--platonic-controls") {
+      double freq = 101.7;
+      std::string mode = "11_both_ratchet";
+      std::string sz = "small";
+      std::string qt = "balanced_awq_int4_g64";
+      std::string tok = "flat_bpe_default";
+      int rank = 8;
+      int la = 4;
+      for (int i = 2; i < argc; ++i) {
+        const std::string_view arg = argv[i];
+        if (arg == "--frequency-mhz" && i + 1 < argc) freq = std::stod(argv[++i]);
+        else if (arg == "--monkey-ball-mode" && i + 1 < argc) mode = argv[++i];
+        else if (arg == "--model-size" && i + 1 < argc) sz = argv[++i];
+        else if (arg == "--quant-tier" && i + 1 < argc) qt = argv[++i];
+        else if (arg == "--tokenizer-id" && i + 1 < argc) tok = argv[++i];
+        else if (arg == "--subspace-rank" && i + 1 < argc) rank = std::stoi(argv[++i]);
+        else if (arg == "--lookahead-frames" && i + 1 < argc) la = std::stoi(argv[++i]);
+        else {
+          std::cerr << "Unknown --platonic-controls option: " << arg << '\n';
+          return 2;
+        }
+      }
+      const auto p = ingine::wave37::build_platonic_controls_preset(freq, mode, sz, qt, tok, rank, la);
+      std::cout << ingine::wave37::emit_platonic_controls_json(p).dump(2) << '\n';
+      return 0;
+    }
+    if (cmd == "--inspect-bullion") {
+      if (argc < 3) { std::cerr << "--inspect-bullion requires <path>\n"; return 2; }
+      std::cout << ingine::wave37::inspect_bullion_file(argv[2]).dump(2) << '\n';
+      return 0;
+    }
+    if (cmd == "--inspect-ngflea") {
+      if (argc < 3) { std::cerr << "--inspect-ngflea requires <path>\n"; return 2; }
+      std::cout << ingine::wave37::inspect_ngflea_file(argv[2]).dump(2) << '\n';
+      return 0;
+    }
+    if (cmd == "--inspect-multiscript-tok") {
+      if (argc < 3) { std::cerr << "--inspect-multiscript-tok requires <path>\n"; return 2; }
+      std::cout << ingine::wave37::inspect_multiscript_tokenizer_file(argv[2]).dump(2) << '\n';
+      return 0;
     }
     std::cerr << "Unknown option: " << cmd << '\n';
     return 2;

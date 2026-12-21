@@ -200,6 +200,8 @@ endif()
 target_sources(ingine_core PRIVATE
   direct_range_coder.cpp
   graph_peel.cpp
+  platonic_catalog.cpp
+  platonic_ddb_pop.cpp
   plovl_store.cpp
   thermal_kv_multi.cpp
   wave37_contracts.cpp
