@@ -1,5 +1,6 @@
 add_library(ingine_kernels_dense STATIC
   gemv.cu
+  gemv_3bpw_lut.cu
   mix.cu
   gates.cu
   router.cu
