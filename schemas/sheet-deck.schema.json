@@ -1,0 +1,97 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://atlas3dss.dev/schemas/sheet-deck.v1.json",
+  "title": "Atlas Local Sheet / Cartridge Deck Metadata Contract (v1)",
+  "description": "Fail-closed Draft 2020-12 contract for local-first zero-API INT4 Bullion slide decks, Branchless Rank-6 Microfiche sheets, and KKVZ voice cartridges emitted by atlas-ingine-core for Omni and authoring tools.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "certifies_zero_unknowns",
+    "deck_kind",
+    "quality_dial_bits",
+    "rank",
+    "card_bytes",
+    "payload_sha256",
+    "sha256_verified",
+    "rel_l2",
+    "mean_cosine",
+    "external_api_calls",
+    "pronunciation_ledger_sha256",
+    "tier_honesty_badge"
+  ],
+  "allOf": [
+    {
+      "if": {
+        "properties": { "sha256_verified": { "const": false } },
+        "required": ["sha256_verified"]
+      },
+      "then": {
+        "properties": {
+          "tier_honesty_badge": { "const": "TIER_3_WALL_TOUCH" }
+        }
+      }
+    }
+  ],
+  "properties": {
+    "schema_version": {
+      "const": "sheet_deck/v1"
+    },
+    "certifies_zero_unknowns": {
+      "const": false
+    },
+    "deck_kind": {
+      "type": "string",
+      "enum": [
+        "int4_bullion_slide_deck",
+        "branchless_rank6_microfiche",
+        "kkvz_voice_cartridge"
+      ]
+    },
+    "quality_dial_bits": {
+      "type": ["string", "null"],
+      "enum": ["00", "01", "10", "11", null]
+    },
+    "rank": {
+      "type": ["integer", "null"],
+      "minimum": 1,
+      "maximum": 256
+    },
+    "card_bytes": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "payload_sha256": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "sha256_verified": {
+      "type": "boolean"
+    },
+    "rel_l2": {
+      "type": ["number", "null"],
+      "minimum": 0.0
+    },
+    "mean_cosine": {
+      "type": ["number", "null"],
+      "minimum": -1.0,
+      "maximum": 1.0
+    },
+    "external_api_calls": {
+      "const": 0
+    },
+    "pronunciation_ledger_sha256": {
+      "type": ["string", "null"],
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "tier_honesty_badge": {
+      "type": "string",
+      "enum": [
+        "TIER_0_PRUNED",
+        "TIER_1_LOSSY_MEASURED",
+        "TIER_2_PROBE_NEEDED",
+        "TIER_3_WALL_TOUCH"
+      ]
+    }
+  }
+}
