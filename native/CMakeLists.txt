@@ -215,7 +215,7 @@ endif()
 ingine_add_component(src/serve)
 
 if(INGINE_BUILD_APPS)
-  foreach(app serve bench validate persona_probe pack gen_ids)
+  foreach(app serve bench validate persona_probe pack gen_ids wave37_emit)
     ingine_add_component(apps/${app})
   endforeach()
   if(TARGET ingine_portable)

@@ -1,0 +1,300 @@
+// Offline C++20 Wave 37 contract emitter CLI (zero API calls, zero GPU required).
+//
+// Modes:
+//   --golden-bundle <out_dir>   Write canonical flat_proj_gate/v1 + sheet_deck/v1 JSON artifacts.
+//   --inspect-kkvz <path>       Inspect a .kkvz binary cartridge and print sheet_deck/v1 JSON.
+//   --flat-proj-stdin           Read a JSON graph/roundtrip request from stdin and print flat_proj_gate/v1 JSON.
+#include <cmath>
+#include <cstdint>
+#include <filesystem>
+#include <fstream>
+#include <iostream>
+#include <map>
+#include <optional>
+#include <stdexcept>
+#include <string>
+#include <string_view>
+#include <vector>
+
+#include <nlohmann/json.hpp>
+
+#include "ingine/graph_peel.h"
+#include "ingine/wave37_contracts.h"
+
+namespace {
+
+using ingine::wave37::Edge;
+using ingine::wave37::FlatProjGatePayload;
+using ingine::wave37::NodeId;
+using ingine::wave37::PrecomputeGateResult;
+using ingine::wave37::RoundtripOptions;
+using ingine::wave37::RoundtripResult;
+using ingine::wave37::SheetDeckPayload;
+
+constexpr double kPi = 3.14159265358979323846;
+
+void write_json_file(const std::filesystem::path& p, const nlohmann::json& j) {
+  std::filesystem::create_directories(p.parent_path());
+  std::ofstream ofs(p, std::ios::binary | std::ios::trunc);
+  if (!ofs.is_open()) {
+    throw std::runtime_error("Cannot open output file: " + p.string());
+  }
+  ofs << j.dump(2) << '\n';
+}
+
+int run_golden_bundle(const std::filesystem::path& out_dir) {
+  // 1. Tier-0 sparse graph + C5 4D orthogonal lift (passes roundtrip)
+  const std::vector<Edge> sparse_edges = {{0, 1}, {1, 2}, {2, 0}, {2, 3}, {3, 4}, {4, 5}};
+  const PrecomputeGateResult gate_sparse =
+      ingine::wave37::precompute_graph_gate_seed_list(sparse_edges, {0, 1}, 3, 0.15, 6);
+  std::vector<Edge> c5_edges;
+  std::vector<std::vector<double>> c5_4d;
+  for (int i = 0; i < 5; ++i) {
+    c5_edges.emplace_back(i, (i + 1) % 5);
+    const double t1 = 2.0 * kPi * static_cast<double>(i) / 5.0;
+    const double t2 = 4.0 * kPi * static_cast<double>(i) / 5.0;
+    c5_4d.push_back({std::cos(t1), std::sin(t1), std::cos(t2), std::sin(t2)});
+  }
+  RoundtripOptions rt_pass_opts;
+  rt_pass_opts.edges_reconstructed = c5_edges;
+  rt_pass_opts.coords_flat = c5_4d;
+  rt_pass_opts.coords_reconstructed = c5_4d;
+  const RoundtripResult rt_pass = ingine::wave37::verify_projection_roundtrip(c5_edges, c5_4d, rt_pass_opts);
+  const FlatProjGatePayload ex_tier0 =
+      ingine::wave37::build_flat_proj_payload(gate_sparse, 1.19, rt_pass, std::nullopt);
+  write_json_file(out_dir / "flat_proj_tier0_prune_and_pass.json",
+                  ingine::wave37::emit_flat_proj_gate_json(ex_tier0));
+
+  // 2. Tier-1 crossing artifact rejection (pentagram on convex pentagon)
+  std::vector<Edge> star_edges;
+  std::vector<std::vector<double>> pentagon_2d;
+  for (int i = 0; i < 5; ++i) {
+    star_edges.emplace_back(i, (i + 2) % 5);
+    const double t1 = 2.0 * kPi * static_cast<double>(i) / 5.0;
+    pentagon_2d.push_back({std::cos(t1), std::sin(t1)});
+  }
+  const PrecomputeGateResult gate_c5 =
+      ingine::wave37::precompute_graph_gate_seed_list(star_edges, {0, 1}, 2, 0.15, 5);
+  RoundtripOptions rt_rej_opts;
+  rt_rej_opts.edges_reconstructed = c5_edges;
+  rt_rej_opts.reject_planar_crossings = true;
+  const RoundtripResult rt_reject =
+      ingine::wave37::verify_projection_roundtrip(star_edges, pentagon_2d, rt_rej_opts);
+  const FlatProjGatePayload ex_tier1 =
+      ingine::wave37::build_flat_proj_payload(gate_c5, 0.42, rt_reject, std::nullopt);
+  write_json_file(out_dir / "flat_proj_tier1_crossing_reject.json",
+                  ingine::wave37::emit_flat_proj_gate_json(ex_tier1));
+
+  // 3. Tier-2 dense mirror-twin probe (peel_worthwhile=false auto-bypass)
+  const std::vector<Edge> hinge_edges = {{0, 1}, {0, 2}, {1, 2}, {0, 3}, {1, 3}, {2, 3}};
+  const PrecomputeGateResult gate_twin =
+      ingine::wave37::precompute_graph_gate_seed_list(hinge_edges, {0, 1}, 2, 0.15, 4);
+  const FlatProjGatePayload ex_tier2 =
+      ingine::wave37::build_flat_proj_payload(gate_twin, 0.31, std::nullopt, std::nullopt);
+  write_json_file(out_dir / "flat_proj_tier2_mirror_twin.json",
+                  ingine::wave37::emit_flat_proj_gate_json(ex_tier2));
+
+  // 4. Tier-3 M39 global veto symmetry wall (unseeded Cube Q3)
+  const std::vector<Edge> q3_edges = {
+      {0, 1}, {1, 2}, {2, 3}, {3, 0},
+      {4, 5}, {5, 6}, {6, 7}, {7, 4},
+      {0, 4}, {1, 5}, {2, 6}, {3, 7},
+  };
+  const PrecomputeGateResult gate_q3 =
+      ingine::wave37::precompute_graph_gate(q3_edges, {}, 2, 0.15, 8);
+  const FlatProjGatePayload ex_tier3 = ingine::wave37::build_flat_proj_payload(
+      gate_q3, 0.25, std::nullopt,
+      "Unseeded 3-regular symmetry wall (Q3 vs M8 class): 1-WL stalled at 100%; bounded_symmetry_break required.");
+  write_json_file(out_dir / "flat_proj_tier3_m39_global_veto.json",
+                  ingine::wave37::emit_flat_proj_gate_json(ex_tier3));
+
+  // 5. Sheet Deck golden cards (Bullion INT4 r=2, Branchless Rank-6 Microfiche r=1, KKVZ lossless rank=0->null)
+  const std::string z_sha(64, 'a');
+  const std::string p_sha(64, 'b');
+
+  SheetDeckPayload bullion;
+  bullion.deck_kind = "int4_bullion_slide_deck";
+  bullion.quality_dial_bits = "10";
+  bullion.rank = 2;
+  bullion.card_bytes = 94240;
+  bullion.payload_sha256 = z_sha;
+  bullion.sha256_verified = true;
+  bullion.rel_l2 = 0.0412;
+  bullion.mean_cosine = 0.0412;
+  bullion.tier_honesty_badge = "TIER_1_LOSSY_MEASURED";
+  write_json_file(out_dir / "sheet_deck_int4_bullion_r2.json",
+                  ingine::wave37::emit_sheet_deck_json(bullion));
+
+  SheetDeckPayload mf;
+  mf.deck_kind = "branchless_rank6_microfiche";
+  mf.quality_dial_bits = "11";
+  mf.rank = 1;
+  mf.card_bytes = 26656;
+  mf.payload_sha256 = z_sha;
+  mf.sha256_verified = true;
+  mf.mean_cosine = 0.0;
+  mf.pronunciation_ledger_sha256 = p_sha;
+  mf.tier_honesty_badge = "TIER_0_PRUNED";
+  write_json_file(out_dir / "sheet_deck_branchless_rank6_mf_r1.json",
+                  ingine::wave37::emit_sheet_deck_json(mf));
+
+  SheetDeckPayload kkvz_lossless;
+  kkvz_lossless.deck_kind = "kkvz_voice_cartridge";
+  kkvz_lossless.quality_dial_bits = "11";
+  kkvz_lossless.rank = 0;  // normalized to null on emit
+  kkvz_lossless.card_bytes = 32768;
+  kkvz_lossless.payload_sha256 = z_sha;
+  kkvz_lossless.sha256_verified = true;
+  kkvz_lossless.rel_l2 = 0.0;
+  kkvz_lossless.mean_cosine = 1.0;
+  kkvz_lossless.pronunciation_ledger_sha256 = p_sha;
+  kkvz_lossless.tier_honesty_badge = "TIER_0_PRUNED";
+  write_json_file(out_dir / "sheet_deck_kkvz_lossless_rank0_norm.json",
+                  ingine::wave37::emit_sheet_deck_json(kkvz_lossless));
+
+  return 0;
+}
+
+std::vector<Edge> parse_edges(const nlohmann::json& j) {
+  if (!j.is_array()) {
+    throw std::invalid_argument("edges must be a JSON array of [u, v] pairs");
+  }
+  std::vector<Edge> out;
+  out.reserve(j.size());
+  for (const auto& item : j) {
+    if (!item.is_array() || item.size() != 2u || !item[0].is_number_integer() || !item[1].is_number_integer()) {
+      throw std::invalid_argument("each edge must be [int, int]");
+    }
+    out.emplace_back(item[0].get<std::int64_t>(), item[1].get<std::int64_t>());
+  }
+  return out;
+}
+
+std::vector<std::vector<double>> parse_coords(const nlohmann::json& j) {
+  if (!j.is_array()) {
+    throw std::invalid_argument("coords must be a 2D JSON array of numbers");
+  }
+  std::vector<std::vector<double>> out;
+  out.reserve(j.size());
+  for (const auto& row : j) {
+    if (!row.is_array()) {
+      throw std::invalid_argument("each coords row must be an array");
+    }
+    std::vector<double> r;
+    r.reserve(row.size());
+    for (const auto& x : row) {
+      if (!x.is_number()) {
+        throw std::invalid_argument("coords entries must be numbers");
+      }
+      r.push_back(x.get<double>());
+    }
+    out.push_back(std::move(r));
+  }
+  return out;
+}
+
+int run_flat_proj_stdin() {
+  const nlohmann::json req = nlohmann::json::parse(std::cin);
+  if (!req.is_object()) {
+    throw std::invalid_argument("stdin request must be a JSON object");
+  }
+  const std::vector<Edge> edges = parse_edges(req.at("edges"));
+  std::optional<std::int64_t> n_vertices;
+  if (req.contains("n_vertices") && !req["n_vertices"].is_null()) {
+    n_vertices = req["n_vertices"].get<std::int64_t>();
+  }
+  const int rounds = req.value("rounds", 2);
+  const double min_peel_savings = req.value("min_peel_savings", 0.15);
+
+  std::map<std::int64_t, std::string> seed_map;
+  if (req.contains("seeds") && !req["seeds"].is_null()) {
+    const auto& s = req["seeds"];
+    if (s.is_array()) {
+      for (std::size_t idx = 0; idx < s.size(); ++idx) {
+        seed_map[s[idx].get<std::int64_t>()] = "S" + std::to_string(idx);
+      }
+    } else if (s.is_object()) {
+      for (const auto& [k, v] : s.items()) {
+        seed_map[std::stoll(k)] = v.get<std::string>();
+      }
+    } else {
+      throw std::invalid_argument("seeds must be null, array, or object");
+    }
+  }
+
+  const PrecomputeGateResult gate =
+      ingine::wave37::precompute_graph_gate(edges, seed_map, rounds, min_peel_savings, n_vertices);
+
+  std::optional<RoundtripResult> rt;
+  if (req.contains("roundtrip") && !req["roundtrip"].is_null()) {
+    const auto& rj = req["roundtrip"];
+    const std::vector<Edge> rt_edges =
+        rj.contains("edges_flat") ? parse_edges(rj.at("edges_flat")) : edges;
+    const auto coords_proj = parse_coords(rj.at("coords_projected"));
+    RoundtripOptions opts;
+    if (rj.contains("edges_reconstructed") && !rj["edges_reconstructed"].is_null()) {
+      opts.edges_reconstructed = parse_edges(rj["edges_reconstructed"]);
+    }
+    if (rj.contains("coords_flat") && !rj["coords_flat"].is_null()) {
+      opts.coords_flat = parse_coords(rj["coords_flat"]);
+    }
+    if (rj.contains("coords_reconstructed") && !rj["coords_reconstructed"].is_null()) {
+      opts.coords_reconstructed = parse_coords(rj["coords_reconstructed"]);
+    }
+    opts.collapse_eps = rj.value("collapse_eps", 1e-6);
+    opts.max_phantom_edge_rate = rj.value("max_phantom_edge_rate", 0.05);
+    opts.max_edge_loss_rate = rj.value("max_edge_loss_rate", 0.05);
+    opts.reject_planar_crossings = rj.value("reject_planar_crossings", false);
+    rt = ingine::wave37::verify_projection_roundtrip(rt_edges, coords_proj, opts);
+  }
+
+  std::optional<double> overhead_ms;
+  if (req.contains("gate_overhead_ms") && !req["gate_overhead_ms"].is_null()) {
+    overhead_ms = req["gate_overhead_ms"].get<double>();
+  }
+  std::optional<std::string> wall_stmt;
+  if (req.contains("wall_touch_statement") && !req["wall_touch_statement"].is_null()) {
+    wall_stmt = req["wall_touch_statement"].get<std::string>();
+  }
+
+  const FlatProjGatePayload payload =
+      ingine::wave37::build_flat_proj_payload(gate, overhead_ms, rt, wall_stmt);
+  std::cout << ingine::wave37::emit_flat_proj_gate_json(payload).dump(2) << '\n';
+  return 0;
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+  try {
+    if (argc < 2) {
+      std::cerr << "Usage: ingine-wave37-emit [--golden-bundle <dir> | --inspect-kkvz <file> | --flat-proj-stdin]\n";
+      return 2;
+    }
+    const std::string_view cmd = argv[1];
+    if (cmd == "--golden-bundle") {
+      if (argc < 3) {
+        std::cerr << "--golden-bundle requires <out_dir>\n";
+        return 2;
+      }
+      return run_golden_bundle(argv[2]);
+    }
+    if (cmd == "--inspect-kkvz") {
+      if (argc < 3) {
+        std::cerr << "--inspect-kkvz requires <path>\n";
+        return 2;
+      }
+      const SheetDeckPayload sd = ingine::wave37::inspect_kkvz_file(argv[2]);
+      std::cout << ingine::wave37::emit_sheet_deck_json(sd).dump(2) << '\n';
+      return 0;
+    }
+    if (cmd == "--flat-proj-stdin") {
+      return run_flat_proj_stdin();
+    }
+    std::cerr << "Unknown option: " << cmd << '\n';
+    return 2;
+  } catch (const std::exception& ex) {
+    std::cerr << "ingine-wave37-emit error: " << ex.what() << '\n';
+    return 1;
+  }
+}
