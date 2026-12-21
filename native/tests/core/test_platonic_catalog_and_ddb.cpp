@@ -163,7 +163,7 @@ void test_platonic_catalog_and_suggestions() {
   REQUIRE(cat_ms.at("suggestions")[0].at("recommended_tokenizer") == "platonic_multiscript_v2");
   REQUIRE(cat_ms.at("suggestions")[0].at("recommended_quant") != "fp8_e4m3");
 
-  // Wave-4 v2 full-weight verified pack: vit_dinov3 base balanced_awq_int4_g64 -> belnap="10"!
+  // Wave-4 v2 full-weight verified packs: vit_dinov3 base & atlas_ears small AWQ INT4 -> belnap="10"!
   PlatonicSuggestionQuery q_dino;
   q_dino.vram_gb = 24.0;
   q_dino.sm_arch = 89;
@@ -171,6 +171,31 @@ void test_platonic_catalog_and_suggestions() {
   const nlohmann::json cat_dino = ingine::wave37::emit_platonic_catalog_json(q_dino);
   REQUIRE(cat_dino.at("suggestions")[0].at("pack_status") == "full_weight_verified");
   REQUIRE(cat_dino.at("suggestions")[0].at("belnap") == "10");
+
+  PlatonicSuggestionQuery q_ears;
+  q_ears.vram_gb = 24.0;
+  q_ears.sm_arch = 89;
+  q_ears.family_filter = "atlas_ears";
+  q_ears.require_full_weight_only = true;
+  const nlohmann::json cat_ears = ingine::wave37::emit_platonic_catalog_json(q_ears);
+  REQUIRE(cat_ears.at("suggestions")[0].at("recommended_size") == "small");
+  REQUIRE(cat_ears.at("suggestions")[0].at("recommended_quant") == "balanced_awq_int4_g64");
+  REQUIRE(cat_ears.at("suggestions")[0].at("pack_status") == "full_weight_verified");
+  REQUIRE(cat_ears.at("suggestions")[0].at("belnap") == "10");
+  bool found_ears_awq_sha = false;
+  for (const auto& f : cat_ears.at("families")) {
+    if (f.at("family") != "atlas_ears") continue;
+    for (const auto& v : f.at("variants")) {
+      if (v.at("size_tier") == "small" && v.at("quant_tier") == "balanced_awq_int4_g64") {
+        REQUIRE(v.at("artifact_sha256") ==
+                "11745759d6d06b4cc1174577ff88c84d518195128527817d499f6fcf730ab35a");
+        REQUIRE(v.at("pack_bytes") == 33308822);
+        REQUIRE(v.at("sha256_verified") == true);
+        found_ears_awq_sha = true;
+      }
+    }
+  }
+  REQUIRE(found_ears_awq_sha);
 
   PlatonicSuggestionQuery q_lt25;
   q_lt25.vram_gb = 8.0;

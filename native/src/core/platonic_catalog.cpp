@@ -206,6 +206,9 @@ std::vector<PlatonicFamilyCatalogEntry> default_platonic_family_catalog() {
   out.push_back(std::move(te));
 
   auto ears = make_family_entry("atlas_ears", "audio_speech", 0.9, false, audio_sidecars, true);
+  pin_verified(ears, "small", "balanced_awq_int4_g64", 33308822,
+               "11745759d6d06b4cc1174577ff88c84d518195128527817d499f6fcf730ab35a",
+               "Wave-4 v2 Atlas-Ears-45M full-weight verified (cos=0.9991, disk reload diff=0.0, HF Atlas3D/atlas-ears).");
   pin_verified(ears, "small", "weyl_a2_3bpw", 15640772,
                "0dcb4a75722613c99519ea2d7bb441effa8e6529c701770a2c1e910f4748effd",
                "Wave-4 v2 Atlas-Ears-45M full-weight verified .w2.xz (cos=0.9971, disk reload diff=0.0, HF Atlas3D/atlas-ears).");
