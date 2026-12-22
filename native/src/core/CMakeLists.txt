@@ -207,7 +207,9 @@ target_sources(ingine_core PRIVATE
   platonic_catalog.cpp
   platonic_ddb_pop.cpp
   plovl_store.cpp
+  robot_glass_gate.cpp
   thermal_kv_multi.cpp
+  visual_diphthongs.cpp
   wave37_contracts.cpp
   weyl_a2_container.cpp
   ${PROJECT_SOURCE_DIR}/src/model/qsa_sidecar.cpp

@@ -20,6 +20,8 @@
 
 #include "ingine/graph_peel.h"
 #include "ingine/platonic_catalog.h"
+#include "ingine/robot_glass_gate.h"
+#include "ingine/visual_diphthongs.h"
 #include "ingine/wave37_contracts.h"
 #include "ingine/weyl_a2_container.h"
 
@@ -388,6 +390,53 @@ int main(int argc, char** argv) {
     if (cmd == "--inspect-multiscript-tok") {
       if (argc < 3) { std::cerr << "--inspect-multiscript-tok requires <path>\n"; return 2; }
       std::cout << ingine::wave37::inspect_multiscript_tokenizer_file(argv[2]).dump(2) << '\n';
+      return 0;
+    }
+    if (cmd == "--visual-diphthongs") {
+      ingine::wave37::VisualDiphthongsQuery q;
+      for (int i = 2; i < argc; ++i) {
+        const std::string_view arg = argv[i];
+        if (arg == "--anchor-id" && i + 1 < argc) q.anchor_id = argv[++i];
+        else if (arg == "--dicke-polarity" && i + 1 < argc) q.dicke_polarity = std::stod(argv[++i]);
+        else if (arg == "--w0" && i + 1 < argc) q.simplex_weights[0] = std::stod(argv[++i]);
+        else if (arg == "--w1" && i + 1 < argc) q.simplex_weights[1] = std::stod(argv[++i]);
+        else if (arg == "--w2" && i + 1 < argc) q.simplex_weights[2] = std::stod(argv[++i]);
+        else if (arg == "--w3" && i + 1 < argc) q.simplex_weights[3] = std::stod(argv[++i]);
+        else if (arg == "--no-layer0") q.enable_layer0_opcodes = false;
+        else if (arg == "--pack-id" && i + 1 < argc) q.pack_id = argv[++i];
+        else if (arg == "--consent" && i + 1 < argc) {
+          const std::string_view v = argv[++i];
+          q.consent_granted = (v == "1" || v == "true");
+        } else {
+          std::cerr << "Unknown --visual-diphthongs option: " << arg << '\n';
+          return 2;
+        }
+      }
+      const auto p = ingine::wave37::run_visual_diphthongs_preset(q);
+      std::cout << ingine::wave37::emit_visual_diphthongs_json(p).dump(2) << '\n';
+      return 0;
+    }
+    if (cmd == "--robot-glass-gate") {
+      ingine::wave37::RobotGlassGateQuery q;
+      for (int i = 2; i < argc; ++i) {
+        const std::string_view arg = argv[i];
+        if (arg == "--enabled" && i + 1 < argc) {
+          const std::string_view v = argv[++i];
+          q.gate_enabled = (v == "1" || v == "true");
+        } else if (arg == "--n-dofs" && i + 1 < argc) q.n_dofs = std::stoi(argv[++i]);
+        else if (arg == "--n-zones" && i + 1 < argc) q.n_zones = std::stoi(argv[++i]);
+        else if (arg == "--ticks" && i + 1 < argc) q.ticks_tested = std::stoi(argv[++i]);
+        else if (arg == "--leaf-enabled" && i + 1 < argc) {
+          const std::string_view v = argv[++i];
+          q.leaf_enabled = (v == "1" || v == "true");
+        } else if (arg == "--leaf-id" && i + 1 < argc) q.leaf_id = argv[++i];
+        else {
+          std::cerr << "Unknown --robot-glass-gate option: " << arg << '\n';
+          return 2;
+        }
+      }
+      const auto p = ingine::wave37::run_robot_glass_gate_preset(q);
+      std::cout << ingine::wave37::emit_robot_glass_gate_json(p).dump(2) << '\n';
       return 0;
     }
     std::cerr << "Unknown option: " << cmd << '\n';

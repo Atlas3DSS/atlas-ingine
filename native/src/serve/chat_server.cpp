@@ -1,6 +1,8 @@
 #include "serve/chat_server.h"
 
 #include "ingine/platonic_catalog.h"
+#include "ingine/robot_glass_gate.h"
+#include "ingine/visual_diphthongs.h"
 
 #include "core/sha256.h"
 #include "engine/log.h"
@@ -2535,6 +2537,55 @@ void ChatServer::handle_get(const httplib::Request& req, httplib::Response& res)
       send_json(res, 200, ingine::wave37::emit_platonic_controls_json(payload));
     } catch (const std::exception& ex) {
       send_error(res, 400, std::string("invalid /v1/platonic/controls query: ") + ex.what());
+    }
+  } else if (path == "/v1/platonic/visual-diphthongs") {
+    try {
+      ingine::wave37::VisualDiphthongsQuery q;
+      if (req.has_param("anchor_id") && !req.get_param_value("anchor_id").empty()) {
+        q.anchor_id = req.get_param_value("anchor_id");
+      }
+      if (req.has_param("dicke_polarity")) q.dicke_polarity = std::stod(req.get_param_value("dicke_polarity"));
+      if (req.has_param("w0")) q.simplex_weights[0] = std::stod(req.get_param_value("w0"));
+      if (req.has_param("w1")) q.simplex_weights[1] = std::stod(req.get_param_value("w1"));
+      if (req.has_param("w2")) q.simplex_weights[2] = std::stod(req.get_param_value("w2"));
+      if (req.has_param("w3")) q.simplex_weights[3] = std::stod(req.get_param_value("w3"));
+      if (req.has_param("enable_layer0_opcodes")) {
+        const std::string v = req.get_param_value("enable_layer0_opcodes");
+        q.enable_layer0_opcodes = !(v == "0" || v == "false");
+      }
+      if (req.has_param("pack_id") && !req.get_param_value("pack_id").empty()) {
+        q.pack_id = req.get_param_value("pack_id");
+      }
+      if (req.has_param("consent_granted")) {
+        const std::string v = req.get_param_value("consent_granted");
+        q.consent_granted = (v == "1" || v == "true");
+      }
+      const auto payload = ingine::wave37::run_visual_diphthongs_preset(q);
+      send_json(res, 200, ingine::wave37::emit_visual_diphthongs_json(payload));
+    } catch (const std::exception& ex) {
+      send_error(res, 400, std::string("invalid /v1/platonic/visual-diphthongs query: ") + ex.what());
+    }
+  } else if (path == "/v1/platonic/robot-glass-gate") {
+    try {
+      ingine::wave37::RobotGlassGateQuery q;
+      if (req.has_param("enabled")) {
+        const std::string v = req.get_param_value("enabled");
+        q.gate_enabled = !(v == "0" || v == "false");
+      }
+      if (req.has_param("n_dofs")) q.n_dofs = std::stoi(req.get_param_value("n_dofs"));
+      if (req.has_param("n_zones")) q.n_zones = std::stoi(req.get_param_value("n_zones"));
+      if (req.has_param("ticks")) q.ticks_tested = std::clamp(std::stoi(req.get_param_value("ticks")), 1, 100000);
+      if (req.has_param("leaf_enabled")) {
+        const std::string v = req.get_param_value("leaf_enabled");
+        q.leaf_enabled = !(v == "0" || v == "false");
+      }
+      if (req.has_param("leaf_id") && !req.get_param_value("leaf_id").empty()) {
+        q.leaf_id = req.get_param_value("leaf_id");
+      }
+      const auto payload = ingine::wave37::run_robot_glass_gate_preset(q);
+      send_json(res, 200, ingine::wave37::emit_robot_glass_gate_json(payload));
+    } catch (const std::exception& ex) {
+      send_error(res, 400, std::string("invalid /v1/platonic/robot-glass-gate query: ") + ex.what());
     }
   } else if (path == "/v1/ledger/status") {
     send_json(res, 200, verified_ledger_status_json(verified_ledger_->status()));

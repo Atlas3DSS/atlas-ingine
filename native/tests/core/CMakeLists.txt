@@ -15,6 +15,8 @@ ingine_add_test(NAME core_small_card_888 SOURCES test_small_card_888.cpp LIBS in
 ingine_add_test(NAME core_wave37_contracts SOURCES test_wave37_contracts.cpp LIBS ingine_core)
 ingine_add_test(NAME core_exp11_foldin SOURCES test_exp11_foldin.cpp LIBS ingine_core)
 ingine_add_test(NAME core_platonic_catalog_and_ddb SOURCES test_platonic_catalog_and_ddb.cpp LIBS ingine_core)
+ingine_add_test(NAME core_visual_diphthongs SOURCES test_visual_diphthongs.cpp LIBS ingine_core)
+ingine_add_test(NAME core_robot_glass_gate SOURCES test_robot_glass_gate.cpp LIBS ingine_core)
 ingine_add_test(NAME core_phase1_alpha_stage_a0 SOURCES test_phase1_alpha_stage_a0.cpp LIBS ingine_core)
 ingine_add_test(NAME core_phase1_alpha_stage_a1_a2 SOURCES test_phase1_alpha_stage_a1_a2.cpp LIBS ingine_core)
 ingine_add_test(NAME core_phase1_alpha_stage_a3 SOURCES test_phase1_alpha_stage_a3.cpp LIBS ingine_core)
