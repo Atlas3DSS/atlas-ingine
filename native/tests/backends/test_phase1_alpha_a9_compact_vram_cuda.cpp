@@ -176,19 +176,19 @@ std::vector<NeedleCase> build_2k_needle_cases(const ingine::text::Tokenizer& tok
        "CRITICAL RECORD: The vault confirmation code for Atlas Sector Alpha is ",
        "749281",
        "\nQuestion: What is the exact 6-digit vault confirmation code for Atlas Sector Alpha?\n"
-       "Respond with ONLY the 6 digits.\nAnswer: ",
+       "Respond with ONLY the 6 digits.\n<think>\n</think>\nAnswer: ",
        0.25},
       {"needle_2k_depth50",
        "CRITICAL RECORD: The satellite calibration pin for Observatory Beta is ",
        "385914",
        "\nQuestion: What is the exact 6-digit satellite calibration pin for Observatory Beta?\n"
-       "Respond with ONLY the 6 digits.\nAnswer: ",
+       "Respond with ONLY the 6 digits.\n<think>\n</think>\nAnswer: ",
        0.50},
       {"needle_2k_depth75",
        "CRITICAL RECORD: The cryogenic seal identifier for Chamber Gamma is ",
        "916402",
        "\nQuestion: What is the exact 6-digit cryogenic seal identifier for Chamber Gamma?\n"
-       "Respond with ONLY the 6 digits.\nAnswer: ",
+       "Respond with ONLY the 6 digits.\n<think>\n</think>\nAnswer: ",
        0.75},
   };
 
