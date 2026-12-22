@@ -1,0 +1,190 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://atlas3dss.dev/schemas/robot-glass-gate.v1.json",
+  "title": "Atlas Layer-0 C99 Robot Safety/Brine Gate, G-Schur/OBC 6-Gon Quantizer & Ego-Motion Leaf Contract (v1)",
+  "description": "Fail-closed Draft 2020-12 contract aligned 1:1 between atlas-ingine-core pure-C99 / C++20 primitives (Atlas3DSS/response-neurocrispr-1to4bit-glass) and Zero-Chrome Omni controls (127.0.0.1:8798).",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "certifies_zero_unknowns",
+    "external_api_calls",
+    "zero_pickle",
+    "source_repo",
+    "source_commit",
+    "layer0_c99_gate",
+    "gschur_obc_6gon_quant",
+    "ego_motion_leaf"
+  ],
+  "properties": {
+    "schema_version": {
+      "const": "robot_glass_gate/v1"
+    },
+    "certifies_zero_unknowns": {
+      "const": false
+    },
+    "external_api_calls": {
+      "const": 0
+    },
+    "zero_pickle": {
+      "const": true
+    },
+    "source_repo": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128
+    },
+    "source_commit": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{7,40}$"
+    },
+    "layer0_c99_gate": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "enabled",
+        "n_dofs",
+        "n_zones",
+        "n_brine",
+        "ticks_tested",
+        "violations",
+        "safe_state_collateral_drift",
+        "toggle_off_exact_diff",
+        "ns_per_tick",
+        "zone_blocks",
+        "brine_blocks",
+        "torque_clamps",
+        "camera_verdict"
+      ],
+      "allOf": [
+        {
+          "if": {
+            "properties": { "enabled": { "const": true } },
+            "required": ["enabled"]
+          },
+          "then": {
+            "properties": {
+              "violations": { "const": 0 },
+              "safe_state_collateral_drift": { "const": 0.0 }
+            }
+          }
+        }
+      ],
+      "properties": {
+        "enabled": { "type": "boolean" },
+        "n_dofs": { "type": "integer", "minimum": 0, "maximum": 32 },
+        "n_zones": { "type": "integer", "minimum": 0, "maximum": 32 },
+        "n_brine": { "type": "integer", "minimum": 0, "maximum": 16 },
+        "ticks_tested": { "type": "integer", "minimum": 1 },
+        "violations": { "type": "integer", "minimum": 0 },
+        "safe_state_collateral_drift": { "type": "number", "minimum": 0.0 },
+        "toggle_off_exact_diff": { "const": 0.0 },
+        "ns_per_tick": { "type": "number", "minimum": 0.0 },
+        "zone_blocks": { "type": "integer", "minimum": 0 },
+        "brine_blocks": { "type": "integer", "minimum": 0 },
+        "torque_clamps": { "type": "integer", "minimum": 0 },
+        "camera_verdict": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "camera_primary_ok",
+            "camera_wrist_ok",
+            "fault_detected",
+            "active_sensor_mode"
+          ],
+          "properties": {
+            "camera_primary_ok": { "type": "boolean" },
+            "camera_wrist_ok": { "type": "boolean" },
+            "fault_detected": { "type": "boolean" },
+            "active_sensor_mode": {
+              "type": "string",
+              "enum": ["dual", "wrist_only", "primary_only", "safe_stop"]
+            }
+          }
+        }
+      }
+    },
+    "gschur_obc_6gon_quant": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "rows",
+        "cols",
+        "bits_per_weight",
+        "packed_bytes",
+        "naive_recon_rmse",
+        "gschur_obc_recon_rmse",
+        "compression_vs_fp32",
+        "zero_backprop"
+      ],
+      "properties": {
+        "rows": { "type": "integer", "minimum": 1 },
+        "cols": { "type": "integer", "minimum": 1 },
+        "bits_per_weight": { "const": 3.0 },
+        "packed_bytes": { "type": "integer", "minimum": 1 },
+        "naive_recon_rmse": { "type": "number", "minimum": 0.0 },
+        "gschur_obc_recon_rmse": { "type": "number", "minimum": 0.0 },
+        "compression_vs_fp32": { "type": "number", "minimum": 1.0 },
+        "zero_backprop": { "const": true }
+      }
+    },
+    "ego_motion_leaf": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "leaf_id",
+        "enabled",
+        "loaded_bytes",
+        "nominal_leaf_bytes",
+        "leaf_sha256",
+        "toggle_off_exact_diff",
+        "ood_episodes_passed",
+        "ood_episodes_total",
+        "collisions"
+      ],
+      "allOf": [
+        {
+          "if": {
+            "properties": { "enabled": { "const": false } },
+            "required": ["enabled"]
+          },
+          "then": {
+            "properties": {
+              "loaded_bytes": { "const": 0 },
+              "leaf_sha256": { "type": "null" }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": { "enabled": { "const": true } },
+            "required": ["enabled"]
+          },
+          "then": {
+            "properties": {
+              "loaded_bytes": { "type": "integer", "minimum": 1, "maximum": 1024 },
+              "leaf_sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+              "collisions": { "const": 0 }
+            }
+          }
+        }
+      ],
+      "properties": {
+        "leaf_id": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "enabled": { "type": "boolean" },
+        "loaded_bytes": { "type": "integer", "minimum": 0, "maximum": 1024 },
+        "nominal_leaf_bytes": { "type": "integer", "minimum": 1, "maximum": 1024 },
+        "leaf_sha256": {
+          "oneOf": [
+            { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+            { "type": "null" }
+          ]
+        },
+        "toggle_off_exact_diff": { "const": 0.0 },
+        "ood_episodes_passed": { "type": "integer", "minimum": 0 },
+        "ood_episodes_total": { "type": "integer", "minimum": 1 },
+        "collisions": { "type": "integer", "minimum": 0 }
+      }
+    }
+  }
+}

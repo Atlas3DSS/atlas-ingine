@@ -1,0 +1,291 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://atlas3dss.dev/schemas/visual-diphthongs.v1.json",
+  "title": "Atlas Visual Diphthongs & Layer-0 Art-Theory / Ophthalmologic ISA Contract (v1)",
+  "description": "Fail-closed Draft 2020-12 contract aligned 1:1 between atlas-ingine-core C++20 Layer-0 ISA emitters and visual_diphthongs_ux (127.0.0.1:8798) / Zero-Chrome Omni controls: (1) Pre-downcast Framer 4-Mat Tunable Dicke Switch inside ker(LL), (2) Layer-0 Art-Theory & Ophthalmologic Opcodes, (3) Sovereign <50 KB artist diphthong pack vault with fail-closed consent=false -> 0-bit enforcement.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "certifies_zero_unknowns",
+    "external_api_calls",
+    "zero_pickle",
+    "source_repo",
+    "source_commit",
+    "framers_4mat_dicke",
+    "layer0_opcodes",
+    "sovereign_artist_pack"
+  ],
+  "properties": {
+    "schema_version": {
+      "const": "visual_diphthongs/v1"
+    },
+    "certifies_zero_unknowns": {
+      "const": false
+    },
+    "external_api_calls": {
+      "const": 0
+    },
+    "zero_pickle": {
+      "const": true
+    },
+    "source_repo": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128
+    },
+    "source_commit": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{7,40}$"
+    },
+    "framers_4mat_dicke": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "anchor_id",
+        "enable_layer0_opcodes",
+        "simplex_weights",
+        "dicke_polarity",
+        "toggle_off_exact_diff",
+        "pre_downcast_ll_max_drift",
+        "post_gamut_ll_max_drift",
+        "mean_macadam_jnd_from_anchor",
+        "layer0_blocks"
+      ],
+      "allOf": [
+        {
+          "if": {
+            "properties": { "dicke_polarity": { "const": 0.0 } },
+            "required": ["dicke_polarity"]
+          },
+          "then": {
+            "properties": {
+              "toggle_off_exact_diff": { "const": 0.0 },
+              "pre_downcast_ll_max_drift": { "const": 0.0 },
+              "post_gamut_ll_max_drift": { "const": 0.0 },
+              "mean_macadam_jnd_from_anchor": { "const": 0.0 }
+            }
+          }
+        }
+      ],
+      "properties": {
+        "anchor_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "enable_layer0_opcodes": {
+          "type": "boolean"
+        },
+        "simplex_weights": {
+          "type": "array",
+          "minItems": 4,
+          "maxItems": 4,
+          "items": {
+            "type": "number",
+            "minimum": 0.0,
+            "maximum": 1.0
+          }
+        },
+        "dicke_polarity": {
+          "type": "number",
+          "minimum": -1.0,
+          "maximum": 1.0
+        },
+        "toggle_off_exact_diff": {
+          "type": "number",
+          "minimum": 0.0
+        },
+        "pre_downcast_ll_max_drift": {
+          "type": "number",
+          "minimum": 0.0,
+          "maximum": 1e-12
+        },
+        "post_gamut_ll_max_drift": {
+          "type": "number",
+          "minimum": 0.0
+        },
+        "mean_macadam_jnd_from_anchor": {
+          "type": "number",
+          "minimum": 0.0
+        },
+        "layer0_blocks": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["ezw", "chiaroscuro", "brine", "gamut"],
+          "properties": {
+            "ezw": { "type": "integer", "minimum": 0 },
+            "chiaroscuro": { "type": "integer", "minimum": 0 },
+            "brine": { "type": "integer", "minimum": 0 },
+            "gamut": { "type": "integer", "minimum": 0 }
+          }
+        }
+      }
+    },
+    "layer0_opcodes": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "integer_bijection_zero_err",
+        "kubelka_munk_vs_rgb",
+        "mueller_stokes",
+        "gamut_ezw_chiaroscuro_brine"
+      ],
+      "properties": {
+        "integer_bijection_zero_err": {
+          "const": true
+        },
+        "kubelka_munk_vs_rgb": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "km_green_excess",
+            "linear_green_excess",
+            "macadam_jnd_separation"
+          ],
+          "properties": {
+            "km_green_excess": { "type": "number" },
+            "linear_green_excess": { "type": "number" },
+            "macadam_jnd_separation": { "type": "number", "minimum": 0.0 }
+          }
+        },
+        "mueller_stokes": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "adversarial_tested",
+            "n_blocked",
+            "residual_violations",
+            "clean_false_positives",
+            "malus_idempotence_err"
+          ],
+          "properties": {
+            "adversarial_tested": { "type": "integer", "minimum": 1 },
+            "n_blocked": { "type": "integer", "minimum": 0 },
+            "residual_violations": { "const": 0 },
+            "clean_false_positives": { "const": 0 },
+            "malus_idempotence_err": { "type": "number", "minimum": 0.0, "maximum": 1e-12 }
+          }
+        },
+        "gamut_ezw_chiaroscuro_brine": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "gamut_blocked",
+            "gamut_residual_violations",
+            "ezw_blocked",
+            "chiaroscuro_blocked",
+            "chiaroscuro_residual_bleed",
+            "brine_spikes_blocked",
+            "brine_coherent_drift"
+          ],
+          "properties": {
+            "gamut_blocked": { "type": "integer", "minimum": 0 },
+            "gamut_residual_violations": { "const": 0 },
+            "ezw_blocked": { "type": "integer", "minimum": 0 },
+            "chiaroscuro_blocked": { "type": "integer", "minimum": 0 },
+            "chiaroscuro_residual_bleed": { "const": 0 },
+            "brine_spikes_blocked": { "type": "integer", "minimum": 0 },
+            "brine_coherent_drift": { "const": 0.0 }
+          }
+        }
+      }
+    },
+    "sovereign_artist_pack": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "pack_id",
+        "consent_granted",
+        "active",
+        "loaded_bytes",
+        "pack_sha256",
+        "toggle_off_exact_diff",
+        "bpd_delta",
+        "jsd_delta",
+        "honest_seam_note"
+      ],
+      "allOf": [
+        {
+          "if": {
+            "properties": { "consent_granted": { "const": false } },
+            "required": ["consent_granted"]
+          },
+          "then": {
+            "properties": {
+              "active": { "const": false },
+              "loaded_bytes": { "const": 0 },
+              "pack_sha256": { "type": "null" },
+              "bpd_delta": { "const": 0.0 },
+              "jsd_delta": { "const": 0.0 }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": { "active": { "const": false } },
+            "required": ["active"]
+          },
+          "then": {
+            "properties": {
+              "loaded_bytes": { "const": 0 },
+              "pack_sha256": { "type": "null" },
+              "bpd_delta": { "const": 0.0 },
+              "jsd_delta": { "const": 0.0 }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": { "active": { "const": true } },
+            "required": ["active"]
+          },
+          "then": {
+            "properties": {
+              "consent_granted": { "const": true },
+              "loaded_bytes": { "type": "integer", "minimum": 1, "maximum": 51200 },
+              "pack_sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" }
+            }
+          }
+        }
+      ],
+      "properties": {
+        "pack_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "consent_granted": {
+          "type": "boolean"
+        },
+        "active": {
+          "type": "boolean"
+        },
+        "loaded_bytes": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 51200
+        },
+        "pack_sha256": {
+          "oneOf": [
+            { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+            { "type": "null" }
+          ]
+        },
+        "toggle_off_exact_diff": {
+          "const": 0.0
+        },
+        "bpd_delta": {
+          "type": "number"
+        },
+        "jsd_delta": {
+          "type": "number"
+        },
+        "honest_seam_note": {
+          "type": "string",
+          "maxLength": 512
+        }
+      }
+    }
+  }
+}
