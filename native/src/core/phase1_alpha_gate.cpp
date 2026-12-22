@@ -31,7 +31,9 @@ bool is_valid_primitive(std::string_view s) noexcept {
   return s == "p6v2_3bpw_lut_gemm" || s == "p3_radix_canonical_split" ||
          s == "p4_multiplicity_logk_dedup" || s == "p2_depth_ramp_kv_rim" ||
          s == "cubemap_droptank_async_refuel" || s == "stage_a1_separate_rmsnorm_loop" ||
-         s == "stage_a2_bidir_collar_m43_ville";
+         s == "stage_a2_bidir_collar_m43_ville" || s == "a3_kvarn_3bit_kv" ||
+         s == "a3_wht64_8gon_ptq" || s == "a3_telescoping_spec_collar" ||
+         s == "a3_zerosum_middle_collar";
 }
 
 bool is_valid_direction(std::string_view s) noexcept {

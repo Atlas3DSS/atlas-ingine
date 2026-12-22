@@ -88,7 +88,11 @@
         "p2_depth_ramp_kv_rim",
         "cubemap_droptank_async_refuel",
         "stage_a1_separate_rmsnorm_loop",
-        "stage_a2_bidir_collar_m43_ville"
+        "stage_a2_bidir_collar_m43_ville",
+        "a3_kvarn_3bit_kv",
+        "a3_wht64_8gon_ptq",
+        "a3_telescoping_spec_collar",
+        "a3_zerosum_middle_collar"
       ]
     },
     "gate_verdict": {

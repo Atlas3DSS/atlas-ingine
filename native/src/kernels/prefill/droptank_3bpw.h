@@ -14,7 +14,7 @@ namespace ingine::kernels::prefill {
 
 struct Linear3BpwPolicy {
   bool enabled = false;  // Default OFF -> stock cuBLAS FP16 path (Toggle-OFF 0.000000 KLD)
-  int fused_gemv_max_m = 4;
+  int fused_gemv_max_m = 8;  // Stage a3 (G8v2): Fused half2-SHMEM GEMV beats cuBLAS for ALL M=1..8
 };
 
 struct Linear3BpwResult {

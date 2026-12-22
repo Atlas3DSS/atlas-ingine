@@ -142,6 +142,39 @@ __global__ void dequant_3bpw_half2_shmem_tail_safe_kernel(
   }
 }
 
+// Stage a3 (A3.2 / G2 PTQ-ONLY): Warp-level orthonormal 64-point Walsh-Hadamard Transform.
+// Each warp processes one 64-element block (2 elements per lane: v0 at 2*lane, v1 at 2*lane+1).
+// 6 butterfly stages: stage 0 in-register across (v0, v1), stages 1..5 via __shfl_xor_sync(mask=1,2,4,8,16).
+__global__ void wht64_fp16_kernel(const half* __restrict__ in, half* __restrict__ out, int total_blocks) {
+  const int lane = threadIdx.x & 31;
+  const int warp_id = (blockIdx.x * (blockDim.x >> 5)) + (threadIdx.x >> 5);
+  if (warp_id >= total_blocks) return;
+
+  const size_t base = static_cast<size_t>(warp_id) * 64u + static_cast<size_t>(lane) * 2u;
+  float a = __half2float(in[base + 0u]);
+  float b = __half2float(in[base + 1u]);
+
+  // Stage 0 (stride 1): in-register pair butterfly
+  float s0 = a + b;
+  float d0 = a - b;
+  a = s0;
+  b = d0;
+
+  // Stages 1..5 (strides 2, 4, 8, 16, 32 across the 32 warp lanes)
+#pragma unroll
+  for (int mask = 1; mask <= 16; mask <<= 1) {
+    const float oa = __shfl_xor_sync(0xFFFFFFFFu, a, mask);
+    const float ob = __shfl_xor_sync(0xFFFFFFFFu, b, mask);
+    const bool hi = ((lane & mask) != 0);
+    a = hi ? (oa - a) : (a + oa);
+    b = hi ? (ob - b) : (b + ob);
+  }
+
+  // Orthonormal scale 1 / sqrt(64) = 0.125f
+  out[base + 0u] = __float2half(a * 0.125f);
+  out[base + 1u] = __float2half(b * 0.125f);
+}
+
 }  // namespace
 
 void pack_6bit_weights_3bpw_host(const uint8_t* idx6, std::vector<uint8_t>& packed_out, int N, int K) {
@@ -197,7 +230,7 @@ cudaError_t launch_gemv_3bpw_half2_shmem(
     int N,
     int K,
     cudaStream_t stream) {
-  if (M <= 0 || M > 4 || N <= 0 || K <= 0 || (K % 64) != 0) {
+  if (M <= 0 || M > 8 || N <= 0 || K <= 0 || (K % 64) != 0) {
     return cudaErrorInvalidValue;
   }
   constexpr int kWarpsPerBlock = 4;
@@ -205,10 +238,41 @@ cudaError_t launch_gemv_3bpw_half2_shmem(
   if (M == 1) {
     gemv_3bpw_half2_shmem_tail_safe_kernel<1><<<blocks, 128, 0, stream>>>(
         d_X, d_Wpack, d_Wscale, d_cb_h2, d_Y, M, N, K);
-  } else {
+  } else if (M == 2) {
+    gemv_3bpw_half2_shmem_tail_safe_kernel<2><<<blocks, 128, 0, stream>>>(
+        d_X, d_Wpack, d_Wscale, d_cb_h2, d_Y, M, N, K);
+  } else if (M <= 4) {
     gemv_3bpw_half2_shmem_tail_safe_kernel<4><<<blocks, 128, 0, stream>>>(
         d_X, d_Wpack, d_Wscale, d_cb_h2, d_Y, M, N, K);
+  } else if (M <= 6) {
+    gemv_3bpw_half2_shmem_tail_safe_kernel<6><<<blocks, 128, 0, stream>>>(
+        d_X, d_Wpack, d_Wscale, d_cb_h2, d_Y, M, N, K);
+  } else {
+    gemv_3bpw_half2_shmem_tail_safe_kernel<8><<<blocks, 128, 0, stream>>>(
+        d_X, d_Wpack, d_Wscale, d_cb_h2, d_Y, M, N, K);
   }
+  return cudaGetLastError();
+}
+
+cudaError_t launch_wht64_fp16(
+    const half* d_in,
+    half* d_out,
+    int M,
+    int K,
+    bool enabled,
+    cudaStream_t stream) {
+  if (d_in == nullptr || d_out == nullptr || M <= 0 || K <= 0 || (K % 64) != 0) {
+    return cudaErrorInvalidValue;
+  }
+  if (!enabled) {
+    if (d_out == d_in) return cudaSuccess;
+    return cudaMemcpyAsync(d_out, d_in, static_cast<size_t>(M) * static_cast<size_t>(K) * sizeof(half),
+                           cudaMemcpyDeviceToDevice, stream);
+  }
+  const int total_blocks = M * (K >> 6);
+  constexpr int kWarpsPerBlock = 8;
+  const int grid = (total_blocks + kWarpsPerBlock - 1) / kWarpsPerBlock;
+  wht64_fp16_kernel<<<grid, kWarpsPerBlock * 32, 0, stream>>>(d_in, d_out, total_blocks);
   return cudaGetLastError();
 }
 
@@ -229,6 +293,39 @@ cudaError_t launch_dequant_3bpw_half2_to_fp16(
   dequant_3bpw_half2_shmem_tail_safe_kernel<<<dq_blocks, 256, 0, stream>>>(
       d_Wpack, d_Wscale, d_cb_h2, d_Wout_fp16, total_groups);
   return cudaGetLastError();
+}
+
+// Stage a3 (A3.2 / G2 PTQ-ONLY): Warp-level orthonormal 64-point Walsh-Hadamard Transform.
+// Each warp processes one 64-element block (2 elements per lane: v0 at 2*lane, v1 at 2*lane+1).
+// 6 butterfly stages: stage 0 in-register across (v0, v1), stages 1..5 via __shfl_xor_sync(mask=1,2,4,8,16).
+__global__ void wht64_fp16_kernel(const half* __restrict__ in, half* __restrict__ out, int total_blocks) {
+  const int lane = threadIdx.x & 31;
+  const int warp_id = (blockIdx.x * (blockDim.x >> 5)) + (threadIdx.x >> 5);
+  if (warp_id >= total_blocks) return;
+
+  const size_t base = static_cast<size_t>(warp_id) * 64u + static_cast<size_t>(lane) * 2u;
+  float a = __half2float(in[base + 0u]);
+  float b = __half2float(in[base + 1u]);
+
+  // Stage 0 (stride 1): in-register pair butterfly
+  float s0 = a + b;
+  float d0 = a - b;
+  a = s0;
+  b = d0;
+
+  // Stages 1..5 (strides 2, 4, 8, 16, 32 across the 32 warp lanes)
+#pragma unroll
+  for (int mask = 1; mask <= 16; mask <<= 1) {
+    const float oa = __shfl_xor_sync(0xFFFFFFFFu, a, mask);
+    const float ob = __shfl_xor_sync(0xFFFFFFFFu, b, mask);
+    const bool hi = ((lane & mask) != 0);
+    a = hi ? (oa - a) : (a + oa);
+    b = hi ? (ob - b) : (b + ob);
+  }
+
+  // Orthonormal scale 1 / sqrt(64) = 0.125f
+  out[base + 0u] = __float2half(a * 0.125f);
+  out[base + 1u] = __float2half(b * 0.125f);
 }
 
 }  // namespace ingine::kernels::dense

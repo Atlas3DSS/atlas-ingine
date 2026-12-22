@@ -47,7 +47,7 @@ Linear3BpwResult launch_linear_3bpw_or_toggle_off(
     return res;
   }
 
-  const int gemv_cap = (policy.fused_gemv_max_m > 4) ? 4 : policy.fused_gemv_max_m;
+  const int gemv_cap = (policy.fused_gemv_max_m > 8) ? 8 : policy.fused_gemv_max_m;
   if (M <= gemv_cap && M >= 1) {
     res.path_used = "fused_half2_shmem_gemv";
     res.cuda_status = ingine::kernels::dense::launch_gemv_3bpw_half2_shmem(
