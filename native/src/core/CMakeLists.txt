@@ -198,6 +198,7 @@ if(INGINE_KLEIDIAI_TARGET)
 endif()
 
 target_sources(ingine_core PRIVATE
+  belief_isa.cpp
   direct_range_coder.cpp
   graph_peel.cpp
   phase1_alpha_gate.cpp

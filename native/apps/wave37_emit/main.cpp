@@ -18,6 +18,7 @@
 
 #include <nlohmann/json.hpp>
 
+#include "ingine/belief_isa.h"
 #include "ingine/graph_peel.h"
 #include "ingine/platonic_catalog.h"
 #include "ingine/robot_glass_gate.h"
@@ -437,6 +438,35 @@ int main(int argc, char** argv) {
       }
       const auto p = ingine::wave37::run_robot_glass_gate_preset(q);
       std::cout << ingine::wave37::emit_robot_glass_gate_json(p).dump(2) << '\n';
+      return 0;
+    }
+    if (cmd == "--belief-isa") {
+      ingine::wave37::BeliefIsaQuery q;
+      for (int i = 2; i < argc; ++i) {
+        const std::string_view arg = argv[i];
+        if (arg == "--ticks" && i + 1 < argc) q.ticks_tested = std::stoi(argv[++i]);
+        else if (arg == "--clamp-enabled" && i + 1 < argc) {
+          const std::string_view v = argv[++i];
+          q.clamp_enabled = !(v == "0" || v == "false");
+        } else if (arg == "--forbidden-mask" && i + 1 < argc) {
+          const long long v = std::stoll(argv[++i]);
+          if (v < 0 || v > 65535) throw std::invalid_argument("forbidden-mask must be in [0, 65535]");
+          q.forbidden_action_mask = static_cast<std::uint32_t>(v);
+        } else if (arg == "--leaf-enabled" && i + 1 < argc) {
+          const std::string_view v = argv[++i];
+          q.leaf_enabled = !(v == "0" || v == "false");
+        } else if (arg == "--baird-centered" && i + 1 < argc) {
+          const std::string_view v = argv[++i];
+          q.baird_advantage_centered = !(v == "0" || v == "false");
+        } else if (arg == "--leaf-id" && i + 1 < argc) {
+          q.leaf_id = argv[++i];
+        } else {
+          std::cerr << "Unknown --belief-isa option: " << arg << '\n';
+          return 2;
+        }
+      }
+      const auto p = ingine::wave37::run_belief_isa_preset(q);
+      std::cout << ingine::wave37::emit_belief_isa_json(p).dump(2) << '\n';
       return 0;
     }
     std::cerr << "Unknown option: " << cmd << '\n';

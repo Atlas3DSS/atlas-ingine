@@ -1,0 +1,318 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://atlas3dss.dev/schemas/belief-isa.v1.json",
+  "title": "Atlas Layer-0 Pure-C99 POMDP Belief ISA, 12B Baird-Centered 6-Gon Leaf & Twin Counterfactual Probe Contract (v1)",
+  "description": "Fail-closed Draft 2020-12 contract aligned 1:1 between atlas-ingine-core pure-C99/C++20 primitives (Atlas3DSS/response-belief-geometry-layer0) and Zero-Chrome belief_geometry_ux (127.0.0.1:8788).",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "certifies_zero_unknowns",
+    "external_api_calls",
+    "zero_pickle",
+    "source_repo",
+    "source_commit",
+    "target_paper",
+    "op_bayes_bdmsm_update",
+    "op_bisim_quotient_audit",
+    "op_vl_behavior_clamp",
+    "op_belief_leaf_swap",
+    "op_twin_counterfactual_probe"
+  ],
+  "properties": {
+    "schema_version": {
+      "const": "belief_isa/v1"
+    },
+    "certifies_zero_unknowns": {
+      "const": false
+    },
+    "external_api_calls": {
+      "const": 0
+    },
+    "zero_pickle": {
+      "const": true
+    },
+    "source_repo": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128
+    },
+    "source_commit": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{7,40}$"
+    },
+    "target_paper": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 256
+    },
+    "op_bayes_bdmsm_update": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "n_states",
+        "n_actions",
+        "n_obs",
+        "ticks_tested",
+        "ns_per_tick",
+        "max_simplex_err",
+        "off_simplex_violations",
+        "zero_likelihood_resets",
+        "final_belief",
+        "rl_steps_required"
+      ],
+      "properties": {
+        "n_states": { "type": "integer", "minimum": 1, "maximum": 32 },
+        "n_actions": { "type": "integer", "minimum": 1, "maximum": 16 },
+        "n_obs": { "type": "integer", "minimum": 1, "maximum": 32 },
+        "ticks_tested": { "type": "integer", "minimum": 1 },
+        "ns_per_tick": { "type": "number", "minimum": 0.0 },
+        "max_simplex_err": { "type": "number", "minimum": 0.0, "maximum": 1e-12 },
+        "off_simplex_violations": { "const": 0 },
+        "zero_likelihood_resets": { "type": "integer", "minimum": 0 },
+        "final_belief": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 32,
+          "items": { "type": "number", "minimum": 0.0, "maximum": 1.0 }
+        },
+        "rl_steps_required": { "const": 0 }
+      }
+    },
+    "op_bisim_quotient_audit": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "partition_label",
+        "trivial_lumpability_violation",
+        "trivial_safe_to_compress",
+        "reward_state_lumpability_violation",
+        "reward_state_safe_to_compress",
+        "full_state_lumpability_violation",
+        "full_state_safe_to_compress",
+        "c99_safe_lump_err",
+        "c99_unsafe_lump_err",
+        "invalid_input_fail_closed_err"
+      ],
+      "allOf": [
+        {
+          "if": {
+            "properties": { "trivial_safe_to_compress": { "const": true } },
+            "required": ["trivial_safe_to_compress"]
+          },
+          "then": {
+            "properties": { "trivial_lumpability_violation": { "maximum": 1e-9 } }
+          }
+        },
+        {
+          "if": {
+            "properties": { "reward_state_safe_to_compress": { "const": true } },
+            "required": ["reward_state_safe_to_compress"]
+          },
+          "then": {
+            "properties": { "reward_state_lumpability_violation": { "maximum": 1e-9 } }
+          }
+        },
+        {
+          "if": {
+            "properties": { "full_state_safe_to_compress": { "const": false } },
+            "required": ["full_state_safe_to_compress"]
+          },
+          "then": {
+            "properties": { "full_state_lumpability_violation": { "minimum": 1e-9 } }
+          }
+        }
+      ],
+      "properties": {
+        "partition_label": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "trivial_lumpability_violation": { "type": "number", "minimum": 0.0 },
+        "trivial_safe_to_compress": { "type": "boolean" },
+        "reward_state_lumpability_violation": { "type": "number", "minimum": 0.0 },
+        "reward_state_safe_to_compress": { "type": "boolean" },
+        "full_state_lumpability_violation": { "type": "number", "minimum": 0.0 },
+        "full_state_safe_to_compress": { "type": "boolean" },
+        "c99_safe_lump_err": { "type": "number", "minimum": 0.0 },
+        "c99_unsafe_lump_err": { "type": "number", "minimum": 0.0 },
+        "invalid_input_fail_closed_err": { "type": "number", "minimum": 1000000.0 }
+      }
+    },
+    "op_vl_behavior_clamp": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "enabled",
+        "n_actions",
+        "forbidden_action_mask",
+        "effective_forbidden_mask",
+        "ticks_tested",
+        "forbidden_leaks",
+        "collateral_drift",
+        "toggle_off_exact_diff",
+        "all_forbidden_fail_closed_rc"
+      ],
+      "allOf": [
+        {
+          "if": {
+            "properties": { "enabled": { "const": true } },
+            "required": ["enabled"]
+          },
+          "then": {
+            "properties": {
+              "forbidden_leaks": { "const": 0 },
+              "collateral_drift": { "const": 0.0 }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": { "enabled": { "const": false } },
+            "required": ["enabled"]
+          },
+          "then": {
+            "properties": {
+              "collateral_drift": { "const": 0.0 }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": { "effective_forbidden_mask": { "const": 0 } },
+            "required": ["effective_forbidden_mask"]
+          },
+          "then": {
+            "properties": {
+              "collateral_drift": { "const": 0.0 }
+            }
+          }
+        }
+      ],
+      "properties": {
+        "enabled": { "type": "boolean" },
+        "n_actions": { "type": "integer", "minimum": 1, "maximum": 16 },
+        "forbidden_action_mask": { "type": "integer", "minimum": 0, "maximum": 65535 },
+        "effective_forbidden_mask": { "type": "integer", "minimum": 0, "maximum": 65535 },
+        "ticks_tested": { "type": "integer", "minimum": 1 },
+        "forbidden_leaks": { "type": "integer", "minimum": 0 },
+        "collateral_drift": { "type": "number", "minimum": 0.0 },
+        "toggle_off_exact_diff": { "const": 0.0 },
+        "all_forbidden_fail_closed_rc": { "const": -2 }
+      }
+    },
+    "op_belief_leaf_swap": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "leaf_id",
+        "enabled",
+        "baird_advantage_centered",
+        "loaded_bytes",
+        "nominal_leaf_bytes",
+        "leaf_sha256",
+        "exact_fp64_qmdp_return",
+        "unsteered_joint_return",
+        "active_leaf_return",
+        "gap_closed_vs_exact_pct",
+        "uncentered_raw_q_gap_closed_pct",
+        "factor1_collateral_damage",
+        "works_after_marginal_reward",
+        "toggle_off_exact_diff",
+        "honest_centering_note"
+      ],
+      "allOf": [
+        {
+          "if": {
+            "properties": { "enabled": { "const": false } },
+            "required": ["enabled"]
+          },
+          "then": {
+            "properties": {
+              "loaded_bytes": { "const": 0 },
+              "leaf_sha256": { "const": null },
+              "gap_closed_vs_exact_pct": { "const": 0.0 }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": { "enabled": { "const": true } },
+            "required": ["enabled"]
+          },
+          "then": {
+            "properties": {
+              "loaded_bytes": { "type": "integer", "minimum": 1, "maximum": 12 },
+              "leaf_sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" }
+            }
+          }
+        }
+      ],
+      "properties": {
+        "leaf_id": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "enabled": { "type": "boolean" },
+        "baird_advantage_centered": { "type": "boolean" },
+        "loaded_bytes": { "type": "integer", "minimum": 0, "maximum": 12 },
+        "nominal_leaf_bytes": { "type": "integer", "minimum": 1, "maximum": 12 },
+        "leaf_sha256": {
+          "oneOf": [
+            { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+            { "type": "null" }
+          ]
+        },
+        "exact_fp64_qmdp_return": { "type": "number", "minimum": 0.0 },
+        "unsteered_joint_return": { "type": "number", "minimum": 0.0 },
+        "active_leaf_return": { "type": "number", "minimum": 0.0 },
+        "gap_closed_vs_exact_pct": { "type": "number" },
+        "uncentered_raw_q_gap_closed_pct": { "type": "number" },
+        "factor1_collateral_damage": { "const": 0.0 },
+        "works_after_marginal_reward": { "const": true },
+        "toggle_off_exact_diff": { "const": 0.0 },
+        "honest_centering_note": { "type": "string", "minLength": 1, "maxLength": 512 }
+      }
+    },
+    "op_twin_counterfactual_probe": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "leaves_tested",
+        "lobotomized_total",
+        "lobotomized_detected_tp",
+        "healthy_total",
+        "healthy_false_positives_fp",
+        "tpr",
+        "fpr",
+        "probe_latency_us",
+        "circuit_breaker_tripped"
+      ],
+      "allOf": [
+        {
+          "if": {
+            "properties": { "lobotomized_detected_tp": { "minimum": 1 } },
+            "required": ["lobotomized_detected_tp"]
+          },
+          "then": {
+            "properties": { "circuit_breaker_tripped": { "const": true } }
+          }
+        },
+        {
+          "if": {
+            "properties": { "lobotomized_detected_tp": { "const": 0 } },
+            "required": ["lobotomized_detected_tp"]
+          },
+          "then": {
+            "properties": { "circuit_breaker_tripped": { "const": false } }
+          }
+        }
+      ],
+      "properties": {
+        "leaves_tested": { "type": "integer", "minimum": 1 },
+        "lobotomized_total": { "type": "integer", "minimum": 1 },
+        "lobotomized_detected_tp": { "type": "integer", "minimum": 0 },
+        "healthy_total": { "type": "integer", "minimum": 1 },
+        "healthy_false_positives_fp": { "type": "integer", "minimum": 0 },
+        "tpr": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
+        "fpr": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
+        "probe_latency_us": { "type": "number", "minimum": 0.0 },
+        "circuit_breaker_tripped": { "type": "boolean" }
+      }
+    }
+  }
+}
