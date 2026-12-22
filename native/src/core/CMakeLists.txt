@@ -197,7 +197,24 @@ if(INGINE_KLEIDIAI_TARGET)
   target_compile_definitions(ingine_core PRIVATE INGINE_HAVE_KLEIDIAI=1)
 endif()
 
-target_sources(ingine_core PRIVATE plovl_store.cpp thermal_kv_multi.cpp ${PROJECT_SOURCE_DIR}/src/model/qsa_sidecar.cpp)
+target_sources(ingine_core PRIVATE
+  direct_range_coder.cpp
+  graph_peel.cpp
+  phase1_alpha_gate.cpp
+  phase1_alpha_stage_a1_a2.cpp
+  phase1_alpha_stage_a3.cpp
+  phase1_alpha_stage_a4.cpp
+  platonic_catalog.cpp
+  platonic_ddb_pop.cpp
+  plovl_store.cpp
+  thermal_kv_multi.cpp
+  wave37_contracts.cpp
+  weyl_a2_container.cpp
+  ${PROJECT_SOURCE_DIR}/src/model/qsa_sidecar.cpp
+)
+if(UNIX)
+  target_link_libraries(ingine_core PUBLIC ${CMAKE_DL_LIBS})
+endif()
 if(INGINE_BACKEND STREQUAL "CUDA")
   target_sources(ingine_core PRIVATE ${PROJECT_SOURCE_DIR}/src/model/qsa_sidecar_cuda.cu)
 endif()

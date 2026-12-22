@@ -1,0 +1,377 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://atlas3dss.dev/schemas/platonic-controls.v1.json",
+  "title": "Atlas Platonic Controls, Monkey-Ball Ratchet & 4-Lane Broadcast Delay Buffer Contract (v1)",
+  "description": "Fail-closed Draft 2020-12 contract aligned 1:1 between atlas-ingine-core C++20 emitters and platonic_studio_ux (127.0.0.1:8791) / Zero-Chrome Omni controls: FM Radio Tuner knee dial, Monkey-Ball Ratchet + M83 Schmitt polarity flipper, Size x Quant x Tokenizer selector, and 4-Lane Broadcast Delay Buffer.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "certifies_zero_unknowns",
+    "external_api_calls",
+    "radio_tuner",
+    "monkey_ball_ratchet",
+    "size_quant_tokenizer",
+    "broadcast_delay_buffer"
+  ],
+  "properties": {
+    "schema_version": {
+      "const": "platonic_controls/v1"
+    },
+    "certifies_zero_unknowns": {
+      "const": false
+    },
+    "external_api_calls": {
+      "const": 0
+    },
+    "radio_tuner": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "station",
+        "frequency_mhz",
+        "fine_tune_dial",
+        "alpha_effective",
+        "algo",
+        "rank",
+        "flea_packed_bytes",
+        "flea_sha256",
+        "nogood_suppression_pct",
+        "pos_preserved_pct"
+      ],
+      "properties": {
+        "station": {
+          "type": "string",
+          "enum": [
+            "00_fm88_gentle",
+            "01_fm95_balanced_knee",
+            "10_fm101_surgical_lock",
+            "11_fm107_full_fp32_ref"
+          ]
+        },
+        "frequency_mhz": {
+          "type": "number",
+          "minimum": 88.0,
+          "maximum": 108.0
+        },
+        "fine_tune_dial": {
+          "type": "number",
+          "minimum": 0.0,
+          "maximum": 1.0
+        },
+        "alpha_effective": {
+          "type": "number",
+          "minimum": 0.0,
+          "maximum": 2.0
+        },
+        "algo": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64
+        },
+        "rank": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 256
+        },
+        "flea_packed_bytes": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "flea_sha256": {
+          "oneOf": [
+            { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+            { "type": "null" }
+          ]
+        },
+        "nogood_suppression_pct": {
+          "type": "number",
+          "minimum": 0.0,
+          "maximum": 100.0
+        },
+        "pos_preserved_pct": {
+          "type": "number",
+          "minimum": 0.0,
+          "maximum": 100.0
+        }
+      }
+    },
+    "monkey_ball_ratchet": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "monkey_ball_mode",
+        "belnap_bits",
+        "lowdin_nram_erank",
+        "schmitt"
+      ],
+      "allOf": [
+        {
+          "if": { "properties": { "monkey_ball_mode": { "const": "00_neither" } }, "required": ["monkey_ball_mode"] },
+          "then": { "properties": { "belnap_bits": { "const": "00" } } }
+        },
+        {
+          "if": { "properties": { "monkey_ball_mode": { "const": "10_greedy_flea" } }, "required": ["monkey_ball_mode"] },
+          "then": { "properties": { "belnap_bits": { "const": "10" } } }
+        },
+        {
+          "if": { "properties": { "monkey_ball_mode": { "const": "01_nogood_flea" } }, "required": ["monkey_ball_mode"] },
+          "then": { "properties": { "belnap_bits": { "const": "01" } } }
+        },
+        {
+          "if": { "properties": { "monkey_ball_mode": { "const": "11_both_ratchet" } }, "required": ["monkey_ball_mode"] },
+          "then": { "properties": { "belnap_bits": { "const": "11" } } }
+        }
+      ],
+      "properties": {
+        "monkey_ball_mode": {
+          "type": "string",
+          "enum": [
+            "00_neither",
+            "10_greedy_flea",
+            "01_nogood_flea",
+            "11_both_ratchet"
+          ]
+        },
+        "belnap_bits": {
+          "type": "string",
+          "enum": ["00", "01", "10", "11"]
+        },
+        "lowdin_nram_erank": {
+          "type": "number",
+          "minimum": 0.0
+        },
+        "schmitt": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "initial_polarity",
+            "active_polarity",
+            "high_thresh",
+            "low_thresh",
+            "signal",
+            "popped_1bit",
+            "flips_count",
+            "last_flip_reason"
+          ],
+          "allOf": [
+            {
+              "if": { "properties": { "flips_count": { "const": 0 } }, "required": ["flips_count"] },
+              "then": { "properties": { "last_flip_reason": { "type": "null" } } }
+            },
+            {
+              "if": { "properties": { "flips_count": { "minimum": 1 } }, "required": ["flips_count"] },
+              "then": {
+                "properties": {
+                  "last_flip_reason": {
+                    "type": "string",
+                    "enum": ["1bit_pop_knee", "schmitt_high_knee", "schmitt_low_knee"]
+                  }
+                }
+              }
+            }
+          ],
+          "properties": {
+            "initial_polarity": { "type": "string", "enum": ["nogood", "greedy"] },
+            "active_polarity": { "type": "string", "enum": ["nogood", "greedy"] },
+            "high_thresh": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
+            "low_thresh": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
+            "signal": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
+            "popped_1bit": { "type": "boolean" },
+            "flips_count": { "type": "integer", "minimum": 0 },
+            "last_flip_reason": {
+              "type": ["string", "null"],
+              "enum": ["1bit_pop_knee", "schmitt_high_knee", "schmitt_low_knee", null]
+            }
+          }
+        }
+      }
+    },
+    "size_quant_tokenizer": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "model_size",
+        "quant_tier",
+        "bits_per_weight",
+        "container_format",
+        "tokenizer_id",
+        "tokenizer_suggestion_reason",
+        "hzx_zero_lossless",
+        "tokenizer_modes"
+      ],
+      "properties": {
+        "model_size": {
+          "type": "string",
+          "enum": ["nano", "small", "base"]
+        },
+        "quant_tier": {
+          "type": "string",
+          "enum": [
+            "weyl_a2_3bpw",
+            "balanced_awq_int4_g64",
+            "fp8_e4m3",
+            "bf16_mixed"
+          ]
+        },
+        "bits_per_weight": {
+          "type": "number",
+          "exclusiveMinimum": 0.0,
+          "maximum": 32.0
+        },
+        "container_format": {
+          "type": "string",
+          "enum": [".w2.xz", ".safetensors", ".gguf"]
+        },
+        "tokenizer_id": {
+          "type": "string",
+          "enum": [
+            "flat_bpe_default",
+            "platonic_multiscript_v2",
+            "gutenbergs_manifold_hzx0",
+            "quotient_v3_static_lt25m"
+          ]
+        },
+        "tokenizer_suggestion_reason": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 256
+        },
+        "hzx_zero_lossless": {
+          "type": ["boolean", "null"]
+        },
+        "tokenizer_modes": {
+          "oneOf": [
+            { "type": "null" },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["or", "either", "nor"],
+              "properties": {
+                "or": { "type": "integer", "minimum": 0 },
+                "either": { "type": "integer", "minimum": 0 },
+                "nor": { "type": "integer", "minimum": 0 }
+              }
+            }
+          ]
+        }
+      }
+    },
+    "broadcast_delay_buffer": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "subspace_rank",
+        "lookahead_frames",
+        "causal_invariant_ok",
+        "queries_to_pop",
+        "ddb_revisit_violations",
+        "pops_caught_before_emit",
+        "frames_emitted",
+        "badge_state",
+        "vl_lzp_bit_exact"
+      ],
+      "allOf": [
+        {
+          "if": { "properties": { "ddb_revisit_violations": { "minimum": 1 } }, "required": ["ddb_revisit_violations"] },
+          "then": { "properties": { "badge_state": { "const": "REVISIT_VIOLATION_WALL" } } }
+        },
+        {
+          "if": { "properties": { "badge_state": { "const": "CLEAN_NO_POP" } }, "required": ["badge_state"] },
+          "then": {
+            "properties": {
+              "ddb_revisit_violations": { "const": 0 },
+              "pops_caught_before_emit": { "const": 0 }
+            }
+          }
+        },
+        {
+          "if": { "properties": { "badge_state": { "const": "POP_REPAIRED_IN_BUFFER" } }, "required": ["badge_state"] },
+          "then": {
+            "properties": {
+              "ddb_revisit_violations": { "const": 0 },
+              "pops_caught_before_emit": { "minimum": 1 }
+            }
+          }
+        }
+      ],
+      "properties": {
+        "subspace_rank": {
+          "type": "integer",
+          "minimum": 2,
+          "maximum": 16
+        },
+        "lookahead_frames": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 16
+        },
+        "causal_invariant_ok": {
+          "const": true
+        },
+        "queries_to_pop": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "ddb_revisit_violations": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "pops_caught_before_emit": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "frames_emitted": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "badge_state": {
+          "type": "string",
+          "enum": [
+            "CLEAN_NO_POP",
+            "POP_REPAIRED_IN_BUFFER",
+            "REVISIT_VIOLATION_WALL"
+          ]
+        },
+        "vl_lzp_bit_exact": {
+          "type": ["boolean", "null"]
+        }
+      }
+    },
+    "scaling_law_tier": {
+      "description": "Optional W7 empirically derived PLANCK / FLEA / ANT scaling-law dial stop (platonic-ants@a21485a).",
+      "type": ["object", "null"],
+      "additionalProperties": false,
+      "required": [
+        "tier",
+        "empirical_knee_bytes",
+        "cpu_us_at_knee",
+        "router_artifact_sha256",
+        "cpu_capable"
+      ],
+      "properties": {
+        "tier": {
+          "type": "string",
+          "enum": ["PLANCK", "FLEA", "ANT"]
+        },
+        "empirical_knee_bytes": {
+          "type": "integer",
+          "minimum": 32
+        },
+        "cpu_us_at_knee": {
+          "type": "number",
+          "minimum": 0.0
+        },
+        "router_artifact_sha256": {
+          "oneOf": [
+            { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+            { "type": "null" }
+          ]
+        },
+        "cpu_capable": {
+          "type": "boolean"
+        }
+      }
+    }
+  }
+}

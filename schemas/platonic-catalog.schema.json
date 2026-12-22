@@ -1,0 +1,443 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://atlas3dss.dev/schemas/platonic-catalog.v1.json",
+  "title": "Atlas Platonic Manifold-Aware Model Catalog, Suggestion & DDB Op-Code Pop Contract (v1)",
+  "description": "Fail-closed Draft 2020-12 contract exposing first-class Atlas Platonic quants (nano/small/base x Weyl-A2 3.0bpw / Balanced AWQ INT4 / FP8-E4M3 / BF16 mixed), multi-script tokenizers, zero-pickle sidecars (.bullion / .ngflea / .kkvz / .w2.xz), and platonic-ddb-opcode-pop 4-lane broadcast buffer capabilities from ingine into Zero-Chrome / Omni UX and factory-pack pipelines.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "certifies_zero_unknowns",
+    "external_api_calls",
+    "zero_pickle",
+    "quant_tiers",
+    "tokenizer_modes",
+    "sidecar_formats",
+    "ddb_opcode_pop",
+    "families",
+    "query",
+    "suggestions"
+  ],
+  "properties": {
+    "schema_version": {
+      "const": "platonic_catalog/v1"
+    },
+    "certifies_zero_unknowns": {
+      "const": false
+    },
+    "external_api_calls": {
+      "const": 0
+    },
+    "zero_pickle": {
+      "const": true
+    },
+    "quant_tiers": {
+      "type": "array",
+      "minItems": 4,
+      "maxItems": 4,
+      "items": {
+        "$ref": "#/$defs/quant_tier_spec"
+      }
+    },
+    "tokenizer_modes": {
+      "type": "array",
+      "minItems": 4,
+      "maxItems": 4,
+      "items": {
+        "$ref": "#/$defs/tokenizer_mode_spec"
+      }
+    },
+    "sidecar_formats": {
+      "type": "array",
+      "minItems": 4,
+      "maxItems": 8,
+      "items": {
+        "$ref": "#/$defs/sidecar_format_spec"
+      }
+    },
+    "ddb_opcode_pop": {
+      "$ref": "#/$defs/ddb_opcode_pop_spec"
+    },
+    "families": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 32,
+      "items": {
+        "$ref": "#/$defs/model_family_entry"
+      }
+    },
+    "query": {
+      "$ref": "#/$defs/suggestion_query"
+    },
+    "suggestions": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 32,
+      "items": {
+        "$ref": "#/$defs/suggestion_item"
+      }
+    }
+  },
+  "$defs": {
+    "sha256_hex": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "size_tier": {
+      "type": "string",
+      "enum": ["nano", "small", "base"]
+    },
+    "quant_tier": {
+      "type": "string",
+      "enum": [
+        "weyl_a2_3bpw",
+        "balanced_awq_int4_g64",
+        "fp8_e4m3",
+        "bf16_mixed"
+      ]
+    },
+    "tokenizer_mode": {
+      "type": "string",
+      "enum": [
+        "flat_bpe_default",
+        "platonic_multiscript_v2",
+        "gutenbergs_manifold_hzx0",
+        "quotient_v3_static_lt25m"
+      ]
+    },
+    "pack_status": {
+      "type": "string",
+      "enum": [
+        "full_weight_verified",
+        "reference_slice_only",
+        "queued_factory_pack"
+      ]
+    },
+    "model_family_id": {
+      "type": "string",
+      "enum": [
+        "inkling2",
+        "qwen3_5",
+        "qwen4_exp",
+        "deepseek_v4",
+        "glm_flash",
+        "embedding_gemma2",
+        "llama3",
+        "qwen2_5",
+        "gemma4",
+        "vit_dinov3",
+        "vit_siglip",
+        "dit_vae",
+        "text_encoder",
+        "atlas_ears",
+        "atlas_tts",
+        "music_vae"
+      ]
+    },
+    "quant_tier_spec": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "tier",
+        "bits_per_weight",
+        "container_formats",
+        "default_recommended",
+        "scaling_law",
+        "min_sm_arch",
+        "bit_exact_reload"
+      ],
+      "properties": {
+        "tier": { "$ref": "#/$defs/quant_tier" },
+        "bits_per_weight": { "type": "number", "exclusiveMinimum": 0.0, "maximum": 32.0 },
+        "container_formats": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 4,
+          "uniqueItems": true,
+          "items": { "type": "string", "minLength": 1, "maxLength": 32 }
+        },
+        "default_recommended": { "type": "boolean" },
+        "scaling_law": { "type": "string", "minLength": 1, "maxLength": 256 },
+        "min_sm_arch": { "type": "integer", "minimum": 0, "maximum": 200 },
+        "bit_exact_reload": { "type": "boolean" }
+      }
+    },
+    "tokenizer_mode_spec": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "mode",
+        "schema_tag",
+        "default_for_general",
+        "suggested_for_multiscript",
+        "max_static_params_m",
+        "zero_byte_bijection",
+        "non_ascii_nor_pct",
+        "artifact_sha256"
+      ],
+      "properties": {
+        "mode": { "$ref": "#/$defs/tokenizer_mode" },
+        "schema_tag": { "type": "string", "minLength": 1, "maxLength": 96 },
+        "default_for_general": { "type": "boolean" },
+        "suggested_for_multiscript": { "type": "boolean" },
+        "max_static_params_m": { "type": ["number", "null"], "exclusiveMinimum": 0.0 },
+        "zero_byte_bijection": { "type": "boolean" },
+        "non_ascii_nor_pct": { "type": ["number", "null"], "minimum": 0.0, "maximum": 100.0 },
+        "artifact_sha256": {
+          "oneOf": [
+            { "$ref": "#/$defs/sha256_hex" },
+            { "type": "null" }
+          ]
+        }
+      }
+    },
+    "sidecar_format_spec": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "extension",
+        "schema_tag",
+        "zero_pickle",
+        "sha256_guarded",
+        "belnap_zero_drift_states",
+        "purpose"
+      ],
+      "properties": {
+        "extension": {
+          "type": "string",
+          "enum": [".bullion", ".ngflea", ".kkvz", ".w2.xz", ".npz"]
+        },
+        "schema_tag": { "type": "string", "minLength": 1, "maxLength": 96 },
+        "zero_pickle": { "const": true },
+        "sha256_guarded": { "const": true },
+        "belnap_zero_drift_states": {
+          "type": "array",
+          "items": { "type": "string", "enum": ["00", "01", "10", "11"] },
+          "uniqueItems": true
+        },
+        "purpose": { "type": "string", "minLength": 1, "maxLength": 256 }
+      }
+    },
+    "ddb_opcode_pop_spec": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "enabled",
+        "repo_ref",
+        "subspace_rank_min",
+        "subspace_rank_max",
+        "opcode_levels",
+        "zero_ulp_integer_membrane",
+        "zero_revisit_enforced",
+        "broadcast_lookahead_frames",
+        "schmitt_high_thresh",
+        "schmitt_low_thresh",
+        "vl_lzp_0byte_supported",
+        "lanes"
+      ],
+      "properties": {
+        "enabled": { "type": "boolean" },
+        "repo_ref": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "subspace_rank_min": { "type": "integer", "minimum": 1, "maximum": 64 },
+        "subspace_rank_max": { "type": "integer", "minimum": 1, "maximum": 64 },
+        "opcode_levels": { "type": "integer", "minimum": 2, "maximum": 256 },
+        "zero_ulp_integer_membrane": { "const": true },
+        "zero_revisit_enforced": { "const": true },
+        "broadcast_lookahead_frames": { "type": "integer", "minimum": 1, "maximum": 32 },
+        "schmitt_high_thresh": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
+        "schmitt_low_thresh": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
+        "vl_lzp_0byte_supported": { "type": "boolean" },
+        "lanes": {
+          "type": "array",
+          "minItems": 4,
+          "maxItems": 4,
+          "uniqueItems": true,
+          "items": { "type": "string", "minLength": 1, "maxLength": 64 }
+        }
+      }
+    },
+    "pack_variant_entry": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "size_tier",
+        "quant_tier",
+        "pack_status",
+        "default_download_ready",
+        "estimated_vram_gb",
+        "pack_bytes",
+        "artifact_sha256",
+        "sha256_verified",
+        "note"
+      ],
+      "allOf": [
+        {
+          "if": {
+            "properties": { "pack_status": { "const": "full_weight_verified" } },
+            "required": ["pack_status"]
+          },
+          "then": {
+            "properties": {
+              "sha256_verified": { "const": true },
+              "artifact_sha256": { "$ref": "#/$defs/sha256_hex" },
+              "pack_bytes": { "type": "integer", "minimum": 1 }
+            }
+          },
+          "else": {
+            "properties": {
+              "default_download_ready": { "const": false }
+            }
+          }
+        }
+      ],
+      "properties": {
+        "size_tier": { "$ref": "#/$defs/size_tier" },
+        "quant_tier": { "$ref": "#/$defs/quant_tier" },
+        "pack_status": { "$ref": "#/$defs/pack_status" },
+        "default_download_ready": { "type": "boolean" },
+        "estimated_vram_gb": { "type": "number", "exclusiveMinimum": 0.0 },
+        "pack_bytes": { "type": ["integer", "null"], "minimum": 0 },
+        "artifact_sha256": {
+          "oneOf": [
+            { "$ref": "#/$defs/sha256_hex" },
+            { "type": "null" }
+          ]
+        },
+        "sha256_verified": { "type": "boolean" },
+        "note": { "type": "string", "minLength": 1, "maxLength": 256 }
+      }
+    },
+    "model_family_entry": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "family",
+        "category",
+        "supported_sizes",
+        "supported_quants",
+        "blocked_quants",
+        "default_quant",
+        "default_tokenizer",
+        "supported_tokenizers",
+        "supported_sidecars",
+        "supports_ddb_opcode_pop",
+        "variants"
+      ],
+      "properties": {
+        "family": { "$ref": "#/$defs/model_family_id" },
+        "category": {
+          "type": "string",
+          "enum": ["llm_backbone", "embedding_encoder", "vision_encoder", "diffusion_vae", "audio_speech"]
+        },
+        "supported_sizes": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 3,
+          "uniqueItems": true,
+          "items": { "$ref": "#/$defs/size_tier" }
+        },
+        "supported_quants": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 4,
+          "uniqueItems": true,
+          "items": { "$ref": "#/$defs/quant_tier" }
+        },
+        "blocked_quants": {
+          "type": "array",
+          "maxItems": 4,
+          "uniqueItems": true,
+          "items": { "$ref": "#/$defs/quant_tier" }
+        },
+        "default_quant": { "$ref": "#/$defs/quant_tier" },
+        "default_tokenizer": { "$ref": "#/$defs/tokenizer_mode" },
+        "supported_tokenizers": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 4,
+          "uniqueItems": true,
+          "items": { "$ref": "#/$defs/tokenizer_mode" }
+        },
+        "supported_sidecars": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 5,
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "enum": [".bullion", ".ngflea", ".kkvz", ".w2.xz", ".npz"]
+          }
+        },
+        "supports_ddb_opcode_pop": { "type": "boolean" },
+        "variants": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 12,
+          "items": { "$ref": "#/$defs/pack_variant_entry" }
+        }
+      }
+    },
+    "suggestion_query": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "vram_gb",
+        "sm_arch",
+        "family_filter",
+        "prefer_multiscript",
+        "static_model_params_m",
+        "require_full_weight_only"
+      ],
+      "properties": {
+        "vram_gb": { "type": "number", "minimum": 0.0, "maximum": 1024.0 },
+        "sm_arch": { "type": "integer", "minimum": 0, "maximum": 200 },
+        "family_filter": {
+          "oneOf": [
+            { "$ref": "#/$defs/model_family_id" },
+            { "type": "null" }
+          ]
+        },
+        "prefer_multiscript": { "type": "boolean" },
+        "static_model_params_m": { "type": ["number", "null"], "exclusiveMinimum": 0.0 },
+        "require_full_weight_only": { "type": "boolean" }
+      }
+    },
+    "suggestion_item": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "family",
+        "recommended_size",
+        "recommended_quant",
+        "recommended_tokenizer",
+        "recommended_sidecars",
+        "ddb_opcode_pop_enabled",
+        "pack_status",
+        "belnap",
+        "estimated_vram_gb",
+        "reason"
+      ],
+      "properties": {
+        "family": { "$ref": "#/$defs/model_family_id" },
+        "recommended_size": { "$ref": "#/$defs/size_tier" },
+        "recommended_quant": { "$ref": "#/$defs/quant_tier" },
+        "recommended_tokenizer": { "$ref": "#/$defs/tokenizer_mode" },
+        "recommended_sidecars": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 5,
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "enum": [".bullion", ".ngflea", ".kkvz", ".w2.xz", ".npz"]
+          }
+        },
+        "ddb_opcode_pop_enabled": { "type": "boolean" },
+        "pack_status": { "$ref": "#/$defs/pack_status" },
+        "belnap": { "type": "string", "enum": ["00", "01", "10", "11"] },
+        "estimated_vram_gb": { "type": "number", "exclusiveMinimum": 0.0 },
+        "reason": { "type": "string", "minLength": 1, "maxLength": 256 }
+      }
+    }
+  }
+}

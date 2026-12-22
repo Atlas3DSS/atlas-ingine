@@ -1,0 +1,254 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://atlas3dss.dev/schemas/flat-proj-gate.v1.json",
+  "title": "Atlas Flat <-> Projected Pre-Compute Pruning & Round-Trip Gate Contract (v1)",
+  "description": "Fail-closed Draft 2020-12 contract aligned with frm-tools main@6bf53b1 (graph_peel + flat_projection_gate) for offline C++20/Python emission into Omni and authoring tools. Emitters MUST pass intrinsic chart coordinates (e.g. U[:,:r]*S[:r]) rather than truncated ambient slices to round-trip collision checks.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "certifies_zero_unknowns",
+    "n_vertices",
+    "core_vertices_count",
+    "peel_ratio",
+    "peel_worthwhile",
+    "compute_ratio_remaining",
+    "gate_overhead_ms",
+    "recommended_action",
+    "roundtrip_verdict",
+    "phantom_edge_rate",
+    "edge_loss_rate",
+    "planar_crossing_artifacts",
+    "collapsed_pairs",
+    "rel_l2",
+    "failure_reasons",
+    "stall_ratio",
+    "mirror_twin_pairs",
+    "stalled_classes_count",
+    "next_probe_candidates",
+    "belnap",
+    "hole_option",
+    "m39_trigger",
+    "wall_touch_statement"
+  ],
+  "allOf": [
+    {
+      "if": {
+        "anyOf": [
+          {
+            "properties": { "m39_trigger": { "const": "GLOBAL_VETO" } },
+            "required": ["m39_trigger"]
+          },
+          {
+            "properties": { "belnap": { "const": "11" } },
+            "required": ["belnap"]
+          }
+        ]
+      },
+      "then": {
+        "properties": {
+          "wall_touch_statement": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 512
+          }
+        }
+      },
+      "else": {
+        "properties": {
+          "wall_touch_statement": { "type": "null" }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": { "recommended_action": { "const": "PRUNE_TO_2CORE" } },
+        "required": ["recommended_action"]
+      },
+      "then": {
+        "properties": {
+          "peel_worthwhile": { "const": true },
+          "peel_ratio": { "minimum": 0.15 }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": { "roundtrip_verdict": { "const": "PASS_ROUNDTRIP" } },
+        "required": ["roundtrip_verdict"]
+      },
+      "then": {
+        "properties": {
+          "failure_reasons": { "maxItems": 0 },
+          "collapsed_pairs": { "const": 0 }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": { "roundtrip_verdict": { "const": "REJECT_PROJECTION_ARTIFACT" } },
+        "required": ["roundtrip_verdict"]
+      },
+      "then": {
+        "properties": {
+          "failure_reasons": { "minItems": 1 }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": { "roundtrip_verdict": { "type": "null" } },
+        "required": ["roundtrip_verdict"]
+      },
+      "then": {
+        "properties": {
+          "phantom_edge_rate": { "type": "null" },
+          "edge_loss_rate": { "type": "null" },
+          "planar_crossing_artifacts": { "type": "null" },
+          "collapsed_pairs": { "type": "null" },
+          "rel_l2": { "type": "null" },
+          "failure_reasons": { "maxItems": 0 }
+        }
+      }
+    }
+  ],
+  "properties": {
+    "schema_version": {
+      "const": "flat_proj_gate/v1"
+    },
+    "certifies_zero_unknowns": {
+      "const": false
+    },
+    "n_vertices": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "core_vertices_count": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "peel_ratio": {
+      "type": "number",
+      "minimum": 0.0,
+      "maximum": 1.0
+    },
+    "peel_worthwhile": {
+      "type": "boolean",
+      "description": "True iff peel_ratio >= 0.15; auto-bypasses 2-core leaf peeling on dense graphs (c >= 4.5)."
+    },
+    "compute_ratio_remaining": {
+      "type": "number",
+      "minimum": 0.0,
+      "maximum": 1.0
+    },
+    "gate_overhead_ms": {
+      "type": ["number", "null"],
+      "minimum": 0.0
+    },
+    "recommended_action": {
+      "type": "string",
+      "enum": [
+        "PRUNE_TO_2CORE",
+        "RUN_FULL_GRAPH",
+        "PROBE_MIRROR_TWINS",
+        "PROBE_STALLED_CLASS",
+        "ESCALATE_M39_EXACT"
+      ]
+    },
+    "roundtrip_verdict": {
+      "type": ["string", "null"],
+      "enum": ["PASS_ROUNDTRIP", "REJECT_PROJECTION_ARTIFACT", null]
+    },
+    "phantom_edge_rate": {
+      "type": ["number", "null"],
+      "minimum": 0.0
+    },
+    "edge_loss_rate": {
+      "type": ["number", "null"],
+      "minimum": 0.0,
+      "maximum": 1.0
+    },
+    "planar_crossing_artifacts": {
+      "type": ["integer", "null"],
+      "minimum": 0
+    },
+    "collapsed_pairs": {
+      "type": ["integer", "null"],
+      "minimum": 0
+    },
+    "rel_l2": {
+      "type": ["number", "null"],
+      "minimum": 0.0,
+      "description": "Optional relative L2 reconstruction error from verify_projection_roundtrip() (frm-tools main@6bf53b1); null when flat/reconstructed coordinates are omitted."
+    },
+    "failure_reasons": {
+      "type": "array",
+      "uniqueItems": true,
+      "maxItems": 4,
+      "items": {
+        "type": "string",
+        "enum": [
+          "KER_PI_VERTEX_COLLAPSE",
+          "PHANTOM_EDGE_RATE_EXCEEDED",
+          "EDGE_LOSS_RATE_EXCEEDED",
+          "PLANAR_CROSSING_ARTIFACT"
+        ]
+      }
+    },
+    "stall_ratio": {
+      "type": "number",
+      "minimum": 0.0,
+      "maximum": 1.0
+    },
+    "mirror_twin_pairs": {
+      "type": "array",
+      "maxItems": 64,
+      "items": {
+        "type": "array",
+        "minItems": 2,
+        "maxItems": 2,
+        "items": { "$ref": "#/$defs/node_id" }
+      }
+    },
+    "stalled_classes_count": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "next_probe_candidates": {
+      "type": "array",
+      "maxItems": 16,
+      "items": { "$ref": "#/$defs/node_id" }
+    },
+    "belnap": {
+      "type": "string",
+      "enum": ["00", "01", "10", "11"]
+    },
+    "hole_option": {
+      "type": ["string", "null"],
+      "enum": [
+        "MORE_POLICY",
+        "LESS_POLICY",
+        "MORE_AUDITORS",
+        "FEWER_AUDITORS",
+        "COMBO",
+        null
+      ]
+    },
+    "m39_trigger": {
+      "type": "string",
+      "enum": ["NONE", "TARGETED_PROBE", "GLOBAL_VETO"]
+    },
+    "wall_touch_statement": {
+      "type": ["string", "null"],
+      "maxLength": 512
+    }
+  },
+  "$defs": {
+    "node_id": {
+      "oneOf": [
+        { "type": "integer", "minimum": 0 },
+        { "type": "string", "minLength": 1, "maxLength": 128 }
+      ]
+    }
+  }
+}

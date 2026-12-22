@@ -69,14 +69,24 @@ std::pair<std::size_t, std::uint64_t> DecodeGraphDefinition::topology_signature(
     std::vector<cudaGraphNode_t> nodes(count);
     CUDA_CHECK(cudaGraphGetNodes(graph_, nodes.data(), &count));
     std::uint64_t hash = 1469598103934665603ULL;
-    for (cudaGraphNode_t node : nodes) {
+    for (std::size_t idx = 0; idx < nodes.size(); ++idx) {
+        cudaGraphNode_t node = nodes[idx];
         cudaGraphNodeType type = cudaGraphNodeTypeEmpty;
         CUDA_CHECK(cudaGraphNodeGetType(node, &type));
         std::uint64_t payload = static_cast<std::uint64_t>(type) + 1U;
         if (type == cudaGraphNodeTypeKernel) {
             cudaKernelNodeParams params{};
-            CUDA_CHECK(cudaGraphKernelNodeGetParams(node, &params));
-            payload = payload * 1000003ULL ^ reinterpret_cast<std::uintptr_t>(params.func);
+            const cudaError_t kerr = cudaGraphKernelNodeGetParams(node, &params);
+            if (kerr == cudaSuccess) {
+                payload = payload * 1000003ULL ^ reinterpret_cast<std::uintptr_t>(params.func);
+            } else if (kerr == cudaErrorInvalidDeviceFunction) {
+                // Driver-API library kernel nodes (e.g. cuBLAS internal GEMMs) have no Runtime API
+                // host stub; clear sticky error and hash deterministic driver-kernel marker + ordinal.
+                (void)cudaGetLastError();
+                payload = payload * 1000003ULL ^ (0xC0B1A50000ULL + static_cast<std::uint64_t>(idx));
+            } else {
+                CUDA_CHECK(kerr);
+            }
         }
         hash = (hash ^ payload) * 1099511628211ULL;
     }

@@ -12,6 +12,13 @@ ingine_add_test(NAME core_oracle_precision_fp16 SOURCES test_scalar_oracle_preci
 target_compile_definitions(core_oracle_precision_fp16 PRIVATE
   INGINE_BACKEND_CUDA=0 INGINE_BACKEND_CPU=1 INGINE_BACKEND_VULKAN=0 INGINE_ACT_FP16=1)
 ingine_add_test(NAME core_small_card_888 SOURCES test_small_card_888.cpp LIBS ingine_core)
+ingine_add_test(NAME core_wave37_contracts SOURCES test_wave37_contracts.cpp LIBS ingine_core)
+ingine_add_test(NAME core_exp11_foldin SOURCES test_exp11_foldin.cpp LIBS ingine_core)
+ingine_add_test(NAME core_platonic_catalog_and_ddb SOURCES test_platonic_catalog_and_ddb.cpp LIBS ingine_core)
+ingine_add_test(NAME core_phase1_alpha_stage_a0 SOURCES test_phase1_alpha_stage_a0.cpp LIBS ingine_core)
+ingine_add_test(NAME core_phase1_alpha_stage_a1_a2 SOURCES test_phase1_alpha_stage_a1_a2.cpp LIBS ingine_core)
+ingine_add_test(NAME core_phase1_alpha_stage_a3 SOURCES test_phase1_alpha_stage_a3.cpp LIBS ingine_core)
+ingine_add_test(NAME core_phase1_alpha_stage_a4 SOURCES test_phase1_alpha_stage_a4.cpp LIBS ingine_core)
 ingine_add_test(NAME core_vendor_portability SOURCES test_vendor_portability.cpp LIBS ingine_core ORACLE)
 ingine_add_test(NAME core_tinygrad_hcq_metal_host SOURCES test_tinygrad_hcq_metal_host.cpp LIBS ingine_core)
 add_executable(core_mlx_uploader_host
@@ -70,6 +77,23 @@ if(INGINE_BACKEND STREQUAL "CUDA" OR INGINE_BACKEND STREQUAL "HIP")
   ingine_add_test(NAME core_baremetal_cuda SOURCES test_baremetal_cuda.cpp LIBS ingine_ops ingine_core
                   ingine_kernels_moe ${INGINE_GPU_RUNTIME_TARGET} GPU ORACLE)
   ingine_add_test(NAME core_weight_pack SOURCES test_weight_pack.cpp LIBS ingine_core ${INGINE_GPU_RUNTIME_TARGET} GPU)
+  if(INGINE_BACKEND STREQUAL "CUDA")
+    ingine_add_test(NAME core_phase1_alpha_p6v2_cuda SOURCES test_phase1_alpha_p6v2_cuda.cu
+                    LIBS ingine_kernels_prefill ingine_kernels_dense ingine_core ${INGINE_GPU_RUNTIME_TARGET} ${INGINE_GPU_BLAS_TARGETS} CUDA::cublas
+                    GPU)
+    ingine_add_test(NAME core_phase1_alpha_a1_a2_cuda SOURCES test_phase1_alpha_a1_a2_cuda.cu
+                    LIBS ingine_kernels_dense ingine_core ${INGINE_GPU_RUNTIME_TARGET}
+                    GPU)
+    ingine_add_test(NAME core_phase1_alpha_a3_cuda SOURCES test_phase1_alpha_a3_cuda.cu
+                    LIBS ingine_kernels_prefill ingine_kernels_dense ingine_core ${INGINE_GPU_RUNTIME_TARGET} ${INGINE_GPU_BLAS_TARGETS} CUDA::cublas
+                    GPU)
+    ingine_add_test(NAME core_phase1_alpha_a4_cuda SOURCES test_phase1_alpha_a4_cuda.cu
+                    LIBS ingine_kernels_prefill ingine_kernels_dense ingine_core ${INGINE_GPU_RUNTIME_TARGET} ${INGINE_GPU_BLAS_TARGETS} CUDA::cublas
+                    GPU)
+    ingine_add_test(NAME core_phase1_alpha_a5_cuda SOURCES test_phase1_alpha_a5_cuda.cu
+                    LIBS ingine_kernels_prefill ingine_kernels_dense ingine_core ${INGINE_GPU_RUNTIME_TARGET} ${INGINE_GPU_BLAS_TARGETS} CUDA::cublas
+                    GPU)
+  endif()
 else()
   ingine_add_test(NAME hal_embed_q4_parity SOURCES test_embed_q4_parity.cpp LIBS ingine_ops ingine_core ORACLE)
   ingine_add_test(NAME hal_dense_gemm_parity SOURCES test_dense_gemm_parity.cpp LIBS ingine_ops ingine_core ORACLE)

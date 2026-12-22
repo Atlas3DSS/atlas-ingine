@@ -160,6 +160,41 @@ inline std::size_t find_inkling2_pre_think_boundary(std::span<const std::int32_t
 inline constexpr std::int32_t kInkling2MessageModelId = 200001;
 inline constexpr std::int32_t kInkling2ContentThinkingId = 200008;
 
+// Phase 1 Alpha Stage a0 (P3): Opt-in canonical-prefix / dynamic-suffix Radix split contract.
+// Default OFF (enabled == false) returns 0 for strict Toggle-OFF 0.000000 KLD parity.
+// When enabled, locates the canonical prefix boundary strictly before a dynamic-stamp sentinel
+// subsequence (e.g. timestamp/session header moved after static system prompt), enabling high
+// Radix block reuse across concurrent requests while preserving exact StateIdentity equality.
+struct CanonicalPrefixSplitPolicy {
+  bool enabled = false;           // Default OFF (exact Toggle-OFF)
+  std::size_t block_align = 16u;  // Align split boundary down to Radix page/block granularity (>= 1)
+};
+
+inline std::size_t find_canonical_prefix_split_boundary(
+    std::span<const std::int32_t> prompt_ids,
+    std::span<const std::int32_t> dynamic_sentinel,
+    const CanonicalPrefixSplitPolicy& policy) noexcept {
+  if (!policy.enabled || prompt_ids.empty() || dynamic_sentinel.empty() ||
+      dynamic_sentinel.size() > prompt_ids.size()) {
+    return 0u;
+  }
+  const std::size_t align = (policy.block_align > 0u) ? policy.block_align : 1u;
+  const std::size_t limit = prompt_ids.size() - dynamic_sentinel.size();
+  for (std::size_t pos = 0u; pos <= limit; ++pos) {
+    bool match = true;
+    for (std::size_t j = 0u; j < dynamic_sentinel.size(); ++j) {
+      if (prompt_ids[pos + j] != dynamic_sentinel[j]) {
+        match = false;
+        break;
+      }
+    }
+    if (match) {
+      return (pos / align) * align;
+    }
+  }
+  return 0u;
+}
+
 // Exact runtime accounting for prefix-cache / conversation-parking memory, transfers, and evictions.
 struct PrefixCacheStats {
   std::size_t vram_budget_bytes = 0;

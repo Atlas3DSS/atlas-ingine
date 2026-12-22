@@ -1,0 +1,306 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://atlas3dss.local/schemas/phase1-alpha-layer-gate.schema.json",
+  "title": "Atlas Ingine Phase 1 Alpha Layer Gate (M87 Dual-Wall + Exact Toggle-OFF)",
+  "description": "Fail-closed Draft 2020-12 verification gate contract for Phase 1 Alpha Stage a0 (Bottom/Prefill), a1 (Middle/Loop), and a2 (Top/Head) integrations into atlas-ingine-core and ledger/verified_engram. Enforces M87 Dual-Wall (Sensor Wall + Roofline Wall) and Exact Toggle-OFF 0.000000 KLD / bit-exact SHA-256 parity.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "stage",
+    "primitive_id",
+    "certifies_zero_unknowns",
+    "external_api_calls",
+    "zero_pickle",
+    "toggle_off_parity",
+    "sensor_wall",
+    "roofline_wall",
+    "gate_verdict",
+    "provenance"
+  ],
+  "allOf": [
+    {
+      "if": {
+        "properties": {
+          "gate_verdict": {
+            "const": "PASS"
+          }
+        },
+        "required": [
+          "gate_verdict"
+        ]
+      },
+      "then": {
+        "properties": {
+          "toggle_off_parity": {
+            "properties": {
+              "enabled_default": {
+                "const": false
+              },
+              "toggle_off_kld": {
+                "const": 0.0
+              },
+              "toggle_off_bit_exact": {
+                "const": true
+              }
+            }
+          },
+          "sensor_wall": {
+            "properties": {
+              "wall_pass": {
+                "const": true
+              },
+              "real_weights_verified": {
+                "const": true
+              }
+            }
+          },
+          "roofline_wall": {
+            "properties": {
+              "wall_pass": {
+                "const": true
+              }
+            }
+          }
+        }
+      }
+    }
+  ],
+  "$defs": {
+    "sha256_hex": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "stage_id": {
+      "type": "string",
+      "enum": [
+        "a0_bottom_prefill",
+        "a1_middle_loop",
+        "a2_top_head",
+        "a4_e2e_multilayer_decode",
+        "a5_graphed_full_model_decode"
+      ]
+    },
+    "primitive_id": {
+      "type": "string",
+      "enum": [
+        "p6v2_3bpw_lut_gemm",
+        "p3_radix_canonical_split",
+        "p4_multiplicity_logk_dedup",
+        "p2_depth_ramp_kv_rim",
+        "cubemap_droptank_async_refuel",
+        "stage_a1_separate_rmsnorm_loop",
+        "stage_a2_bidir_collar_m43_ville",
+        "a3_kvarn_3bit_kv",
+        "a3_wht64_8gon_ptq",
+        "a3_telescoping_spec_collar",
+        "a3_zerosum_middle_collar",
+        "a4_multilayer_decode_poc",
+        "a5_cuda_graph_multilayer_decode"
+      ]
+    },
+    "gate_verdict": {
+      "type": "string",
+      "enum": [
+        "PASS",
+        "HOLD_SYNTHETIC_ONLY",
+        "FAIL_SENSOR_WALL",
+        "FAIL_ROOFLINE_WALL",
+        "FAIL_TOGGLE_OFF_PARITY"
+      ]
+    }
+  },
+  "properties": {
+    "schema_version": {
+      "const": "phase1_alpha_layer_gate/v1"
+    },
+    "stage": {
+      "$ref": "#/$defs/stage_id"
+    },
+    "primitive_id": {
+      "$ref": "#/$defs/primitive_id"
+    },
+    "certifies_zero_unknowns": {
+      "const": false
+    },
+    "external_api_calls": {
+      "type": "integer",
+      "const": 0
+    },
+    "zero_pickle": {
+      "const": true
+    },
+    "toggle_off_parity": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "enabled_default",
+        "toggle_off_kld",
+        "toggle_off_bit_exact",
+        "baseline_sha256",
+        "toggle_off_sha256"
+      ],
+      "properties": {
+        "enabled_default": {
+          "type": "boolean"
+        },
+        "toggle_off_kld": {
+          "type": "number",
+          "minimum": 0.0
+        },
+        "toggle_off_bit_exact": {
+          "type": "boolean"
+        },
+        "baseline_sha256": {
+          "$ref": "#/$defs/sha256_hex"
+        },
+        "toggle_off_sha256": {
+          "$ref": "#/$defs/sha256_hex"
+        }
+      }
+    },
+    "sensor_wall": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "metric_name",
+        "direction",
+        "observed_value",
+        "threshold_value",
+        "wall_pass",
+        "real_weights_verified",
+        "notes"
+      ],
+      "properties": {
+        "metric_name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "direction": {
+          "type": "string",
+          "enum": [
+            "lte",
+            "gte"
+          ]
+        },
+        "observed_value": {
+          "type": "number"
+        },
+        "threshold_value": {
+          "type": "number"
+        },
+        "wall_pass": {
+          "type": "boolean"
+        },
+        "real_weights_verified": {
+          "type": "boolean"
+        },
+        "notes": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 256
+        }
+      }
+    },
+    "roofline_wall": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "metric_name",
+        "direction",
+        "observed_value",
+        "baseline_value",
+        "threshold_value",
+        "speedup_or_ratio",
+        "vram_bytes_saved",
+        "gpu_arch",
+        "wall_pass",
+        "notes"
+      ],
+      "properties": {
+        "metric_name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "direction": {
+          "type": "string",
+          "enum": [
+            "lte",
+            "gte"
+          ]
+        },
+        "observed_value": {
+          "type": "number"
+        },
+        "baseline_value": {
+          "type": "number"
+        },
+        "threshold_value": {
+          "type": "number"
+        },
+        "speedup_or_ratio": {
+          "type": "number",
+          "exclusiveMinimum": 0.0
+        },
+        "vram_bytes_saved": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "gpu_arch": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64
+        },
+        "wall_pass": {
+          "type": "boolean"
+        },
+        "notes": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 256
+        }
+      }
+    },
+    "gate_verdict": {
+      "$ref": "#/$defs/gate_verdict"
+    },
+    "provenance": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "source_commit",
+        "evidence_sha256",
+        "fixed_lag_det_sha256"
+      ],
+      "properties": {
+        "source_commit": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{7,40}$"
+        },
+        "evidence_sha256": {
+          "oneOf": [
+            {
+              "$ref": "#/$defs/sha256_hex"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "fixed_lag_det_sha256": {
+          "oneOf": [
+            {
+              "type": "string",
+              "pattern": "^[0-9a-f]{16,64}$"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      }
+    }
+  }
+}
