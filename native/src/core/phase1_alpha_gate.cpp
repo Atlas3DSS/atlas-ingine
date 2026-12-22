@@ -26,7 +26,8 @@ bool is_lower_hex(std::string_view s, std::size_t min_len, std::size_t max_len) 
 bool is_valid_stage(std::string_view s) noexcept {
   return s == "a0_bottom_prefill" || s == "a1_middle_loop" || s == "a2_top_head" ||
          s == "a4_e2e_multilayer_decode" || s == "a5_graphed_full_model_decode" ||
-         s == "a6_real_qwen35_backend_e2e" || s == "a7_serve_cli_cross_scale_e2e";
+         s == "a6_real_qwen35_backend_e2e" || s == "a7_serve_cli_cross_scale_e2e" ||
+         s == "a8_joint_3bpw_kvarn_kv_e2e";
 }
 
 bool is_valid_primitive(std::string_view s) noexcept {
@@ -37,7 +38,7 @@ bool is_valid_primitive(std::string_view s) noexcept {
          s == "a3_wht64_8gon_ptq" || s == "a3_telescoping_spec_collar" ||
          s == "a3_zerosum_middle_collar" || s == "a4_multilayer_decode_poc" ||
          s == "a5_cuda_graph_multilayer_decode" || s == "a6_qwen35_4b_live_e2e" ||
-         s == "a7_qwen35_serve_cross_scale";
+         s == "a7_qwen35_serve_cross_scale" || s == "a8_qwen35_4b_joint_3bpw_kvarn";
 }
 
 bool is_valid_direction(std::string_view s) noexcept {

@@ -28,6 +28,7 @@ endif()
 if(INGINE_BACKEND STREQUAL "CUDA")
   add_library(ingine_qwen38_cuda STATIC
     qwen38_cuda_ops.cu
+    qwen38_kvarn_kv.cu
     qwen38_elastic_ops.cu
     qwen38_tc_sm120.cu
     qwen38_dense_gpu.cu

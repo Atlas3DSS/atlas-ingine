@@ -3,6 +3,7 @@
 #include "backends/qwen38/qwen38_cpu_ops.h"
 #include "backends/qwen38/qwen38_cuda_ops.h"
 #include "backends/qwen38/qwen38_elastic_ops.h"
+#include "backends/qwen38/qwen38_kvarn_kv.h"
 #include "backends/qwen38/qwen38_parked_cache.h"
 #include "backends/qwen38/qwen38_tc_sm120.h"
 #include "core/device.h"
@@ -449,6 +450,24 @@ struct Qwen38DenseSession::StateImpl {
   // Per-full-attention-layer QSA sidecar GPU state (empty when --qsa-sidecar is unset).
   std::vector<std::unique_ptr<ingine::QsaLayerStateGpu>> qsa_states;
 
+  // Phase 1 Alpha Stage a8 live GPU KVarN 3-bit full-attention KV buffers (empty / 0 B when disabled).
+  struct KVarNLayerState {
+    DevBuf<std::uint32_t> k_packed;
+    DevBuf<std::uint32_t> v_packed;
+    DevBuf<__half> k_tok_scale;
+    DevBuf<__half> v_tok_scale;
+    DevBuf<__half> k_ch_mean;
+    DevBuf<__half> k_ch_std;
+    DevBuf<__half> v_ch_mean;
+    DevBuf<__half> v_ch_std;
+  };
+  int kv_capacity_tokens = 0;
+  std::vector<KVarNLayerState> kvarn_layers;
+  int kvarn_mid_start = 0;
+  int kvarn_mid_end = 0;
+  bool kvarn_stats_fitted = false;
+  bool kvarn_poisoned_bf16_middle = false;
+
   // Compact on-device GDN/QSA verification snapshot for zero-copy KV rollback on n-gram draft verify.
   struct VerifySnap {
     bool valid = false;
@@ -783,6 +802,155 @@ struct Qwen38DenseBackend::Impl {
   int p1_wht_cached_m = 0;
   int p1_wht_cached_k = 0;
 
+  // Phase 1 Alpha Stage a8 live GPU KVarN 3-bit full-attention KV state (default OFF -> 0 B).
+  ingine::phase1::KVarN3BitKvPolicy p1_kvarn_policy{};
+  Qwen38Phase1AlphaKVarNStats p1_kvarn_stats{};
+  DevBuf<Qwen38KVarNLayerView> decode_kvarn_views_dev;
+
+  std::uint64_t ensure_session_kvarn_buffers(Qwen38DenseSession::StateImpl& st) {
+    const auto& c = manifest.config;
+    const int n_full = c.num_full_layers;
+    const int max_t = (st.kv_capacity_tokens > 0) ? st.kv_capacity_tokens : opts.max_ctx;
+    const int words_per_head = qwen38_kvarn_words_per_head(c.head_dim);
+    const std::size_t pack_words =
+        static_cast<std::size_t>(max_t) * static_cast<std::size_t>(c.num_key_value_heads * words_per_head);
+    const std::size_t scale_elems =
+        static_cast<std::size_t>(max_t) * static_cast<std::size_t>(c.num_key_value_heads);
+    const std::size_t ch_elems =
+        static_cast<std::size_t>(c.num_key_value_heads) * static_cast<std::size_t>(c.head_dim);
+
+    if (static_cast<int>(st.kvarn_layers.size()) != n_full) {
+      st.kvarn_layers.clear();
+      st.kvarn_layers.resize(static_cast<std::size_t>(n_full));
+    }
+    std::uint64_t total_bytes = 0;
+    for (int fi = 0; fi < n_full; ++fi) {
+      auto& kl = st.kvarn_layers[static_cast<std::size_t>(fi)];
+      if (kl.k_packed.count < pack_words) kl.k_packed.allocate(pack_words);
+      if (kl.v_packed.count < pack_words) kl.v_packed.allocate(pack_words);
+      if (kl.k_tok_scale.count < scale_elems) kl.k_tok_scale.allocate(scale_elems);
+      if (kl.v_tok_scale.count < scale_elems) kl.v_tok_scale.allocate(scale_elems);
+      if (kl.k_ch_mean.count < ch_elems) kl.k_ch_mean.allocate(ch_elems);
+      if (kl.k_ch_std.count < ch_elems) kl.k_ch_std.allocate(ch_elems);
+      if (kl.v_ch_mean.count < ch_elems) kl.v_ch_mean.allocate(ch_elems);
+      if (kl.v_ch_std.count < ch_elems) kl.v_ch_std.allocate(ch_elems);
+      total_bytes += (kl.k_packed.count + kl.v_packed.count) * sizeof(std::uint32_t) +
+                     (kl.k_tok_scale.count + kl.v_tok_scale.count + kl.k_ch_mean.count + kl.k_ch_std.count +
+                      kl.v_ch_mean.count + kl.v_ch_std.count) *
+                         sizeof(__half);
+    }
+    return total_bytes;
+  }
+
+  void free_session_kvarn_buffers(Qwen38DenseSession::StateImpl& st) noexcept {
+    st.kvarn_layers.clear();
+    st.kvarn_mid_start = 0;
+    st.kvarn_mid_end = 0;
+    st.kvarn_stats_fitted = false;
+    st.kvarn_poisoned_bf16_middle = false;
+  }
+
+  Qwen38KVarNLayerView make_kvarn_layer_view(const Qwen38DenseSession::StateImpl& st,
+                                             std::size_t full_idx) const noexcept {
+    Qwen38KVarNLayerView v{};
+    if (!p1_kvarn_policy.enabled || full_idx >= st.kvarn_layers.size() || st.kvarn_mid_end <= st.kvarn_mid_start) {
+      return v;
+    }
+    const auto& kl = st.kvarn_layers[full_idx];
+    v.k_packed = kl.k_packed.ptr;
+    v.v_packed = kl.v_packed.ptr;
+    v.k_tok_scale = kl.k_tok_scale.ptr;
+    v.v_tok_scale = kl.v_tok_scale.ptr;
+    v.k_ch_mean = kl.k_ch_mean.ptr;
+    v.k_ch_std = kl.k_ch_std.ptr;
+    v.v_ch_mean = kl.v_ch_mean.ptr;
+    v.v_ch_std = kl.v_ch_std.ptr;
+    v.mid_start = st.kvarn_mid_start;
+    v.mid_end = st.kvarn_mid_end;
+    return v;
+  }
+
+  void update_kvarn_active_telemetry(const Qwen38DenseSession::StateImpl& st, int cur_len, double pack_ms) noexcept {
+    const auto& c = manifest.config;
+    const int mid_n = std::max(0, st.kvarn_mid_end - st.kvarn_mid_start);
+    const int kept_bf16_n = std::max(0, cur_len - mid_n);
+    const std::uint64_t n_full = static_cast<std::uint64_t>(c.num_full_layers);
+    const std::uint64_t bf16_per_tok_layer =
+        2ull * static_cast<std::uint64_t>(c.num_key_value_heads * c.head_dim) * sizeof(__nv_bfloat16);
+    const std::uint64_t kvarn_per_tok_layer =
+        static_cast<std::uint64_t>(qwen38_kvarn_packed_bytes_per_token(c.num_key_value_heads, c.head_dim));
+    const std::uint64_t ch_stats_layer =
+        (mid_n > 0) ? static_cast<std::uint64_t>(qwen38_kvarn_ch_stats_bytes_per_layer(c.num_key_value_heads, c.head_dim))
+                    : 0ull;
+
+    const std::uint64_t active_bf16 = static_cast<std::uint64_t>(cur_len) * bf16_per_tok_layer * n_full;
+    const std::uint64_t active_kvarn =
+        (static_cast<std::uint64_t>(kept_bf16_n) * bf16_per_tok_layer +
+         static_cast<std::uint64_t>(mid_n) * kvarn_per_tok_layer + ch_stats_layer) *
+        n_full;
+
+    p1_kvarn_stats.last_seq_len = cur_len;
+    p1_kvarn_stats.last_mid_start = st.kvarn_mid_start;
+    p1_kvarn_stats.last_mid_end = st.kvarn_mid_end;
+    if (pack_ms >= 0.0) p1_kvarn_stats.last_pack_ms = pack_ms;
+    p1_kvarn_stats.active_bf16_kv_bytes = active_bf16;
+    p1_kvarn_stats.active_kvarn_kv_bytes = active_kvarn;
+    p1_kvarn_stats.active_kv_compression_ratio =
+        (active_kvarn > 0) ? (static_cast<double>(active_bf16) / static_cast<double>(active_kvarn)) : 1.0;
+  }
+
+  void maybe_compact_kvarn_kv(Qwen38DenseSession& sess, int min_incremental_stride = 64) {
+    if (!p1_kvarn_policy.enabled || opts.kv_fp8) return;
+    auto& st = *sess.state_;
+    if (st.thermal_active) return;
+    const int cur_len = static_cast<int>(st.index.committed_tokens().size());
+    const int sink = p1_kvarn_policy.attn_sink_tokens;
+    const int recent = p1_kvarn_policy.recent_fp16_tokens;
+    const int target_mid_end = cur_len - recent;
+    if (target_mid_end <= sink) {
+      update_kvarn_active_telemetry(st, cur_len, -1.0);
+      return;
+    }
+    const bool initial_pack = (!st.kvarn_stats_fitted || st.kvarn_mid_end <= sink);
+    if (!initial_pack && (target_mid_end - st.kvarn_mid_end) < min_incremental_stride) {
+      update_kvarn_active_telemetry(st, cur_len, -1.0);
+      return;
+    }
+    if (st.kvarn_layers.size() != st.k_caches.size()) {
+      p1_kvarn_stats.packed_arena_bytes = ensure_session_kvarn_buffers(st);
+    }
+
+    const auto& c = manifest.config;
+    const auto t0 = std::chrono::steady_clock::now();
+    const int pack_start = initial_pack ? sink : st.kvarn_mid_end;
+    const int pack_end = target_mid_end;
+
+    for (std::size_t fi = 0; fi < st.kvarn_layers.size(); ++fi) {
+      auto& kl = st.kvarn_layers[fi];
+      if (initial_pack) {
+        qwen38_cuda_kvarn_compute_stats_bf16(st.k_caches[fi].ptr, sink, pack_end, c.num_key_value_heads, c.head_dim,
+                                             p1_kvarn_policy.var_eps, kl.k_ch_mean.ptr, kl.k_ch_std.ptr, ctx.stream);
+        qwen38_cuda_kvarn_compute_stats_bf16(st.v_caches[fi].ptr, sink, pack_end, c.num_key_value_heads, c.head_dim,
+                                             p1_kvarn_policy.var_eps, kl.v_ch_mean.ptr, kl.v_ch_std.ptr, ctx.stream);
+      }
+      qwen38_cuda_kvarn_pack_bf16_to_3bit(st.k_caches[fi].ptr, kl.k_ch_mean.ptr, kl.k_ch_std.ptr, pack_start, pack_end,
+                                          c.num_key_value_heads, c.head_dim, kl.k_packed.ptr, kl.k_tok_scale.ptr,
+                                          ctx.stream);
+      qwen38_cuda_kvarn_pack_bf16_to_3bit(st.v_caches[fi].ptr, kl.v_ch_mean.ptr, kl.v_ch_std.ptr, pack_start, pack_end,
+                                          c.num_key_value_heads, c.head_dim, kl.v_packed.ptr, kl.v_tok_scale.ptr,
+                                          ctx.stream);
+    }
+    if (!try_sync_compute_stream_noexcept()) {
+      throw std::runtime_error("maybe_compact_kvarn_kv stream sync failed");
+    }
+    st.kvarn_mid_start = sink;
+    st.kvarn_mid_end = pack_end;
+    st.kvarn_stats_fitted = true;
+    p1_kvarn_stats.pack_events += 1;
+    const double pack_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    update_kvarn_active_telemetry(st, cur_len, pack_ms);
+  }
+
   void clear_p1_3bpw_plans() noexcept {
     auto reset_p = [](DevProj& p) noexcept {
       p.p1_3bpw_active = false;
@@ -910,8 +1078,10 @@ struct Qwen38DenseBackend::Impl {
     const void* argmax_ids_p = nullptr;
     const void* p1_cb_h2_p = nullptr;
     const void* p1_x_wht_p = nullptr;
+    const void* p1_kvarn_views_p = nullptr;
     bool use_fast_attn = true;
     bool p1_3bpw_enabled = false;
+    bool p1_kvarn_enabled = false;
 #if __cplusplus >= 202002L
     bool operator==(const DecodeGraphPtrFingerprint&) const = default;
 #else
@@ -923,7 +1093,9 @@ struct Qwen38DenseBackend::Impl {
              act_quant_p == o.act_quant_p && tc_x_nvfp4_p == o.tc_x_nvfp4_p &&
              tc_x_nvfp4_sf_p == o.tc_x_nvfp4_sf_p && argmax_ids_p == o.argmax_ids_p &&
              p1_cb_h2_p == o.p1_cb_h2_p && p1_x_wht_p == o.p1_x_wht_p &&
-             use_fast_attn == o.use_fast_attn && p1_3bpw_enabled == o.p1_3bpw_enabled;
+             p1_kvarn_views_p == o.p1_kvarn_views_p &&
+             use_fast_attn == o.use_fast_attn && p1_3bpw_enabled == o.p1_3bpw_enabled &&
+             p1_kvarn_enabled == o.p1_kvarn_enabled;
     }
     bool operator!=(const DecodeGraphPtrFingerprint& o) const noexcept { return !(*this == o); }
 #endif
@@ -960,7 +1132,8 @@ struct Qwen38DenseBackend::Impl {
                     : static_cast<const void*>(decode_v_ptrs_dev.ptr),
         decode_split_scratch_dev.ptr, tc_x_e4m3.ptr, tc_x_f16.ptr, tc_inv_f32.ptr, tc_partial_f32.ptr,
         act_quant_scratch.ptr, tc_x_nvfp4.ptr, tc_x_nvfp4_sf.ptr, decode_argmax_ids_dev.ptr,
-        p1_cb_h2.ptr, p1_x_wht_f32.ptr, opts.use_fast_attn, p1_3bpw_stats.enabled};
+        p1_cb_h2.ptr, p1_x_wht_f32.ptr, decode_kvarn_views_dev.ptr, opts.use_fast_attn, p1_3bpw_stats.enabled,
+        p1_kvarn_policy.enabled};
   }
 
   // Bounded pinned host buffer reuse pool eliminating synchronous cudaMallocHost/cudaFreeHost kernel
@@ -1712,10 +1885,12 @@ struct Qwen38DenseBackend::Impl {
   std::string make_numeric_abi(bool tc_prefill_active, bool use_fast_attn,
                                std::optional<Qwen38ShifterMode> shifter_mode_override = std::nullopt,
                                std::optional<bool> shifter_mlp_only_override = std::nullopt,
-                               std::optional<Qwen38Phase1Alpha3BpwStats> p1_3bpw_override = std::nullopt) const {
+                               std::optional<Qwen38Phase1Alpha3BpwStats> p1_3bpw_override = std::nullopt,
+                               std::optional<ingine::phase1::KVarN3BitKvPolicy> p1_kvarn_override = std::nullopt) const {
     const Qwen38ShifterMode eff_shifter_mode = shifter_mode_override.value_or(shifter_stats.mode);
     const bool eff_shifter_mlp_only = shifter_mlp_only_override.value_or(shifter_stats.mlp_only);
     const Qwen38Phase1Alpha3BpwStats eff_p1 = p1_3bpw_override.value_or(p1_3bpw_stats);
+    const ingine::phase1::KVarN3BitKvPolicy eff_kvarn = p1_kvarn_override.value_or(p1_kvarn_policy);
     const auto& c = manifest.config;
     const std::string kv_tok = opts.kv_fp8 ? ";kv=fp8_e4m3" : ";kv=bf16";
     std::string abi;
@@ -1756,6 +1931,10 @@ struct Qwen38DenseBackend::Impl {
     if (eff_p1.enabled) {
       abi += std::string(";p1_3bpw=") + (eff_p1.use_weyl_a2_codebook ? "weyl_a2" : "8gon") +
              (eff_p1.use_wht64_ptq ? ":wht64" : ":raw") + (eff_p1.mlp_only ? ":mlp" : ":all");
+    }
+    if (eff_kvarn.enabled) {
+      abi += ";p1_kvarn3=s" + std::to_string(eff_kvarn.attn_sink_tokens) + ":r" +
+             std::to_string(eff_kvarn.recent_fp16_tokens);
     }
     return abi;
   }
@@ -2816,6 +2995,16 @@ struct Qwen38DenseBackend::Impl {
                   sess.state_->k_caches_fp8[full_idx].ptr, sess.state_->v_caches_fp8[full_idx].ptr, opts.max_ctx,
                   q_tmp.ptr, gate_tmp.ptr, attn_out.ptr, ctx.stream, attn_split_scratch.ptr, attn_split_scratch.count,
                   opts.use_fast_attn, -1, nullptr, nullptr, opts.use_attn_tc ? &attn_tc_ctx : nullptr);
+            } else if (p1_kvarn_policy.enabled &&
+                       sess.state_->kvarn_mid_end > sess.state_->kvarn_mid_start &&
+                       full_idx < sess.state_->kvarn_layers.size()) {
+              const Qwen38KVarNLayerView kv_view = make_kvarn_layer_view(*sess.state_, full_idx);
+              qwen38_cuda_full_attn_gated_f32_kvarn3(
+                  q_gate.ptr, k_raw.ptr, v_raw.ptr, l.q_norm, l.k_norm, c.rms_norm_eps, c.rope_theta, M, global_pos,
+                  c.num_attention_heads, c.num_key_value_heads, c.head_dim, c.rotary_dim,
+                  sess.state_->k_caches[full_idx].ptr, sess.state_->v_caches[full_idx].ptr, opts.max_ctx, kv_view,
+                  q_tmp.ptr, gate_tmp.ptr, attn_out.ptr, ctx.stream, attn_split_scratch.ptr, attn_split_scratch.count,
+                  -1);
             } else {
               qwen38_cuda_full_attn_gated_f32_kvbf16(
                   q_gate.ptr, k_raw.ptr, v_raw.ptr, l.q_norm, l.k_norm, c.rms_norm_eps, c.rope_theta, M, global_pos,
@@ -2966,6 +3155,9 @@ struct Qwen38DenseBackend::Impl {
       throw std::runtime_error("forward_range final sync failed");
     }
     prefill_guard.armed = false;
+    if (p1_kvarn_policy.enabled && !opts.kv_fp8 && !record_verify_step_snaps && capture_tip_logits) {
+      maybe_compact_kvarn_kv(sess);
+    }
     if (prefill_ms_out) {
       *prefill_ms_out += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     }
@@ -3325,6 +3517,9 @@ struct Qwen38DenseBackend::Impl {
     if (need_split > 0 && decode_split_scratch_dev.count < need_split) {
       decode_split_scratch_dev.allocate(need_split);
     }
+    if (p1_kvarn_policy.enabled && !opts.kv_fp8 && need_full_ptrs > 0 && decode_kvarn_views_dev.count < need_full_ptrs) {
+      decode_kvarn_views_dev.allocate(need_full_ptrs);
+    }
 
     auto h2d_throwing = [&](void* dst, const void* src, std::size_t nbytes, const char* what) {
       const cudaError_t err = cudaMemcpyAsync(dst, src, nbytes, cudaMemcpyHostToDevice, ctx.stream);
@@ -3461,10 +3656,16 @@ struct Qwen38DenseBackend::Impl {
     }
 
     const bool use_gpu_argmax = (!out_argmax_b.empty() && static_cast<int>(out_argmax_b.size()) == B);
+    if (p1_kvarn_policy.enabled && !opts.kv_fp8) {
+      for (int b = 0; b < B; ++b) {
+        maybe_compact_kvarn_kv(session_for_slot(slots[static_cast<std::size_t>(b)]));
+      }
+    }
     struct DecodeIoStage {
       std::vector<std::int32_t> tokens;
       std::vector<int> phys_pos;
       std::vector<std::int64_t> rope_pos;
+      std::vector<Qwen38KVarNLayerView> kvarn_views;
       std::vector<std::int32_t> argmax;
       std::vector<float> logits;
     };
@@ -3472,6 +3673,16 @@ struct Qwen38DenseBackend::Impl {
     io_stage->tokens.assign(tokens.begin(), tokens.end());
     io_stage->phys_pos.assign(phys_pos.begin(), phys_pos.end());
     io_stage->rope_pos.assign(rope_pos.begin(), rope_pos.end());
+    if (p1_kvarn_policy.enabled && !opts.kv_fp8 && need_full_ptrs > 0) {
+      io_stage->kvarn_views.resize(need_full_ptrs);
+      for (int b = 0; b < B; ++b) {
+        const auto& st = *session_for_slot(slots[static_cast<std::size_t>(b)]).state_;
+        for (int fi = 0; fi < num_full; ++fi) {
+          io_stage->kvarn_views[static_cast<std::size_t>(fi) * static_cast<std::size_t>(B) + b] =
+              make_kvarn_layer_view(st, static_cast<std::size_t>(fi));
+        }
+      }
+    }
     if (use_gpu_argmax) {
       io_stage->argmax.resize(static_cast<std::size_t>(B), -1);
     } else {
@@ -3492,6 +3703,10 @@ struct Qwen38DenseBackend::Impl {
                  "decode phys_pos");
     h2d_throwing(decode_rope_pos_dev.ptr, io_stage->rope_pos.data(),
                  static_cast<std::size_t>(B) * sizeof(std::int64_t), "decode rope_pos");
+    if (!io_stage->kvarn_views.empty()) {
+      h2d_throwing(decode_kvarn_views_dev.ptr, io_stage->kvarn_views.data(),
+                   io_stage->kvarn_views.size() * sizeof(Qwen38KVarNLayerView), "decode kvarn_views");
+    }
 
     auto launch_decode_body = [&]() {
       tc_x_cached_src = nullptr;
@@ -3619,6 +3834,15 @@ struct Qwen38DenseBackend::Impl {
                   decode_phys_pos_dev.ptr, decode_rope_pos_dev.ptr, c.num_attention_heads, c.num_key_value_heads,
                   c.head_dim, c.rotary_dim, decode_k_ptrs_fp8_dev.ptr + full_idx * static_cast<std::size_t>(B),
                   decode_v_ptrs_fp8_dev.ptr + full_idx * static_cast<std::size_t>(B), q_tmp.ptr, gate_tmp.ptr,
+                  decode_split_scratch_dev.ptr, decode_split_scratch_dev.count, attn_out.ptr, opts.use_fast_attn,
+                  ctx.stream);
+            } else if (p1_kvarn_policy.enabled) {
+              qwen38_cuda_full_attn_decode_batch_f32_kvarn3(
+                  q_gate.ptr, k_raw.ptr, v_raw.ptr, l.q_norm, l.k_norm, c.rms_norm_eps, c.rope_theta, B,
+                  decode_phys_pos_dev.ptr, decode_rope_pos_dev.ptr, c.num_attention_heads, c.num_key_value_heads,
+                  c.head_dim, c.rotary_dim, decode_k_ptrs_dev.ptr + full_idx * static_cast<std::size_t>(B),
+                  decode_v_ptrs_dev.ptr + full_idx * static_cast<std::size_t>(B),
+                  decode_kvarn_views_dev.ptr + full_idx * static_cast<std::size_t>(B), q_tmp.ptr, gate_tmp.ptr,
                   decode_split_scratch_dev.ptr, decode_split_scratch_dev.count, attn_out.ptr, opts.use_fast_attn,
                   ctx.stream);
             } else {
@@ -4319,6 +4543,10 @@ struct Qwen38DenseBackend::Impl {
     st.thermal_slot_logical_pos.clear();
     st.thermal_slot_rope_pos.clear();
     st.thermal_slot_token_ids.clear();
+    st.kvarn_mid_start = 0;
+    st.kvarn_mid_end = 0;
+    st.kvarn_stats_fitted = false;
+    st.kvarn_poisoned_bf16_middle = false;
     st.index.reset(entry.identity);
     st.index.append_committed(entry.tokens, entry.token_mask);
     st.tip_hidden_pos = -1;
@@ -5225,6 +5453,7 @@ Qwen38DenseSession::Qwen38DenseSession(Qwen38DenseBackend& owner, std::size_t ma
     state_->total_state_bytes += (conv_elems + rec_elems) * sizeof(float);
   }
   state_->kv_is_fp8 = owner_.impl_->opts.kv_fp8;
+  state_->kv_capacity_tokens = max_ctx;
   if (state_->kv_is_fp8) {
     state_->k_caches_fp8.resize(static_cast<std::size_t>(c.num_full_layers));
     state_->v_caches_fp8.resize(static_cast<std::size_t>(c.num_full_layers));
@@ -5251,6 +5480,9 @@ Qwen38DenseSession::Qwen38DenseSession(Qwen38DenseBackend& owner, std::size_t ma
       state_->total_state_bytes += st->device_bytes();
       state_->qsa_states.push_back(std::move(st));
     }
+  }
+  if (owner_.impl_->p1_kvarn_policy.enabled && !state_->kv_is_fp8) {
+    (void)owner_.impl_->ensure_session_kvarn_buffers(*state_);
   }
   reset();
 }
@@ -5310,6 +5542,10 @@ void Qwen38DenseSession::reset() {
   state_->thermal_slot_token_ids.clear();
   state_->verify_snap.valid = false;
   state_->verify_snap.token_count = 0;
+  state_->kvarn_mid_start = 0;
+  state_->kvarn_mid_end = 0;
+  state_->kvarn_stats_fitted = false;
+  state_->kvarn_poisoned_bf16_middle = false;
   state_->index.reset(owner_.state_identity());
   state_->config_generation = owner_.impl_->config_generation;
   state_->needs_reset = false;
@@ -5444,6 +5680,43 @@ void Qwen38DenseSession::truncate(std::size_t new_token_count) {
   if (!state_->qsa_states.empty() && qsa_ref && qsa_ref->size() == state_->qsa_states.size()) {
     for (std::size_t fi = 0; fi < state_->qsa_states.size(); ++fi) {
       state_->qsa_states[fi]->truncate(static_cast<int>(new_token_count), (*qsa_ref)[fi], owner_.impl_->ctx.stream);
+    }
+  }
+  if (state_->kvarn_mid_end > state_->kvarn_mid_start && !state_->kv_is_fp8) {
+    const int recent = owner_.impl_->p1_kvarn_policy.recent_fp16_tokens;
+    const int desired_mid_end = std::max(0, static_cast<int>(new_token_count) - recent);
+    const auto& cfg_t = owner_.impl_->manifest.config;
+    if (desired_mid_end <= state_->kvarn_mid_start) {
+      if (state_->kvarn_poisoned_bf16_middle) {
+        const int restore_end = std::min(static_cast<int>(new_token_count), state_->kvarn_mid_end);
+        for (std::size_t fi = 0; fi < state_->kvarn_layers.size(); ++fi) {
+          const auto& kl = state_->kvarn_layers[fi];
+          qwen38_cuda_kvarn_unpack_3bit_to_bf16(kl.k_packed.ptr, kl.k_tok_scale.ptr, kl.k_ch_mean.ptr, kl.k_ch_std.ptr,
+                                                state_->kvarn_mid_start, restore_end, cfg_t.num_key_value_heads,
+                                                cfg_t.head_dim, state_->k_caches[fi].ptr, owner_.impl_->ctx.stream);
+          qwen38_cuda_kvarn_unpack_3bit_to_bf16(kl.v_packed.ptr, kl.v_tok_scale.ptr, kl.v_ch_mean.ptr, kl.v_ch_std.ptr,
+                                                state_->kvarn_mid_start, restore_end, cfg_t.num_key_value_heads,
+                                                cfg_t.head_dim, state_->v_caches[fi].ptr, owner_.impl_->ctx.stream);
+        }
+      }
+      state_->kvarn_mid_start = 0;
+      state_->kvarn_mid_end = 0;
+      state_->kvarn_stats_fitted = false;
+      state_->kvarn_poisoned_bf16_middle = false;
+    } else if (desired_mid_end < state_->kvarn_mid_end) {
+      if (state_->kvarn_poisoned_bf16_middle) {
+        const int restore_end = std::min(static_cast<int>(new_token_count), state_->kvarn_mid_end);
+        for (std::size_t fi = 0; fi < state_->kvarn_layers.size(); ++fi) {
+          const auto& kl = state_->kvarn_layers[fi];
+          qwen38_cuda_kvarn_unpack_3bit_to_bf16(kl.k_packed.ptr, kl.k_tok_scale.ptr, kl.k_ch_mean.ptr, kl.k_ch_std.ptr,
+                                                desired_mid_end, restore_end, cfg_t.num_key_value_heads, cfg_t.head_dim,
+                                                state_->k_caches[fi].ptr, owner_.impl_->ctx.stream);
+          qwen38_cuda_kvarn_unpack_3bit_to_bf16(kl.v_packed.ptr, kl.v_tok_scale.ptr, kl.v_ch_mean.ptr, kl.v_ch_std.ptr,
+                                                desired_mid_end, restore_end, cfg_t.num_key_value_heads, cfg_t.head_dim,
+                                                state_->v_caches[fi].ptr, owner_.impl_->ctx.stream);
+        }
+      }
+      state_->kvarn_mid_end = desired_mid_end;
     }
   }
   if (!owner_.impl_->try_sync_compute_stream_noexcept()) {
@@ -7104,6 +7377,9 @@ Qwen38DenseBackend::Qwen38DenseBackend(const Qwen38DenseLoadOptions& options)
            total_s, impl_->backend_name, impl_->device_arch,
            double(load_stats_.weights_device_bytes) / double(1ull << 30),
            double(load_stats_.peak_vram_bytes) / double(1ull << 30), eff_logical_max_ctx, kv_mode_str);
+  if (options.phase1_kvarn_kv.enabled) {
+    (void)configure_phase1_kvarn_kv(options.phase1_kvarn_kv);
+  }
 }
 
 Qwen38DenseBackend::~Qwen38DenseBackend() = default;
@@ -11184,6 +11460,20 @@ void register_qwen38_cuda_backend() {
                 auto_narrow_mlp_only ? ":auto_H<2048" : "", st.quantized_projections, st.total_projections,
                 static_cast<double>(st.vram_bytes_saved) / 1e9, st.quant_ms, st.fused_gemv_max_m);
           }
+          if (options.phase1_kvarn_kv) {
+            ingine::phase1::KVarN3BitKvPolicy kv_pol{};
+            kv_pol.enabled = true;
+            kv_pol.attn_sink_tokens = options.phase1_kvarn_sink;
+            kv_pol.recent_fp16_tokens = options.phase1_kvarn_recent;
+            kv_pol.quant_bits = 3;
+            kv_pol.duoattention_head_pruning = false;
+            kv_pol.is_3to1_hybrid_arch = true;
+            const auto kst = backend->configure_phase1_kvarn_kv(kv_pol);
+            ingine::engine::server_log().info(
+                "qwen38-dense: Phase 1 Alpha KVarN 3-bit KV active (sink={}, recent={}, arena={:.2f} MiB, "
+                "duoattention_ban=enforced)",
+                kst.attn_sink_tokens, kst.recent_fp16_tokens, static_cast<double>(kst.packed_arena_bytes) / double(1ull << 20));
+          }
           return backend;
         },
     });
@@ -11834,6 +12124,110 @@ Qwen38Phase1Alpha3BpwStats Qwen38DenseBackend::configure_phase1_alpha_3bpw_mode(
     }
     throw;
   }
+}
+
+const Qwen38Phase1AlphaKVarNStats& Qwen38DenseBackend::phase1_kvarn_kv_stats() const noexcept {
+  return impl_->p1_kvarn_stats;
+}
+
+Qwen38Phase1AlphaKVarNStats Qwen38DenseBackend::configure_phase1_kvarn_kv(
+    const ingine::phase1::KVarN3BitKvPolicy& policy) {
+  const auto& c = impl_->manifest.config;
+  ingine::phase1::KVarN3BitKvPolicy eff = policy;
+  if (c.num_linear_layers > 0 && c.num_full_layers > 0) {
+    eff.is_3to1_hybrid_arch = true;
+  }
+  ingine::phase1::validate_kvarn_kv_policy(eff);
+  if (eff.enabled) {
+    if (impl_->opts.kv_fp8) {
+      throw std::invalid_argument(
+          "Qwen38DenseBackend::configure_phase1_kvarn_kv is incompatible with kv_fp8=true (requires BF16 KV cache)");
+    }
+    if (eff.quant_bits != 3) {
+      throw std::invalid_argument(
+          "Qwen38DenseBackend::configure_phase1_kvarn_kv GPU kernel requires quant_bits == 3");
+    }
+    if (c.head_dim <= 0 || (c.head_dim % 32) != 0) {
+      throw std::invalid_argument(
+          "Qwen38DenseBackend::configure_phase1_kvarn_kv requires head_dim % 32 == 0");
+    }
+  }
+
+  impl_->ctx.bind_to_current_thread();
+  if (!impl_->try_sync_compute_stream_noexcept()) {
+    throw std::runtime_error("configure_phase1_kvarn_kv stream sync failed");
+  }
+
+  const ingine::phase1::KVarN3BitKvPolicy off_pol{};
+  std::string next_abi = impl_->make_numeric_abi(load_stats_.tc_prefill_active, impl_->opts.use_fast_attn,
+                                                 std::nullopt, std::nullopt, std::nullopt, eff);
+  ++impl_->config_generation;
+  for (auto& bs : impl_->batch_slots) bs.reset_slot_meta();
+  if (impl_->default_session) impl_->default_session->state_->needs_reset = true;
+  for (auto& s : impl_->extra_slot_sessions) {
+    if (s) s->state_->needs_reset = true;
+  }
+  if (impl_->parked_cache) impl_->parked_cache->clear();
+  impl_->clear_decode_graphs();
+
+  if (!eff.enabled) {
+    impl_->p1_kvarn_policy = off_pol;
+    impl_->p1_kvarn_stats = Qwen38Phase1AlphaKVarNStats{};
+    impl_->decode_kvarn_views_dev.free();
+    if (impl_->default_session) impl_->free_session_kvarn_buffers(*impl_->default_session->state_);
+    for (auto& s : impl_->extra_slot_sessions) {
+      if (s) impl_->free_session_kvarn_buffers(*s->state_);
+    }
+    profile_.state_identity.numeric_abi = std::move(next_abi);
+    if (impl_->default_session) impl_->default_session->reset();
+    for (auto& s : impl_->extra_slot_sessions) {
+      if (s) s->reset();
+    }
+    return impl_->p1_kvarn_stats;
+  }
+
+  impl_->p1_kvarn_policy = eff;
+  std::uint64_t arena_bytes = 0;
+  if (impl_->default_session) {
+    arena_bytes = impl_->ensure_session_kvarn_buffers(*impl_->default_session->state_);
+  }
+  for (auto& s : impl_->extra_slot_sessions) {
+    if (s) (void)impl_->ensure_session_kvarn_buffers(*s->state_);
+  }
+  Qwen38Phase1AlphaKVarNStats st{};
+  st.enabled = true;
+  st.attn_sink_tokens = eff.attn_sink_tokens;
+  st.recent_fp16_tokens = eff.recent_fp16_tokens;
+  st.quant_bits = eff.quant_bits;
+  st.packed_arena_bytes = arena_bytes;
+  impl_->p1_kvarn_stats = st;
+  profile_.state_identity.numeric_abi = std::move(next_abi);
+  if (impl_->default_session) impl_->default_session->reset();
+  for (auto& s : impl_->extra_slot_sessions) {
+    if (s) s->reset();
+  }
+  return impl_->p1_kvarn_stats;
+}
+
+void Qwen38DenseBackend::poison_bf16_kvarn_middle_nan_for_audit(Qwen38DenseSession* session) {
+  Qwen38DenseSession* s = session ? session : impl_->default_session.get();
+  if (!s || !s->state_) throw std::logic_error("poison_bf16_kvarn_middle_nan_for_audit: no active session");
+  auto& st = *s->state_;
+  if (!impl_->p1_kvarn_policy.enabled || st.kvarn_mid_end <= st.kvarn_mid_start) {
+    throw std::logic_error("poison_bf16_kvarn_middle_nan_for_audit: KVarN middle range is not compacted");
+  }
+  impl_->ctx.bind_to_current_thread();
+  const auto& c = impl_->manifest.config;
+  for (std::size_t fi = 0; fi < st.k_caches.size(); ++fi) {
+    qwen38_cuda_kvarn_fill_bf16_range(st.k_caches[fi].ptr, st.kvarn_mid_start, st.kvarn_mid_end,
+                                      c.num_key_value_heads, c.head_dim, /*fill_nan=*/true, impl_->ctx.stream);
+    qwen38_cuda_kvarn_fill_bf16_range(st.v_caches[fi].ptr, st.kvarn_mid_start, st.kvarn_mid_end,
+                                      c.num_key_value_heads, c.head_dim, /*fill_nan=*/true, impl_->ctx.stream);
+  }
+  if (!impl_->try_sync_compute_stream_noexcept()) {
+    throw std::runtime_error("poison_bf16_kvarn_middle_nan_for_audit stream sync failed");
+  }
+  st.kvarn_poisoned_bf16_middle = true;
 }
 
 }  // namespace ingine::backends::qwen38

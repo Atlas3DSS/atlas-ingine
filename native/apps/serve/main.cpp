@@ -188,6 +188,9 @@ int main(int argc, char** argv) {
   bool phase1_3bpw_mlp_only = false;
   bool phase1_3bpw_no_wht64 = false;
   bool phase1_telescoping_collar = false;
+  bool phase1_kvarn_kv = false;
+  int phase1_kvarn_sink = 8;
+  int phase1_kvarn_recent = 64;
   double spec_threshold = 0.8, fake_delay = 0.02, loopcd_omega = -1.0;
   // sampling defaults; negative: from generation_config.json
   double temperature = -1, top_p = -1;
@@ -292,6 +295,15 @@ int main(int argc, char** argv) {
   ap.flag("--phase1-telescoping-collar",
           "Phase 1 Alpha W3.5-B {5,8,12} hybrid lossless TelescopingSeedSpreader speculative collar on qwen38-dense (default off, 0 MB draft VRAM)",
           &phase1_telescoping_collar);
+  ap.flag("--phase1-kvarn-kv",
+          "Phase 1 Alpha W3.5-A live GPU KVarN per-channel variance-norm 3-bit full-attention KV on qwen38-dense (default off = 0-ULP Toggle-OFF; Attn-Sink+Recent BF16)",
+          &phase1_kvarn_kv);
+  ap.option("--phase1-kvarn-sink", "",
+            "Phase 1 Alpha KVarN exact BF16 attention-sink prefix tokens (default 8; >= 0)",
+            &phase1_kvarn_sink);
+  ap.option("--phase1-kvarn-recent", "",
+            "Phase 1 Alpha KVarN exact BF16 recent window tokens (default 64; >= 0)",
+            &phase1_kvarn_recent);
   ap.option("--dflash2-dir", "", "native Apache-2.0 DFlash2DraftModel directory (config.json + model.safetensors; implies --spec)",
             &dflash2_dir);
   ap.option("--draft-thermal-budget", "",
@@ -977,13 +989,20 @@ int main(int argc, char** argv) {
       if (expert_swaps != 0 || enable_paged_experts) {
         throw std::invalid_argument("qwen38-dense has no MoE experts and does not support --expert-swaps/--enable-paged-experts");
       }
+      if (phase1_kvarn_kv && kv_fp8) {
+        throw std::invalid_argument(
+            "--phase1-kvarn-kv cannot be combined with --kv-fp8 (KVarN packs BF16 full-attention KV to 3-bit)");
+      }
+      if (phase1_kvarn_sink < 0 || phase1_kvarn_recent < 0) {
+        throw std::invalid_argument("--phase1-kvarn-sink and --phase1-kvarn-recent must be >= 0");
+      }
       if (!ap.given("--max-ctx")) max_ctx = 32768;
       if (!ap.given("--prefill-chunk")) prefill_chunk = 1024;
       // Phase 2 Qwen3.8 backend is text-only (ingine-serve defaults vision enabled for Inkling).
       no_vision = true;
-    } else if (phase1_3bpw_mode != "off" || phase1_telescoping_collar) {
+    } else if (phase1_3bpw_mode != "off" || phase1_telescoping_collar || phase1_kvarn_kv) {
       throw std::invalid_argument(
-          "--phase1-3bpw and --phase1-telescoping-collar are currently supported only on qwen38-dense (Qwen3.5)");
+          "--phase1-3bpw, --phase1-telescoping-collar, and --phase1-kvarn-kv are currently supported only on qwen38-dense (Qwen3.5)");
     }
     if (is_deepseek) {
       if (loop_passes_explicit) {
@@ -1432,6 +1451,9 @@ int main(int argc, char** argv) {
       options.phase1_3bpw_mlp_only = phase1_3bpw_mlp_only;
       options.phase1_3bpw_wht64 = !phase1_3bpw_no_wht64;
       options.phase1_telescoping_collar = phase1_telescoping_collar;
+      options.phase1_kvarn_kv = phase1_kvarn_kv;
+      options.phase1_kvarn_sink = phase1_kvarn_sink;
+      options.phase1_kvarn_recent = phase1_kvarn_recent;
       generator = ingine::model::make_generator(options);
 #if defined(__linux__) && defined(INGINE_BACKEND_CUDA) && INGINE_BACKEND_CUDA
       maybe_log_gpu_unlock_notice(log);
