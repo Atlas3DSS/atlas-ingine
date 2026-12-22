@@ -99,6 +99,7 @@ Json prepare_forwarded_body(const Json& incoming_body, const AutoScaleEndpoint& 
   out.erase("verified_ledger_context");
   out.erase("thermal_heatmap_context");
   out.erase("lace_steering");
+  out.erase("lfg_bestfit");
   if (!endpoint.model_override.empty()) {
     out["model"] = endpoint.model_override;
   }
