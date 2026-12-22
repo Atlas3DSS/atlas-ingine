@@ -81,7 +81,8 @@
         "a5_graphed_full_model_decode",
         "a6_real_qwen35_backend_e2e",
         "a7_serve_cli_cross_scale_e2e",
-        "a8_joint_3bpw_kvarn_kv_e2e"
+        "a8_joint_3bpw_kvarn_kv_e2e",
+        "a9_streaming_compact_vram_e2e"
       ]
     },
     "primitive_id": {
@@ -102,7 +103,8 @@
         "a5_cuda_graph_multilayer_decode",
         "a6_qwen35_4b_live_e2e",
         "a7_qwen35_serve_cross_scale",
-        "a8_qwen35_4b_joint_3bpw_kvarn"
+        "a8_qwen35_4b_joint_3bpw_kvarn",
+        "a9_qwen35_4b_streaming_3bpw_kvarn"
       ]
     },
     "gate_verdict": {

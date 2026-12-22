@@ -58,6 +58,7 @@ struct Qwen38Phase1Alpha3BpwOptions {
   bool use_wht64_ptq = true;         // PTQ-only orthonormal WHT64 rotation (strictly OFF on QAT/STE)
   bool mlp_only = false;             // false: all eligible layer projections (N>=64, K%64==0); true: MLP only
   int fused_gemv_max_m = 0;          // 0 => arch-optimal (SM120: 4, SM86/SM89: 8)
+  bool streaming_load = false;       // true (opt-in at load): stream-quant BF16 directly via ~45MiB stage -> ~5.2GiB peak VRAM cut
 };
 
 struct Qwen38Phase1Alpha3BpwStats {
@@ -65,6 +66,8 @@ struct Qwen38Phase1Alpha3BpwStats {
   bool use_weyl_a2_codebook = true;
   bool use_wht64_ptq = true;
   bool mlp_only = false;
+  bool streaming_loaded = false;
+  bool source_weights_released = false;
   int fused_gemv_max_m = 0;
   int quantized_projections = 0;
   int total_projections = 0;
@@ -147,6 +150,7 @@ struct Qwen38DenseLoadOptions {
   ingine::model::NgramDraftConfig ngram_draft;
   ingine::phase1::TelescopingSpecCollarConfig phase1_telescoping_collar{};
   ingine::phase1::KVarN3BitKvPolicy phase1_kvarn_kv{};
+  Qwen38Phase1Alpha3BpwOptions phase1_3bpw{};
 };
 
 struct Qwen38DenseLoadStats {
