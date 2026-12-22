@@ -9,6 +9,9 @@
 #include "core/hal.h"
 #include "engine/log.h"
 #include "ingine/elastic_kv_policy.h"
+#include "ingine/phase1_alpha_stage_a3.h"
+#include "ingine/weyl_a2_container.h"
+#include "kernels/dense/gemv_3bpw_lut.h"
 
 #include <cublasLt.h>
 #include <cuda_bf16.h>
@@ -227,6 +230,10 @@ struct DevProj {
   shq_cuda_plan* shq_plan = nullptr;
   bool shq_phased = false;
 #endif
+  bool p1_3bpw_active = false;
+  bool p1_wht64 = false;
+  const std::uint32_t* p1_wpack = nullptr;
+  const __half* p1_wscale = nullptr;
 };
 
 struct DevLayer {
@@ -766,6 +773,48 @@ struct Qwen38DenseBackend::Impl {
   std::size_t shq_ws_bytes = 0;
 #endif
 
+  // Phase 1 Alpha Stage a6 zero-spill 3.000 bpw LUT + PTQ WHT64 state (0 B when disabled).
+  Qwen38Phase1Alpha3BpwStats p1_3bpw_stats{};
+  DevBuf<__half2> p1_cb_h2;
+  DevBuf<std::uint32_t> p1_wpack_arena;
+  DevBuf<__half> p1_wscale_arena;
+  DevBuf<float> p1_x_wht_f32;
+  const float* p1_wht_cached_src = nullptr;
+  int p1_wht_cached_m = 0;
+  int p1_wht_cached_k = 0;
+
+  void clear_p1_3bpw_plans() noexcept {
+    auto reset_p = [](DevProj& p) noexcept {
+      p.p1_3bpw_active = false;
+      p.p1_wht64 = false;
+      p.p1_wpack = nullptr;
+      p.p1_wscale = nullptr;
+    };
+    for (auto& l : layers) {
+      reset_p(l.in_proj_qkv);
+      reset_p(l.in_proj_z);
+      reset_p(l.in_proj_a);
+      reset_p(l.in_proj_b);
+      reset_p(l.out_proj);
+      reset_p(l.q_proj);
+      reset_p(l.k_proj);
+      reset_p(l.v_proj);
+      reset_p(l.o_proj);
+      reset_p(l.gate_proj);
+      reset_p(l.up_proj);
+      reset_p(l.down_proj);
+    }
+    reset_p(lm_head);
+    p1_wpack_arena.free();
+    p1_wscale_arena.free();
+    p1_cb_h2.free();
+    p1_x_wht_f32.free();
+    p1_wht_cached_src = nullptr;
+    p1_wht_cached_m = 0;
+    p1_wht_cached_k = 0;
+    p1_3bpw_stats = Qwen38Phase1Alpha3BpwStats{};
+  }
+
   std::uint64_t scratch_bytes = 0;
   std::uint64_t max_state_bytes = 0;
   ingine::model::SessionLookupResult last_lookup;
@@ -859,7 +908,10 @@ struct Qwen38DenseBackend::Impl {
     const void* tc_x_nvfp4_p = nullptr;
     const void* tc_x_nvfp4_sf_p = nullptr;
     const void* argmax_ids_p = nullptr;
+    const void* p1_cb_h2_p = nullptr;
+    const void* p1_x_wht_p = nullptr;
     bool use_fast_attn = true;
+    bool p1_3bpw_enabled = false;
 #if __cplusplus >= 202002L
     bool operator==(const DecodeGraphPtrFingerprint&) const = default;
 #else
@@ -870,7 +922,8 @@ struct Qwen38DenseBackend::Impl {
              tc_x_f16_p == o.tc_x_f16_p && tc_inv_p == o.tc_inv_p && tc_partial_p == o.tc_partial_p &&
              act_quant_p == o.act_quant_p && tc_x_nvfp4_p == o.tc_x_nvfp4_p &&
              tc_x_nvfp4_sf_p == o.tc_x_nvfp4_sf_p && argmax_ids_p == o.argmax_ids_p &&
-             use_fast_attn == o.use_fast_attn;
+             p1_cb_h2_p == o.p1_cb_h2_p && p1_x_wht_p == o.p1_x_wht_p &&
+             use_fast_attn == o.use_fast_attn && p1_3bpw_enabled == o.p1_3bpw_enabled;
     }
     bool operator!=(const DecodeGraphPtrFingerprint& o) const noexcept { return !(*this == o); }
 #endif
@@ -906,7 +959,8 @@ struct Qwen38DenseBackend::Impl {
         opts.kv_fp8 ? static_cast<const void*>(decode_v_ptrs_fp8_dev.ptr)
                     : static_cast<const void*>(decode_v_ptrs_dev.ptr),
         decode_split_scratch_dev.ptr, tc_x_e4m3.ptr, tc_x_f16.ptr, tc_inv_f32.ptr, tc_partial_f32.ptr,
-        act_quant_scratch.ptr, tc_x_nvfp4.ptr, tc_x_nvfp4_sf.ptr, decode_argmax_ids_dev.ptr, opts.use_fast_attn};
+        act_quant_scratch.ptr, tc_x_nvfp4.ptr, tc_x_nvfp4_sf.ptr, decode_argmax_ids_dev.ptr,
+        p1_cb_h2.ptr, p1_x_wht_f32.ptr, opts.use_fast_attn, p1_3bpw_stats.enabled};
   }
 
   // Bounded pinned host buffer reuse pool eliminating synchronous cudaMallocHost/cudaFreeHost kernel
@@ -1657,9 +1711,11 @@ struct Qwen38DenseBackend::Impl {
 
   std::string make_numeric_abi(bool tc_prefill_active, bool use_fast_attn,
                                std::optional<Qwen38ShifterMode> shifter_mode_override = std::nullopt,
-                               std::optional<bool> shifter_mlp_only_override = std::nullopt) const {
+                               std::optional<bool> shifter_mlp_only_override = std::nullopt,
+                               std::optional<Qwen38Phase1Alpha3BpwStats> p1_3bpw_override = std::nullopt) const {
     const Qwen38ShifterMode eff_shifter_mode = shifter_mode_override.value_or(shifter_stats.mode);
     const bool eff_shifter_mlp_only = shifter_mlp_only_override.value_or(shifter_stats.mlp_only);
+    const Qwen38Phase1Alpha3BpwStats eff_p1 = p1_3bpw_override.value_or(p1_3bpw_stats);
     const auto& c = manifest.config;
     const std::string kv_tok = opts.kv_fp8 ? ";kv=fp8_e4m3" : ";kv=bf16";
     std::string abi;
@@ -1696,6 +1752,10 @@ struct Qwen38DenseBackend::Impl {
     }
     if (eff_shifter_mode != Qwen38ShifterMode::Off) {
       abi += std::string(";shifter=") + to_string(eff_shifter_mode) + (eff_shifter_mlp_only ? ":mlp" : ":all");
+    }
+    if (eff_p1.enabled) {
+      abi += std::string(";p1_3bpw=") + (eff_p1.use_weyl_a2_codebook ? "weyl_a2" : "8gon") +
+             (eff_p1.use_wht64_ptq ? ":wht64" : ":raw") + (eff_p1.mlp_only ? ":mlp" : ":all");
     }
     return abi;
   }
@@ -1761,7 +1821,10 @@ struct Qwen38DenseBackend::Impl {
     const std::uint64_t gdn_wy_bytes = gdn_wy_ctx.device_bytes();
     const std::uint64_t attn_tc_bytes = attn_tc_ctx.device_bytes();
     const std::uint64_t shifter_bytes = shifter_stats.resident_bytes + shifter_stats.workspace_bytes;
-    return embed_bytes + thermal_bytes + decode_bytes + cublas_bytes + gdn_wy_bytes + attn_tc_bytes + shifter_bytes;
+    const std::uint64_t p1_3bpw_bytes =
+        p1_3bpw_stats.resident_3bpw_bytes + static_cast<std::uint64_t>(p1_x_wht_f32.count) * sizeof(float);
+    return embed_bytes + thermal_bytes + decode_bytes + cublas_bytes + gdn_wy_bytes + attn_tc_bytes + shifter_bytes +
+           p1_3bpw_bytes;
   }
 
   explicit Impl(int dev_id) : ctx(dev_id) {
@@ -1813,6 +1876,7 @@ struct Qwen38DenseBackend::Impl {
     cold_payload_tier.reset();
     cold_vram_pool.reset();
     clear_shifter_plans();
+    clear_p1_3bpw_plans();
     for (auto& [k, p] : lt_plans) {
       if (p.c) cublasLtMatrixLayoutDestroy(p.c);
       if (p.b) cublasLtMatrixLayoutDestroy(p.b);
@@ -2211,6 +2275,7 @@ struct Qwen38DenseBackend::Impl {
 #if defined(INGINE_HAS_SHIFTER_QUANT)
         && pa.shq_plan == nullptr && pb.shq_plan == nullptr
 #endif
+        && !pa.p1_3bpw_active && !pb.p1_3bpw_active
     ) {
       tc_x_cached_src = nullptr;
       tc_x_fp8_cached_src = nullptr;
@@ -2249,6 +2314,7 @@ struct Qwen38DenseBackend::Impl {
       tc_x_fp8_cached_src = nullptr;
       tc_x_nvfp4_cached_src = nullptr;
       tc_sm120_x_cached_src = nullptr;
+      p1_wht_cached_src = nullptr;
     }
 #if defined(INGINE_HAS_SHIFTER_QUANT)
     if (p.shq_plan != nullptr) {
@@ -2268,6 +2334,85 @@ struct Qwen38DenseBackend::Impl {
       return;
     }
 #endif
+    if (p.p1_3bpw_active) {
+      tc_x_fp8_cached_src = nullptr;
+      tc_x_nvfp4_cached_src = nullptr;
+      tc_sm120_x_cached_src = nullptr;
+      const float* x_use = x;
+      if (p.p1_wht64) {
+        const std::size_t x_elems = static_cast<std::size_t>(m) * static_cast<std::size_t>(p.in_features);
+        if (p1_x_wht_f32.count < x_elems) {
+          p1_x_wht_f32.allocate(x_elems);
+          p1_wht_cached_src = nullptr;
+        }
+        const bool hit_wht = reuse_cached_x_bf16 && (p1_wht_cached_src == x) && (p1_wht_cached_m == m) &&
+                             (p1_wht_cached_k == p.in_features);
+        if (!hit_wht) {
+          const cudaError_t we = ingine::kernels::dense::launch_wht64_f32(
+              x, p1_x_wht_f32.ptr, m, p.in_features, true, ctx.stream);
+          if (we != cudaSuccess) {
+            throw std::runtime_error(std::string("Qwen38DenseBackend: launch_wht64_f32 failed: ") +
+                                     cudaGetErrorString(we));
+          }
+          p1_wht_cached_src = x;
+          p1_wht_cached_m = m;
+          p1_wht_cached_k = p.in_features;
+        }
+        x_use = p1_x_wht_f32.ptr;
+      }
+      const int gemv_cap = std::clamp(p1_3bpw_stats.fused_gemv_max_m, 1, 8);
+      if (m <= gemv_cap) {
+        tc_x_cached_src = nullptr;
+        const cudaError_t ge = ingine::kernels::dense::launch_gemv_3bpw_f32(
+            x_use, p.p1_wpack, p.p1_wscale, p1_cb_h2.ptr, out, m, p.out_features, p.in_features, ctx.stream);
+        if (ge != cudaSuccess) {
+          throw std::runtime_error(std::string("Qwen38DenseBackend: launch_gemv_3bpw_f32 failed: ") +
+                                   cudaGetErrorString(ge));
+        }
+        return;
+      }
+      if (cublas_bf16_supported) {
+        const std::size_t x_elems = static_cast<std::size_t>(m) * static_cast<std::size_t>(p.in_features);
+        if (tc_x_bf16.count < x_elems) {
+          tc_x_bf16.allocate(x_elems);
+          tc_x_cached_src = nullptr;
+        }
+        const bool hit_x_bf16 = reuse_cached_x_bf16 && (tc_x_cached_src == x_use) && (tc_x_cached_m == m) &&
+                                (tc_x_cached_k == p.in_features) && (tc_x_cached_scale == 0.0f);
+        if (!hit_x_bf16) {
+          qwen38_cuda_f32_to_bf16(x_use, tc_x_bf16.ptr, x_elems, ctx.stream);
+          tc_x_cached_src = x_use;
+          tc_x_cached_m = m;
+          tc_x_cached_k = p.in_features;
+          tc_x_cached_scale = 0.0f;
+        }
+        const std::size_t w_elems =
+            static_cast<std::size_t>(p.out_features) * static_cast<std::size_t>(p.in_features);
+        if (tc_w_bf16.count < w_elems) tc_w_bf16.allocate(w_elems);
+        const cudaError_t de = ingine::kernels::dense::launch_dequant_3bpw_half2_to_bf16(
+            p.p1_wpack, p.p1_wscale, p1_cb_h2.ptr, tc_w_bf16.ptr, p.out_features, p.in_features, ctx.stream);
+        if (de != cudaSuccess) {
+          throw std::runtime_error(std::string("Qwen38DenseBackend: launch_dequant_3bpw_half2_to_bf16 failed: ") +
+                                   cudaGetErrorString(de));
+        }
+        run_cublas_lt_bf16_to_f32(tc_w_bf16.ptr, tc_x_bf16.ptr, out, m, p.out_features, p.in_features, 1.0f);
+        return;
+      }
+      tc_x_cached_src = nullptr;
+      for (int r0 = 0; r0 < m; r0 += 8) {
+        const int chunk = std::min(8, m - r0);
+        const cudaError_t ge = ingine::kernels::dense::launch_gemv_3bpw_f32(
+            x_use + static_cast<std::size_t>(r0) * static_cast<std::size_t>(p.in_features),
+            p.p1_wpack, p.p1_wscale, p1_cb_h2.ptr,
+            out + static_cast<std::size_t>(r0) * static_cast<std::size_t>(p.out_features),
+            chunk, p.out_features, p.in_features, ctx.stream);
+        if (ge != cudaSuccess) {
+          throw std::runtime_error(std::string("Qwen38DenseBackend: launch_gemv_3bpw_f32 chunk failed: ") +
+                                   cudaGetErrorString(ge));
+        }
+      }
+      return;
+    }
     if (p.nvfp4_cublas_tc && p.nvfp4_desc != nullptr && p.input_scale > 0.0f) {
       const std::size_t x_fp4_bytes =
           static_cast<std::size_t>(m) * static_cast<std::size_t>(p.in_features >> 1);
@@ -2708,6 +2853,7 @@ struct Qwen38DenseBackend::Impl {
 #if defined(INGINE_HAS_SHIFTER_QUANT)
             && l.down_proj.shq_plan == nullptr
 #endif
+            && !l.down_proj.p1_3bpw_active
         ) {
           qwen38_cuda_swiglu_mul_to_nvfp4_swizzled(mlp_gate.ptr, mlp_up.ptr, tc_x_nvfp4.ptr, tc_x_nvfp4_sf.ptr, M, I,
                                                    l.down_proj.input_scale, ctx.stream);
@@ -2727,6 +2873,7 @@ struct Qwen38DenseBackend::Impl {
 #if defined(INGINE_HAS_SHIFTER_QUANT)
             && (l.down_proj.shq_plan == nullptr)
 #endif
+            && !l.down_proj.p1_3bpw_active
             ;
         if (fuse_down_bf16) {
           const std::size_t n_mi = static_cast<std::size_t>(M) * static_cast<std::size_t>(I);
@@ -2937,6 +3084,7 @@ struct Qwen38DenseBackend::Impl {
 #if defined(INGINE_HAS_SHIFTER_QUANT)
           && l.down_proj.shq_plan == nullptr
 #endif
+          && !l.down_proj.p1_3bpw_active
       ) {
         qwen38_cuda_swiglu_mul_to_nvfp4_swizzled(mlp_gate.ptr, mlp_up.ptr, tc_x_nvfp4.ptr, tc_x_nvfp4_sf.ptr, M, I,
                                                  l.down_proj.input_scale, ctx.stream);
@@ -2956,6 +3104,7 @@ struct Qwen38DenseBackend::Impl {
 #if defined(INGINE_HAS_SHIFTER_QUANT)
           && (l.down_proj.shq_plan == nullptr)
 #endif
+          && !l.down_proj.p1_3bpw_active
           ;
       if (fuse_down_bf16) {
         const std::size_t n_mi = static_cast<std::size_t>(M) * static_cast<std::size_t>(I);
@@ -3494,6 +3643,7 @@ struct Qwen38DenseBackend::Impl {
 #if defined(INGINE_HAS_SHIFTER_QUANT)
             && l.down_proj.shq_plan == nullptr
 #endif
+            && !l.down_proj.p1_3bpw_active
         ) {
           qwen38_cuda_swiglu_mul_to_nvfp4_swizzled(mlp_gate.ptr, mlp_up.ptr, tc_x_nvfp4.ptr, tc_x_nvfp4_sf.ptr, B, I,
                                                    l.down_proj.input_scale, ctx.stream);
@@ -8178,13 +8328,28 @@ ingine::model::GenerateStats Qwen38DenseBackend::generate_request_on_session(
     nd_cfg.policy = ingine::model::NgramDraftPolicy::Auto;
   }
   const bool masker_blocks_ngram = (sampling.logit_masker != nullptr) && !sampling.logit_masker->allows_ngram_draft();
-  const bool use_ngram_draft = nd_cfg.enabled() && !sampling.disable_ngram_draft && !masker_blocks_ngram &&
-                               !on_step_logits &&
+  const bool greedy_sampling = (sampling.temperature <= 0.0f || sampling.top_k == 1);
+  const bool use_telescoping_collar =
+      impl_->opts.phase1_telescoping_collar.enabled && !sampling.disable_ngram_draft && !masker_blocks_ngram &&
+      !on_step_logits && greedy_sampling && !(sampling.logprobs && sampling.on_logprob) && sampling.forced.empty() &&
+      impl_->opts.prefill_chunk >= 13;
+  const bool use_ngram_draft = !use_telescoping_collar && nd_cfg.enabled() && !sampling.disable_ngram_draft &&
+                               !masker_blocks_ngram && !on_step_logits &&
                                impl_->opts.prefill_chunk >= (1 + ingine::model::kNgramDraftMaxGamma);
   ingine::model::SuffixNgramDrafter drafter(use_ngram_draft ? nd_cfg : ingine::model::NgramDraftConfig{},
                                             eff_corpus_ring, eff_tok_sha, sampling.dual_polarity_state_hash);
   if (use_ngram_draft && pack_ring && eff_corpus_ring.get() != pack_ring.get()) {
     drafter.set_pack_corpus(pack_ring, pack_tok_sha);
+  }
+  ingine::phase1::TelescopingSpecCollarConfig tcollar_cfg = impl_->opts.phase1_telescoping_collar;
+  if (use_telescoping_collar && manifest().config.num_linear_layers > 0 && manifest().config.num_full_layers > 0) {
+    tcollar_cfg.is_3to1_hybrid_arch = true;
+  }
+  ingine::phase1::TelescopingSeedSpreaderSpecCollar tcollar(
+      use_telescoping_collar ? tcollar_cfg : ingine::phase1::TelescopingSpecCollarConfig{});
+  std::vector<std::int32_t> collar_history;
+  if (use_telescoping_collar) {
+    collar_history.assign(req.prompt.ids.begin(), req.prompt.ids.end());
   }
   bool has_t1_baseline = false;
   if (use_ngram_draft) {
@@ -8354,7 +8519,9 @@ ingine::model::GenerateStats Qwen38DenseBackend::generate_request_on_session(
     vr_guard.armed = false;
   };
 
-  std::array<std::int32_t, ingine::model::kNgramDraftMaxGamma> draft_buf{};
+  constexpr int kMaxSpecDraftGamma = 12;
+  std::array<std::int32_t, kMaxSpecDraftGamma> draft_buf{};
+  ingine::phase1::TelescopingDraftProposal tcollar_prop{};
   std::vector<std::int32_t> verify_in;
   std::vector<std::uint8_t> verify_mask;
   std::vector<int> verify_caps;
@@ -8375,15 +8542,26 @@ ingine::model::GenerateStats Qwen38DenseBackend::generate_request_on_session(
       const bool stopped = stop_tracker.should_stop(anchor_tok, stop_ids) || check_loop(anchor_tok);
       if (step >= eff_max_new || stopped || !cont) break;
       if (use_ngram_draft) drafter.append(anchor_tok);
+      if (use_telescoping_collar) collar_history.push_back(anchor_tok);
       have_anchor = true;
     }
 
     const int remaining = eff_max_new - step;
     const int ctx_room = impl_->opts.max_ctx - static_cast<int>(sess.committed_tokens().size());
     int k = 0;
-    if (use_ngram_draft && remaining >= 2 && ctx_room >= 2) {
+    if (use_telescoping_collar && remaining >= 2 && ctx_room >= 2) {
+      const int max_k = std::min({remaining - 1, ctx_room - 1, kMaxSpecDraftGamma});
+      tcollar_prop = tcollar.propose(collar_history);
+      if (static_cast<int>(tcollar_prop.draft_tokens.size()) > max_k) {
+        tcollar_prop.draft_tokens.resize(static_cast<std::size_t>(max_k));
+        tcollar_prop.rung_k = max_k;
+      }
+      k = static_cast<int>(tcollar_prop.draft_tokens.size());
+      for (int j = 0; j < k; ++j) draft_buf[static_cast<std::size_t>(j)] = tcollar_prop.draft_tokens[static_cast<std::size_t>(j)];
+    } else if (use_ngram_draft && remaining >= 2 && ctx_room >= 2) {
       const int max_k = std::min({remaining - 1, ctx_room - 1, ingine::model::kNgramDraftMaxGamma});
-      k = drafter.propose(max_k, draft_buf, /*active_concurrency=*/1);
+      k = drafter.propose(max_k, std::span<std::int32_t>(draft_buf.data(), ingine::model::kNgramDraftMaxGamma),
+                          /*active_concurrency=*/1);
     }
 
     if (k <= 0) {
@@ -8419,7 +8597,8 @@ ingine::model::GenerateStats Qwen38DenseBackend::generate_request_on_session(
       auto& vs = st.verify_snap;
       if (!st.qsa_states.empty() || vs.step_snaps_failed || need_slots <= 0) return false;
       if (vs.step_snap_slots >= need_slots) return true;
-      const int alloc_slots = std::max(need_slots, std::min(nd_cfg.gamma, ingine::model::kNgramDraftMaxGamma));
+      const int alloc_slots = std::max(
+          need_slots, use_telescoping_collar ? kMaxSpecDraftGamma : std::min(nd_cfg.gamma, ingine::model::kNgramDraftMaxGamma));
       std::size_t need_bytes = 0;
       for (const auto& b : st.conv_states) need_bytes += static_cast<std::size_t>(alloc_slots) * b.count * sizeof(float);
       for (const auto& b : st.rec_states) need_bytes += static_cast<std::size_t>(alloc_slots) * b.count * sizeof(float);
@@ -8540,43 +8719,76 @@ ingine::model::GenerateStats Qwen38DenseBackend::generate_request_on_session(
         },
         nullptr, vmask, /*capture_tip_logits=*/false, /*record_verify_step_snaps=*/use_step_snaps);
 
-    ingine::model::NgramVerifySampling vsamp;
-    vsamp.temperature = sampling.temperature;
-    vsamp.top_p = sampling.top_p;
-    vsamp.top_k = sampling.top_k;
-    vsamp.banned_tokens = sampling.banned_tokens;
-    vsamp.want_logprobs = sampling.logprobs && static_cast<bool>(sampling.on_logprob);
-    vsamp.top_logprobs = sampling.top_logprobs;
-    vsamp.logit_masker = sampling.logit_masker.get();
-    vsamp.out_masked_steps = &tombstone_tokens_masked;
-    if (!sampling.forced.empty() && static_cast<std::size_t>(step) < sampling.forced.size()) {
-      vsamp.forced_remaining = sampling.forced.subspan(static_cast<std::size_t>(step));
-    }
-
-    const ingine::model::NgramVerifyResult vres = ingine::model::verify_ngram_drafts(
-        std::span<const std::int32_t>(draft_buf.data(), static_cast<std::size_t>(k)), verify_logits, V, vsamp, rng);
-
-    const double verify_us = std::max(
-        1.0, std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t_ver0).count());
-    if (has_t1_baseline) {
-      drafter.record_verification_timed(k, vres.accepted, verify_us, -1.0);
-    } else {
-      drafter.record_verification(k, vres.accepted);
-    }
-    stats.spec_rounds += 1;
-    stats.spec_accepted += vres.accepted;
-
-    std::array<std::int32_t, ingine::model::kNgramDraftMaxGamma + 1> emit_buf{};
+    std::array<std::int32_t, kMaxSpecDraftGamma + 1> emit_buf{};
+    int vres_count = 0;
+    int vres_accepted = 0;
+    bool vres_all_accepted = false;
     int take = 0;
     bool stopped = false;
-    for (int j = 0; j < vres.count && step < eff_max_new; ++j) {
-      const std::int32_t tok = vres.emitted[static_cast<std::size_t>(j)];
-      if (vsamp.want_logprobs) sampling.on_logprob(vres.logprobs[static_cast<std::size_t>(j)]);
-      emit_buf[static_cast<std::size_t>(take++)] = tok;
-      ++step;
-      if (stop_tracker.should_stop(tok, stop_ids) || check_loop(tok)) {
-        stopped = true;
-        break;
+
+    if (use_telescoping_collar) {
+      std::array<std::int32_t, kMaxSpecDraftGamma + 1> target_greedy{};
+      for (int j = 0; j <= k; ++j) {
+        const std::span<const float> row(
+            verify_logits.data() + static_cast<std::size_t>(j) * static_cast<std::size_t>(V),
+            static_cast<std::size_t>(V));
+        target_greedy[static_cast<std::size_t>(j)] = select_token(row, step + j);
+      }
+      const auto tout = tcollar.verify_and_advance(
+          tcollar_prop, std::span<const std::int32_t>(target_greedy.data(), static_cast<std::size_t>(k + 1)));
+      vres_count = static_cast<int>(tout.committed_tokens.size());
+      vres_accepted = tout.accepted_count;
+      vres_all_accepted = (tout.accepted_count == k);
+      stats.spec_rounds += 1;
+      stats.spec_accepted += vres_accepted;
+      for (int j = 0; j < vres_count && step < eff_max_new; ++j) {
+        const std::int32_t tok = tout.committed_tokens[static_cast<std::size_t>(j)];
+        emit_buf[static_cast<std::size_t>(take++)] = tok;
+        ++step;
+        if (stop_tracker.should_stop(tok, stop_ids) || check_loop(tok)) {
+          stopped = true;
+          break;
+        }
+      }
+    } else {
+      ingine::model::NgramVerifySampling vsamp;
+      vsamp.temperature = sampling.temperature;
+      vsamp.top_p = sampling.top_p;
+      vsamp.top_k = sampling.top_k;
+      vsamp.banned_tokens = sampling.banned_tokens;
+      vsamp.want_logprobs = sampling.logprobs && static_cast<bool>(sampling.on_logprob);
+      vsamp.top_logprobs = sampling.top_logprobs;
+      vsamp.logit_masker = sampling.logit_masker.get();
+      vsamp.out_masked_steps = &tombstone_tokens_masked;
+      if (!sampling.forced.empty() && static_cast<std::size_t>(step) < sampling.forced.size()) {
+        vsamp.forced_remaining = sampling.forced.subspan(static_cast<std::size_t>(step));
+      }
+
+      const ingine::model::NgramVerifyResult vres = ingine::model::verify_ngram_drafts(
+          std::span<const std::int32_t>(draft_buf.data(), static_cast<std::size_t>(k)), verify_logits, V, vsamp, rng);
+
+      const double verify_us = std::max(
+          1.0, std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t_ver0).count());
+      if (has_t1_baseline) {
+        drafter.record_verification_timed(k, vres.accepted, verify_us, -1.0);
+      } else {
+        drafter.record_verification(k, vres.accepted);
+      }
+      vres_count = vres.count;
+      vres_accepted = vres.accepted;
+      vres_all_accepted = vres.all_accepted;
+      stats.spec_rounds += 1;
+      stats.spec_accepted += vres.accepted;
+
+      for (int j = 0; j < vres.count && step < eff_max_new; ++j) {
+        const std::int32_t tok = vres.emitted[static_cast<std::size_t>(j)];
+        if (vsamp.want_logprobs) sampling.on_logprob(vres.logprobs[static_cast<std::size_t>(j)]);
+        emit_buf[static_cast<std::size_t>(take++)] = tok;
+        ++step;
+        if (stop_tracker.should_stop(tok, stop_ids) || check_loop(tok)) {
+          stopped = true;
+          break;
+        }
       }
     }
     stats.generated_tokens = step;
@@ -8584,9 +8796,9 @@ ingine::model::GenerateStats Qwen38DenseBackend::generate_request_on_session(
         (take > 0 && on_tokens) ? on_tokens(std::span<const std::int32_t>(emit_buf.data(), static_cast<std::size_t>(take)))
                                 : true;
     if (!cont || stopped || step >= eff_max_new) {
-      if (!vres.all_accepted || take < vres.count) {
+      if (!vres_all_accepted || take < vres_count) {
         if (use_step_snaps) {
-          const int keep_slot = std::min(vres.accepted, std::max(0, take - 1));
+          const int keep_slot = std::min(vres_accepted, std::max(0, take - 1));
           if (keep_slot < k) {
             restore_step_snap(keep_slot, pos_before + 1 + static_cast<std::size_t>(keep_slot));
           }
@@ -8598,26 +8810,29 @@ ingine::model::GenerateStats Qwen38DenseBackend::generate_request_on_session(
       break;
     }
 
-    for (int j = 0; j < take; ++j) drafter.append(emit_buf[static_cast<std::size_t>(j)]);
+    for (int j = 0; j < take; ++j) {
+      if (use_ngram_draft) drafter.append(emit_buf[static_cast<std::size_t>(j)]);
+      if (use_telescoping_collar) collar_history.push_back(emit_buf[static_cast<std::size_t>(j)]);
+    }
 
-    if (vres.all_accepted) {
+    if (vres_all_accepted) {
       anchor_tok = emit_buf[static_cast<std::size_t>(take - 1)];
       have_anchor = true;
     } else if (use_step_snaps) {
       // Zero-replay rollback: restore GDN conv/recurrent state directly to pos_before + 1 + accepted
       // and leave the correction token as next anchor (full-attention KV slots [0..pos_before+accepted] stay intact).
-      restore_step_snap(vres.accepted, pos_before + 1 + static_cast<std::size_t>(vres.accepted));
+      restore_step_snap(vres_accepted, pos_before + 1 + static_cast<std::size_t>(vres_accepted));
       anchor_tok = emit_buf[static_cast<std::size_t>(take - 1)];
       have_anchor = true;
     } else {
       restore_verify_snap();
-      const int commit_len = 1 + vres.accepted + 1;
+      const int commit_len = 1 + vres_accepted + 1;
       verify_in.resize(static_cast<std::size_t>(commit_len));
       verify_in[0] = anchor_tok;
-      for (int j = 0; j < vres.accepted; ++j) {
+      for (int j = 0; j < vres_accepted; ++j) {
         verify_in[static_cast<std::size_t>(1 + j)] = draft_buf[static_cast<std::size_t>(j)];
       }
-      verify_in[static_cast<std::size_t>(1 + vres.accepted)] = emit_buf[static_cast<std::size_t>(take - 1)];
+      verify_in[static_cast<std::size_t>(1 + vres_accepted)] = emit_buf[static_cast<std::size_t>(take - 1)];
       if (has_mask) verify_mask.assign(static_cast<std::size_t>(commit_len), 1u);
       const std::span<const std::uint8_t> cmask =
           has_mask ? std::span<const std::uint8_t>(verify_mask) : std::span<const std::uint8_t>{};
@@ -8629,7 +8844,12 @@ ingine::model::GenerateStats Qwen38DenseBackend::generate_request_on_session(
     }
     spec_round_guard.armed = false;
   }
-  if (use_ngram_draft) {
+  if (use_telescoping_collar) {
+    stats.ngram_draft.verify_rounds = static_cast<std::uint64_t>(stats.spec_rounds);
+    stats.ngram_draft.proposed_tokens = tcollar.total_drafted();
+    stats.ngram_draft.accepted_tokens = tcollar.total_accepted();
+    stats.ngram_draft.single_pass_verify_steps_saved = tcollar.total_accepted();
+  } else if (use_ngram_draft) {
     stats.ngram_draft = drafter.telemetry();
     stats.ngram_draft.single_pass_verify_steps_saved = stats.ngram_draft.accepted_tokens;
   }
@@ -11002,6 +11222,7 @@ Qwen38ShifterStats Qwen38DenseBackend::configure_shifter_mode(Qwen38ShifterMode 
   }
   if (impl_->parked_cache) impl_->parked_cache->clear();
   impl_->clear_shifter_plans();
+  impl_->clear_p1_3bpw_plans();
   impl_->clear_decode_graphs();
   profile_.state_identity.numeric_abi = std::move(off_abi);
   if (impl_->default_session) impl_->default_session->reset();
@@ -11328,6 +11549,257 @@ Qwen38ShifterStats Qwen38DenseBackend::configure_shifter_mode(Qwen38ShifterMode 
     throw;
   }
 #endif
+}
+
+const Qwen38Phase1Alpha3BpwStats& Qwen38DenseBackend::phase1_alpha_3bpw_stats() const noexcept {
+  return impl_->p1_3bpw_stats;
+}
+
+const ingine::phase1::TelescopingSpecCollarConfig& Qwen38DenseBackend::phase1_telescoping_collar() const noexcept {
+  return impl_->opts.phase1_telescoping_collar;
+}
+
+void Qwen38DenseBackend::configure_phase1_telescoping_collar(const ingine::phase1::TelescopingSpecCollarConfig& cfg) {
+  impl_->opts.phase1_telescoping_collar = cfg;
+}
+
+Qwen38Phase1Alpha3BpwStats Qwen38DenseBackend::configure_phase1_alpha_3bpw_mode(
+    const Qwen38Phase1Alpha3BpwOptions& options) {
+  if (options.enabled && (impl_->use_tc_sm120 || impl_->use_cublas_nvfp4)) {
+    throw std::logic_error(
+        "Qwen38DenseBackend::configure_phase1_alpha_3bpw_mode cannot run when sm_120a / cuBLASLt NVFP4 in-place "
+        "weight/scale repacking is active");
+  }
+  impl_->ctx.bind_to_current_thread();
+  if (!impl_->try_sync_compute_stream_noexcept()) {
+    throw std::runtime_error("configure_phase1_alpha_3bpw_mode stream sync failed");
+  }
+  const Qwen38Phase1Alpha3BpwStats off_p1{};
+  std::string off_abi = impl_->make_numeric_abi(load_stats_.tc_prefill_active, impl_->opts.use_fast_attn,
+                                                Qwen38ShifterMode::Off, false, off_p1);
+  std::string rollback_abi = options.enabled ? off_abi : std::string{};
+  ++impl_->config_generation;
+  for (auto& bs : impl_->batch_slots) bs.reset_slot_meta();
+  if (impl_->default_session) impl_->default_session->state_->needs_reset = true;
+  for (auto& s : impl_->extra_slot_sessions) {
+    if (s) s->state_->needs_reset = true;
+  }
+  if (impl_->parked_cache) impl_->parked_cache->clear();
+  impl_->clear_shifter_plans();
+  impl_->clear_p1_3bpw_plans();
+  impl_->clear_decode_graphs();
+  profile_.state_identity.numeric_abi = std::move(off_abi);
+  if (impl_->default_session) impl_->default_session->reset();
+  for (auto& s : impl_->extra_slot_sessions) {
+    if (s) s->reset();
+  }
+
+  if (!options.enabled) {
+    return impl_->p1_3bpw_stats;
+  }
+
+  const auto t0 = std::chrono::steady_clock::now();
+  try {
+    cudaDeviceProp prop{};
+    int arch_major = 8;
+    if (cudaGetDeviceProperties(&prop, impl_->opts.device_id) == cudaSuccess) {
+      arch_major = prop.major;
+    }
+    const int eff_max_m =
+        (options.fused_gemv_max_m > 0) ? std::clamp(options.fused_gemv_max_m, 1, 8) : ((arch_major >= 12) ? 4 : 8);
+
+    std::vector<DevProj*> candidates;
+    int total_layer_projs = 0;
+    auto consider = [&](DevProj& p, bool is_mlp) {
+      if (p.out_features <= 0 || p.in_features <= 0) return;
+      ++total_layer_projs;
+      if (options.mlp_only && !is_mlp) return;
+      if (p.out_features < 64 || p.in_features < 64 || (p.in_features % 64) != 0) return;
+      candidates.push_back(&p);
+    };
+    for (auto& l : impl_->layers) {
+      if (l.kind == Qwen38LayerKind::LinearAttention) {
+        consider(l.in_proj_qkv, false);
+        consider(l.in_proj_z, false);
+        consider(l.in_proj_a, false);
+        consider(l.in_proj_b, false);
+        consider(l.out_proj, false);
+      } else {
+        consider(l.q_proj, false);
+        consider(l.k_proj, false);
+        consider(l.v_proj, false);
+        consider(l.o_proj, false);
+      }
+      consider(l.gate_proj, true);
+      consider(l.up_proj, true);
+      consider(l.down_proj, true);
+    }
+
+    // Build and upload runtime 64-entry 2D codebook (Weyl-A2 hexagonal or 8-gon).
+    __half2 h_cb[64]{};
+    if (options.use_weyl_a2_codebook) {
+      const auto weyl = ingine::wave37::build_weyl_a2_codebook_64();
+      float cb_f32[128]{};
+      for (int i = 0; i < 64; ++i) {
+        cb_f32[2 * i + 0] = weyl[static_cast<std::size_t>(i)][0];
+        cb_f32[2 * i + 1] = weyl[static_cast<std::size_t>(i)][1];
+      }
+      ingine::kernels::dense::convert_codebook_f32_to_half2(cb_f32, h_cb);
+    } else {
+      ingine::kernels::dense::build_8gon_codebook_half2(h_cb);
+    }
+    impl_->p1_cb_h2.allocate(64u);
+    const cudaError_t cb_err =
+        cudaMemcpyAsync(impl_->p1_cb_h2.ptr, h_cb, 64u * sizeof(__half2), cudaMemcpyHostToDevice, impl_->ctx.stream);
+    if (cb_err != cudaSuccess) {
+      throw std::runtime_error(std::string("configure_phase1_alpha_3bpw_mode codebook H2D failed: ") +
+                               cudaGetErrorString(cb_err));
+    }
+
+    std::size_t total_wpack_words = 0;
+    std::size_t total_wscale_elems = 0;
+    std::size_t max_w_elems = 0;
+    std::size_t max_k = 0;
+    std::uint64_t total_orig_bf16_bytes = 0;
+    for (const DevProj* pp : candidates) {
+      const std::size_t N = static_cast<std::size_t>(pp->out_features);
+      const std::size_t K = static_cast<std::size_t>(pp->in_features);
+      const std::size_t groups = N * (K >> 6);
+      total_wpack_words += groups * 6u;
+      total_wscale_elems += groups;
+      max_w_elems = std::max(max_w_elems, N * K);
+      max_k = std::max(max_k, K);
+      total_orig_bf16_bytes += static_cast<std::uint64_t>(N * K) * sizeof(__nv_bfloat16);
+    }
+
+    // Pre-allocate arenas + reusable Drop-Tank/WHT buffers so decode & CUDA Graphs do zero lazy cudaMallocs.
+    impl_->p1_wpack_arena.allocate(total_wpack_words);
+    impl_->p1_wscale_arena.allocate(total_wscale_elems);
+    if (max_w_elems > 0 && impl_->tc_w_bf16.count < max_w_elems) {
+      impl_->tc_w_bf16.allocate(max_w_elems);
+    }
+    const std::size_t max_act_m =
+        static_cast<std::size_t>(std::max({impl_->opts.prefill_chunk, impl_->opts.max_batch, 16}));
+    if (max_k > 0) {
+      const std::size_t need_x = max_act_m * max_k;
+      if (options.use_wht64_ptq && impl_->p1_x_wht_f32.count < need_x) {
+        impl_->p1_x_wht_f32.allocate(need_x);
+      }
+      if (impl_->tc_x_bf16.count < need_x) {
+        impl_->tc_x_bf16.allocate(need_x);
+      }
+    }
+
+    std::size_t wp_off = 0;
+    std::size_t ws_off = 0;
+    for (DevProj* pp : candidates) {
+      DevProj& p = *pp;
+      const std::size_t N = static_cast<std::size_t>(p.out_features);
+      const std::size_t K = static_cast<std::size_t>(p.in_features);
+      const std::size_t groups = N * (K >> 6);
+
+      const __nv_bfloat16* src_bf16 = nullptr;
+      float alpha = 1.0f;
+      if (p.quant == Qwen38LinearQuantKind::Bf16) {
+        src_bf16 = p.w_bf16;
+        alpha = 1.0f;
+      } else if (p.quant == Qwen38LinearQuantKind::Fp8E4M3) {
+        qwen38_cuda_dequant_fp8_to_bf16(p.w_u8, p.out_features, p.in_features, impl_->tc_w_bf16.ptr, impl_->ctx.stream);
+        src_bf16 = impl_->tc_w_bf16.ptr;
+        alpha = p.weight_scale;
+      } else if (p.quant == Qwen38LinearQuantKind::Atlas3) {
+        qwen38_cuda_dequant_atlas3_to_bf16(p.w_u8, p.w_scales, p.out_features, p.in_features, impl_->tc_w_bf16.ptr,
+                                           impl_->ctx.stream);
+        src_bf16 = impl_->tc_w_bf16.ptr;
+        alpha = p.weight_scale_2;
+      } else if (p.quant == Qwen38LinearQuantKind::Atlas2) {
+        qwen38_cuda_dequant_atlas2_to_bf16(p.w_u8, p.w_scales, p.out_features, p.in_features, impl_->tc_w_bf16.ptr,
+                                           impl_->ctx.stream);
+        src_bf16 = impl_->tc_w_bf16.ptr;
+        alpha = p.weight_scale_2;
+      } else {
+        qwen38_cuda_dequant_nvfp4_to_bf16(p.w_u8, p.w_scales, p.out_features, p.in_features, impl_->tc_w_bf16.ptr,
+                                          impl_->ctx.stream);
+        src_bf16 = impl_->tc_w_bf16.ptr;
+        alpha = p.weight_scale_2;
+      }
+
+      std::uint32_t* dst_wp = impl_->p1_wpack_arena.ptr + wp_off;
+      __half* dst_ws = impl_->p1_wscale_arena.ptr + ws_off;
+      const cudaError_t qe = ingine::kernels::dense::launch_quantize_bf16_to_3bpw_g64(
+          src_bf16, alpha, impl_->p1_cb_h2.ptr, options.use_wht64_ptq, dst_wp, dst_ws,
+          p.out_features, p.in_features, impl_->ctx.stream);
+      if (qe != cudaSuccess) {
+        throw std::runtime_error(std::string("configure_phase1_alpha_3bpw_mode quant kernel failed: ") +
+                                 cudaGetErrorString(qe));
+      }
+      p.p1_3bpw_active = true;
+      p.p1_wht64 = options.use_wht64_ptq;
+      p.p1_wpack = dst_wp;
+      p.p1_wscale = dst_ws;
+      wp_off += groups * 6u;
+      ws_off += groups;
+    }
+
+    if (!impl_->try_sync_compute_stream_noexcept()) {
+      throw std::runtime_error("configure_phase1_alpha_3bpw_mode final sync failed");
+    }
+
+    const std::uint64_t resident_bytes =
+        static_cast<std::uint64_t>(total_wpack_words) * sizeof(std::uint32_t) +
+        static_cast<std::uint64_t>(total_wscale_elems) * sizeof(__half) +
+        static_cast<std::uint64_t>(64u) * sizeof(__half2);
+    Qwen38Phase1Alpha3BpwStats stats{};
+    stats.enabled = true;
+    stats.use_weyl_a2_codebook = options.use_weyl_a2_codebook;
+    stats.use_wht64_ptq = options.use_wht64_ptq;
+    stats.mlp_only = options.mlp_only;
+    stats.fused_gemv_max_m = eff_max_m;
+    stats.quantized_projections = static_cast<int>(candidates.size());
+    stats.total_projections = total_layer_projs;
+    stats.quant_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    stats.original_bf16_bytes = total_orig_bf16_bytes;
+    stats.resident_3bpw_bytes = resident_bytes;
+    stats.vram_bytes_saved = (total_orig_bf16_bytes > resident_bytes) ? (total_orig_bf16_bytes - resident_bytes) : 0ull;
+
+    std::string next_abi = impl_->make_numeric_abi(load_stats_.tc_prefill_active, impl_->opts.use_fast_attn,
+                                                   Qwen38ShifterMode::Off, false, stats);
+    ++impl_->config_generation;
+    for (auto& bs : impl_->batch_slots) bs.reset_slot_meta();
+    if (impl_->default_session) impl_->default_session->state_->needs_reset = true;
+    for (auto& s : impl_->extra_slot_sessions) {
+      if (s) s->state_->needs_reset = true;
+    }
+    if (impl_->parked_cache) impl_->parked_cache->clear();
+    impl_->p1_3bpw_stats = stats;
+    profile_.state_identity.numeric_abi = std::move(next_abi);
+    if (impl_->default_session) impl_->default_session->reset();
+    for (auto& s : impl_->extra_slot_sessions) {
+      if (s) s->reset();
+    }
+    return impl_->p1_3bpw_stats;
+  } catch (...) {
+    ++impl_->config_generation;
+    for (auto& bs : impl_->batch_slots) bs.reset_slot_meta();
+    if (impl_->default_session) impl_->default_session->state_->needs_reset = true;
+    for (auto& s : impl_->extra_slot_sessions) {
+      if (s) s->state_->needs_reset = true;
+    }
+    impl_->clear_p1_3bpw_plans();
+    if (impl_->parked_cache) impl_->parked_cache->clear();
+    profile_.state_identity.numeric_abi = std::move(rollback_abi);
+    try {
+      if (impl_->default_session) impl_->default_session->reset();
+    } catch (...) {
+    }
+    for (auto& s : impl_->extra_slot_sessions) {
+      try {
+        if (s) s->reset();
+      } catch (...) {
+      }
+    }
+    throw;
+  }
 }
 
 }  // namespace ingine::backends::qwen38

@@ -12,6 +12,7 @@
 #include <cstdint>
 #include <vector>
 
+#include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
@@ -41,6 +42,19 @@ cudaError_t launch_gemv_3bpw_half2_shmem(
     int K,
     cudaStream_t stream = nullptr);
 
+// Stage a6: Zero-spill direct-shuffle 3.000 bpw LUT GEMV with FP32 activation input & FP32 output
+// for native Qwen38DenseBackend integration (1 <= M <= 8, tail-safe for ANY K > 0 with K % 64 == 0).
+cudaError_t launch_gemv_3bpw_f32(
+    const float* d_X,         // [M, K] row-major FP32
+    const uint32_t* d_Wpack,  // [N * (K/64) * 6] packed 6-bit words
+    const half* d_Wscale,     // [N * (K/64)] FP16 group-64 scales
+    const half2* d_cb_h2,     // [64] runtime half2 codebook
+    float* d_Y,               // [M, N] row-major FP32
+    int M,
+    int N,
+    int K,
+    cudaStream_t stream = nullptr);
+
 // Stage a3 (A3.2 / G2 PTQ-ONLY): Fast orthonormal block-64 Walsh-Hadamard Transform on GPU.
 // Zero shared memory (warp-shuffle 6-stage butterfly), involutive WHT64(WHT64(x)) == x.
 // When !enabled (Toggle-OFF or QAT/STE where G3 proved 0 gain), copies d_in -> d_out bit-exact.
@@ -53,6 +67,17 @@ cudaError_t launch_wht64_fp16(
     bool enabled,
     cudaStream_t stream = nullptr);
 
+// Stage a6: Orthonormal block-64 Walsh-Hadamard Transform directly on FP32 activations.
+// Zero shared memory (warp-shuffle 6-stage butterfly), involutive WHT64(WHT64(x)) == x.
+// When !enabled, copies d_in -> d_out bit-exact (or no-op when d_out == d_in).
+cudaError_t launch_wht64_f32(
+    const float* d_in,   // [M, K]
+    float* d_out,        // [M, K]
+    int M,
+    int K,
+    bool enabled,
+    cudaStream_t stream = nullptr);
+
 // Burst half2-SHMEM dequantizer from 3.000 bpw into a single reusable FP16 Layer Drop-Tank buffer.
 // Tail-safe for ANY K > 0 with K % 64 == 0 and any N > 0.
 cudaError_t launch_dequant_3bpw_half2_to_fp16(
@@ -60,6 +85,31 @@ cudaError_t launch_dequant_3bpw_half2_to_fp16(
     const half* d_Wscale,     // [N * (K/64)]
     const half2* d_cb_h2,     // [64] runtime half2 codebook
     half* d_Wout_fp16,        // [N, K] reusable Drop-Tank FP16 buffer
+    int N,
+    int K,
+    cudaStream_t stream = nullptr);
+
+// Stage a6: Burst zero-spill dequantizer from 3.000 bpw into a single reusable BF16 Layer Drop-Tank
+// buffer feeding cuBLASLt BF16 TensorCore prefill & large speculative verify bursts.
+cudaError_t launch_dequant_3bpw_half2_to_bf16(
+    const uint32_t* d_Wpack,     // [N * (K/64) * 6]
+    const half* d_Wscale,        // [N * (K/64)]
+    const half2* d_cb_h2,        // [64] runtime half2 codebook
+    __nv_bfloat16* d_Wout_bf16,  // [N, K] reusable Drop-Tank BF16 buffer
+    int N,
+    int K,
+    cudaStream_t stream = nullptr);
+
+// Stage a6: Calibration-free GPU-native BF16 -> 3.000 bpw group-64 vector quantizer with optional
+// in-register orthonormal WHT64 rotation and MSE-optimal shrink search per 64-weight group.
+// Packs bit-identically to pack_6bit_weights_3bpw_host; requires N > 0, K > 0, K % 64 == 0.
+cudaError_t launch_quantize_bf16_to_3bpw_g64(
+    const __nv_bfloat16* d_W_bf16,  // [N, K] row-major BF16
+    float alpha,                    // scalar multiplier applied before WHT64 & quantization
+    const half2* d_cb_h2,           // [64] runtime half2 codebook
+    bool apply_wht64,               // PTQ-only WHT64 rotation along K (blocks of 64)
+    uint32_t* d_Wpack,              // [N * (K/64) * 6] output packed 6-bit words
+    half* d_Wscale,                 // [N * (K/64)] output FP16 group-64 scales
     int N,
     int K,
     cudaStream_t stream = nullptr);
