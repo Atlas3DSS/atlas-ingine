@@ -530,6 +530,15 @@ struct RuntimeOptions {
   bool qsa_sink_explicit = false;
   bool qsa_local_explicit = false;
   std::string qsa_widen_schedule;
+  // Phase 1 Alpha Stage a6/a7 opt-in acceleration knobs (all default OFF -> 0-ULP Toggle-OFF):
+  //   phase1_3bpw_mode: "off" (default), "8gon", or "weyl_a2" (PTQ-only WHT64 + 3.000 bpw LUT on Qwen3.5).
+  //   phase1_3bpw_mlp_only: quantize MLP projections only (false = all eligible N>=64, K%64==0 projections).
+  //   phase1_3bpw_wht64: apply orthonormal block-64 WHT PTQ rotation (default true when phase1_3bpw_mode != "off").
+  //   phase1_telescoping_collar: opt-in W3.5-B {5,8,12} hybrid lossless speculative collar (0 MB draft VRAM).
+  std::string phase1_3bpw_mode = "off";
+  bool phase1_3bpw_mlp_only = false;
+  bool phase1_3bpw_wht64 = true;
+  bool phase1_telescoping_collar = false;
 };
 
 inline int effective_draft_thermal_budget(const RuntimeOptions& opt) noexcept {

@@ -184,6 +184,10 @@ int main(int argc, char** argv) {
   int ngram_draft_max_n = 5;
   int ngram_draft_gamma = 4;
   int ngram_draft_max_concurrency = 4;
+  std::string phase1_3bpw_mode = "off";
+  bool phase1_3bpw_mlp_only = false;
+  bool phase1_3bpw_no_wht64 = false;
+  bool phase1_telescoping_collar = false;
   double spec_threshold = 0.8, fake_delay = 0.02, loopcd_omega = -1.0;
   // sampling defaults; negative: from generation_config.json
   double temperature = -1, top_p = -1;
@@ -276,6 +280,18 @@ int main(int argc, char** argv) {
   ap.option("--ngram-draft-max-concurrency", "",
             "auto-mode active concurrency ceiling for n-gram drafting (default 4; >= 1)",
             &ngram_draft_max_concurrency);
+  ap.option("--phase1-3bpw", "{off,8gon,weyl_a2}",
+            "Phase 1 Alpha zero-spill 3.000 bpw LUT + PTQ WHT64 mode on qwen38-dense (default off = 0-ULP Toggle-OFF; W10-11G fail-closed PTQ guard)",
+            &phase1_3bpw_mode, {"off", "8gon", "weyl_a2"});
+  ap.flag("--phase1-3bpw-mlp-only",
+          "Phase 1 Alpha 3.000 bpw: quantize MLP projections only (default false = all eligible layer projections)",
+          &phase1_3bpw_mlp_only);
+  ap.flag("--phase1-3bpw-no-wht64",
+          "Phase 1 Alpha 3.000 bpw: disable PTQ block-64 Walsh-Hadamard rotation (for QAT/STE weights)",
+          &phase1_3bpw_no_wht64);
+  ap.flag("--phase1-telescoping-collar",
+          "Phase 1 Alpha W3.5-B {5,8,12} hybrid lossless TelescopingSeedSpreader speculative collar on qwen38-dense (default off, 0 MB draft VRAM)",
+          &phase1_telescoping_collar);
   ap.option("--dflash2-dir", "", "native Apache-2.0 DFlash2DraftModel directory (config.json + model.safetensors; implies --spec)",
             &dflash2_dir);
   ap.option("--draft-thermal-budget", "",
@@ -965,6 +981,9 @@ int main(int argc, char** argv) {
       if (!ap.given("--prefill-chunk")) prefill_chunk = 1024;
       // Phase 2 Qwen3.8 backend is text-only (ingine-serve defaults vision enabled for Inkling).
       no_vision = true;
+    } else if (phase1_3bpw_mode != "off" || phase1_telescoping_collar) {
+      throw std::invalid_argument(
+          "--phase1-3bpw and --phase1-telescoping-collar are currently supported only on qwen38-dense (Qwen3.5)");
     }
     if (is_deepseek) {
       if (loop_passes_explicit) {
@@ -1409,6 +1428,10 @@ int main(int argc, char** argv) {
       options.deep_pins_json = deep_pins_json;
       options.deep_pin_key = deep_pin_key;
       options.deep_allow_unverified = deep_allow_unverified;
+      options.phase1_3bpw_mode = phase1_3bpw_mode;
+      options.phase1_3bpw_mlp_only = phase1_3bpw_mlp_only;
+      options.phase1_3bpw_wht64 = !phase1_3bpw_no_wht64;
+      options.phase1_telescoping_collar = phase1_telescoping_collar;
       generator = ingine::model::make_generator(options);
 #if defined(__linux__) && defined(INGINE_BACKEND_CUDA) && INGINE_BACKEND_CUDA
       maybe_log_gpu_unlock_notice(log);

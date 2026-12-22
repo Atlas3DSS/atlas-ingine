@@ -79,7 +79,8 @@
         "a2_top_head",
         "a4_e2e_multilayer_decode",
         "a5_graphed_full_model_decode",
-        "a6_real_qwen35_backend_e2e"
+        "a6_real_qwen35_backend_e2e",
+        "a7_serve_cli_cross_scale_e2e"
       ]
     },
     "primitive_id": {
@@ -98,7 +99,8 @@
         "a3_zerosum_middle_collar",
         "a4_multilayer_decode_poc",
         "a5_cuda_graph_multilayer_decode",
-        "a6_qwen35_4b_live_e2e"
+        "a6_qwen35_4b_live_e2e",
+        "a7_qwen35_serve_cross_scale"
       ]
     },
     "gate_verdict": {

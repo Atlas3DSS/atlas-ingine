@@ -11068,7 +11068,8 @@ void register_qwen38_cuda_backend() {
         ingine::model::ModelFamily::Qwen3_5,
         "qwen38-dense",
         [](const ingine::model::RuntimeOptions& options) -> std::unique_ptr<ingine::model::ModelBackend> {
-          const Qwen38RuntimeDispatchPlan plan = resolve_qwen38_runtime_options(options);
+          const Qwen38RuntimeDispatchPlan plan =
+              resolve_qwen38_runtime_options(options, /*allow_unpinned=*/options.deep_allow_unverified);
           Qwen38DenseLoadOptions load_opts;
           load_opts.model_dir = plan.normalized_options.model_dir;
           load_opts.max_ctx = plan.phys_max_ctx;
@@ -11080,6 +11081,14 @@ void register_qwen38_cuda_backend() {
           load_opts.prefix_cache = plan.prefix_cache;
           load_opts.use_tc_prefill = plan.use_tc_prefill;
           load_opts.allow_tc_sm120 = plan.allow_tc_sm120;
+          if (!options.phase1_3bpw_mode.empty() && options.phase1_3bpw_mode != "off") {
+            // Keep loaded weights un-repacked so calibration-free 3.000 bpw quantizer runs cleanly.
+            load_opts.allow_tc_sm120 = false;
+          }
+          if (options.phase1_telescoping_collar) {
+            load_opts.phase1_telescoping_collar.enabled = true;
+            load_opts.phase1_telescoping_collar.is_3to1_hybrid_arch = true;
+          }
           load_opts.park_mb = plan.park_mb;
           load_opts.park_host_mb = plan.park_host_mb;
           load_opts.kv_fp8 = plan.kv_fp8;
@@ -11150,7 +11159,30 @@ void register_qwen38_cuda_backend() {
             load_opts.thermal_max_intermediate_checkpoints = std::max(0, std::atoi(env_mi));
           }
           load_opts.revision = plan.revision;
-          return std::make_unique<Qwen38DenseBackend>(load_opts);
+          auto backend = std::make_unique<Qwen38DenseBackend>(load_opts);
+          if (!options.phase1_3bpw_mode.empty() && options.phase1_3bpw_mode != "off") {
+            ingine::phase1::validate_phase1_3bpw_ptq_eligibility(backend->model_family(),
+                                                                 /*has_qat_or_flea_weights=*/false);
+            Qwen38Phase1Alpha3BpwOptions p1_opt{};
+            p1_opt.enabled = true;
+            if (options.phase1_3bpw_mode == "8gon") {
+              p1_opt.use_weyl_a2_codebook = false;
+            } else if (options.phase1_3bpw_mode == "weyl_a2") {
+              p1_opt.use_weyl_a2_codebook = true;
+            } else {
+              throw std::invalid_argument("invalid --phase1-3bpw mode '" + options.phase1_3bpw_mode +
+                                          "' (expected off|8gon|weyl_a2)");
+            }
+            p1_opt.use_wht64_ptq = options.phase1_3bpw_wht64;
+            p1_opt.mlp_only = options.phase1_3bpw_mlp_only;
+            const auto st = backend->configure_phase1_alpha_3bpw_mode(p1_opt);
+            ingine::engine::server_log().info(
+                "qwen38-dense: Phase 1 Alpha 3.000 bpw active (cb={}, wht64={}, projs={}/{}, saved={:.2f} GB, "
+                "quant={:.1f} ms, fused_gemv_max_m={})",
+                options.phase1_3bpw_mode, p1_opt.use_wht64_ptq ? "on" : "off", st.quantized_projections,
+                st.total_projections, static_cast<double>(st.vram_bytes_saved) / 1e9, st.quant_ms, st.fused_gemv_max_m);
+          }
+          return backend;
         },
     });
   });

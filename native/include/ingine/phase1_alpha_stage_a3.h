@@ -143,4 +143,32 @@ class TelescopingSeedSpreaderSpecCollar {
   std::uint64_t total_accepted_ = 0u;
 };
 
+// ============================================================================
+// Stage a7 (W10-11G Scaling-Knee Fail-Closed Guard):
+//   Empirically verified cross-stack PTQ 3.000 bpw WHT64+8-gon eligibility:
+//     - qwen3_5 (Qwen3.5-4B KL=0.216..0.219, Qwen3.5-0.8B KL=0.343): ALLOWED
+//     - qwen2 / qwen2_5 (Qwen2.5-7B KL=0.460): ALLOWED
+//     - llama / llama3 (Llama-3-3B PPL 48.77->266.06, KL=1.660 = 7.6x worse):
+//       FAIL-CLOSED BANNED without QAT/Flea weights (unless explicit override).
+// ============================================================================
+
+struct Phase1Alpha3BpwPtqVerdict {
+  bool allowed = false;
+  bool requires_qat_or_fleas = false;
+  double empirical_kl_nats = -1.0;
+  std::string reason;
+};
+
+Phase1Alpha3BpwPtqVerdict check_phase1_3bpw_ptq_eligibility(
+    std::string_view model_family,
+    bool has_qat_or_flea_weights = false,
+    bool allow_experimental_ptq_override = false);
+
+// Throws std::invalid_argument fail-closed when calibration-free 3.000 bpw PTQ is banned
+// for `model_family` (e.g. Llama-3 without QAT/Fleas).
+void validate_phase1_3bpw_ptq_eligibility(
+    std::string_view model_family,
+    bool has_qat_or_flea_weights = false,
+    bool allow_experimental_ptq_override = false);
+
 }  // namespace ingine::phase1

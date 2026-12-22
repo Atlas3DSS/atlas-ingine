@@ -315,4 +315,74 @@ TelescopingVerifyOutcome TelescopingSeedSpreaderSpecCollar::verify_and_advance(
   return res;
 }
 
+// ============================================================================
+// Stage a7 (W10-11G): Fail-Closed 3.000 bpw WHT64+8-gon PTQ Eligibility Guard
+// ============================================================================
+
+Phase1Alpha3BpwPtqVerdict check_phase1_3bpw_ptq_eligibility(
+    std::string_view model_family,
+    bool has_qat_or_flea_weights,
+    bool allow_experimental_ptq_override) {
+  std::string lower;
+  lower.reserve(model_family.size());
+  for (char c : model_family) {
+    lower.push_back((c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a') : c);
+  }
+  Phase1Alpha3BpwPtqVerdict v{};
+  if (has_qat_or_flea_weights) {
+    v.allowed = true;
+    v.requires_qat_or_fleas = false;
+    v.reason = "QAT/Flea 3.000 bpw weights verified eligible across model families";
+    return v;
+  }
+  if (lower == "qwen3_5" || lower == "qwen3_5_text" || lower == "qwen38" || lower == "qwen38-dense") {
+    v.allowed = true;
+    v.requires_qat_or_fleas = false;
+    v.empirical_kl_nats = 0.21625;
+    v.reason = "W10-11G + Stage a6 verified: Qwen3.5 3.000 bpw WHT64+8-gon PTQ clean (KL 0.216..0.343)";
+    return v;
+  }
+  if (lower == "qwen2" || lower == "qwen2_5" || lower == "qwen2.5") {
+    v.allowed = true;
+    v.requires_qat_or_fleas = false;
+    v.empirical_kl_nats = 0.45974;
+    v.reason = "W10-11G verified: Qwen2/2.5 3.000 bpw WHT64+8-gon PTQ eligible (KL 0.460)";
+    return v;
+  }
+  if (lower == "llama" || lower == "llama3" || lower == "llama_3") {
+    v.requires_qat_or_fleas = true;
+    v.empirical_kl_nats = 1.66017;
+    if (allow_experimental_ptq_override) {
+      v.allowed = true;
+      v.reason = "WARNING: explicit override bypassing W10-11G Llama-3 3bpw PTQ cliff (KL=1.660, PPL 48.8->266.1)";
+    } else {
+      v.allowed = false;
+      v.reason = "FAIL-CLOSED BAN (W10-11G): raw 3.000 bpw PTQ on Llama-3 collapses PPL (48.77->266.06, "
+                 "KL=1.66017 = 7.6x worse than Qwen3.5-4B); requires QAT/Flea weights.";
+    }
+    return v;
+  }
+  v.requires_qat_or_fleas = true;
+  if (allow_experimental_ptq_override) {
+    v.allowed = true;
+    v.reason = "WARNING: explicit override enabling unverified 3.000 bpw PTQ on model family '" + lower + "'";
+  } else {
+    v.allowed = false;
+    v.reason = "FAIL-CLOSED BAN (W10-11G): unverified model family '" + lower +
+               "' is not certified for raw 3.000 bpw PTQ without QAT/Flea weights.";
+  }
+  return v;
+}
+
+void validate_phase1_3bpw_ptq_eligibility(
+    std::string_view model_family,
+    bool has_qat_or_flea_weights,
+    bool allow_experimental_ptq_override) {
+  const auto v = check_phase1_3bpw_ptq_eligibility(
+      model_family, has_qat_or_flea_weights, allow_experimental_ptq_override);
+  if (!v.allowed) {
+    throw std::invalid_argument(v.reason);
+  }
+}
+
 }  // namespace ingine::phase1

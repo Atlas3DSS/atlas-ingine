@@ -194,6 +194,28 @@ void test_a3_4_telescoping_spec_collar_lossless_and_hybrid_clamp() {
   REQUIRE(v2.accepted_count == 1 && v2.committed_tokens == (std::vector<std::int32_t>{50, 999}));
 }
 
+void test_a7_w10_11g_3bpw_ptq_eligibility_guard() {
+  // W10-11G verified clean families: Qwen3.5 & Qwen2.5 allowed for calibration-free WHT64+8-gon PTQ
+  const auto q35 = ingine::phase1::check_phase1_3bpw_ptq_eligibility("qwen3_5", false);
+  REQUIRE(q35.allowed && !q35.requires_qat_or_fleas && q35.empirical_kl_nats > 0.0 && q35.empirical_kl_nats < 0.25);
+  ingine::phase1::validate_phase1_3bpw_ptq_eligibility("qwen3_5", false);
+
+  const auto q25 = ingine::phase1::check_phase1_3bpw_ptq_eligibility("qwen2_5", false);
+  REQUIRE(q25.allowed && !q25.requires_qat_or_fleas);
+  ingine::phase1::validate_phase1_3bpw_ptq_eligibility("qwen2", false);
+
+  // W10-11G Llama-3 PTQ cliff (KL=1.660, PPL 48.8->266.1): FAIL-CLOSED banned without QAT/Fleas!
+  const auto ll = ingine::phase1::check_phase1_3bpw_ptq_eligibility("llama", false);
+  REQUIRE(!ll.allowed && ll.requires_qat_or_fleas && ll.empirical_kl_nats > 1.5);
+  require_throws([]() { ingine::phase1::validate_phase1_3bpw_ptq_eligibility("llama", false); }, "llama_ptq_ban");
+  require_throws([]() { ingine::phase1::validate_phase1_3bpw_ptq_eligibility("llama3", false); }, "llama3_ptq_ban");
+  require_throws([]() { ingine::phase1::validate_phase1_3bpw_ptq_eligibility("unknown_arch", false); }, "unknown_ptq_ban");
+
+  // QAT/Flea weights (or explicit experimental override) unblock cleanly
+  ingine::phase1::validate_phase1_3bpw_ptq_eligibility("llama", /*has_qat_or_flea_weights=*/true);
+  ingine::phase1::validate_phase1_3bpw_ptq_eligibility("llama", false, /*allow_experimental_ptq_override=*/true);
+}
+
 }  // namespace
 
 int main() {
@@ -201,6 +223,7 @@ int main() {
   test_a3_2_wht64_ptq_only();
   test_a3_3_middle_layer_zerosum_collar_lock();
   test_a3_4_telescoping_spec_collar_lossless_and_hybrid_clamp();
+  test_a7_w10_11g_3bpw_ptq_eligibility_guard();
   std::printf("core_phase1_alpha_stage_a3: ALL PASS\n");
   return 0;
 }
