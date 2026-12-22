@@ -87,7 +87,8 @@
         "p4_multiplicity_logk_dedup",
         "p2_depth_ramp_kv_rim",
         "cubemap_droptank_async_refuel",
-        "stage_a1_separate_rmsnorm_loop"
+        "stage_a1_separate_rmsnorm_loop",
+        "stage_a2_bidir_collar_m43_ville"
       ]
     },
     "gate_verdict": {

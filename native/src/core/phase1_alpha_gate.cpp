@@ -30,7 +30,8 @@ bool is_valid_stage(std::string_view s) noexcept {
 bool is_valid_primitive(std::string_view s) noexcept {
   return s == "p6v2_3bpw_lut_gemm" || s == "p3_radix_canonical_split" ||
          s == "p4_multiplicity_logk_dedup" || s == "p2_depth_ramp_kv_rim" ||
-         s == "cubemap_droptank_async_refuel" || s == "stage_a1_separate_rmsnorm_loop";
+         s == "cubemap_droptank_async_refuel" || s == "stage_a1_separate_rmsnorm_loop" ||
+         s == "stage_a2_bidir_collar_m43_ville";
 }
 
 bool is_valid_direction(std::string_view s) noexcept {

@@ -201,6 +201,7 @@ target_sources(ingine_core PRIVATE
   direct_range_coder.cpp
   graph_peel.cpp
   phase1_alpha_gate.cpp
+  phase1_alpha_stage_a1_a2.cpp
   platonic_catalog.cpp
   platonic_ddb_pop.cpp
   plovl_store.cpp
