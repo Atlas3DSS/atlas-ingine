@@ -74,6 +74,24 @@ struct Qwen38Phase1Alpha3BpwStats {
   std::uint64_t vram_bytes_saved = 0;
 };
 
+// Phase 1 Alpha Stage a8: Live GPU KVarN (2026) per-channel variance-norm 3-bit full-attention KV
+// (Attn-Sink(8) + Recent(64) BF16 + exact 3.000 bpe packed middle; default OFF -> 0-ULP Toggle-OFF).
+struct Qwen38Phase1AlphaKVarNStats {
+  bool enabled = false;
+  int attn_sink_tokens = 8;
+  int recent_fp16_tokens = 64;
+  int quant_bits = 3;
+  int last_seq_len = 0;
+  int last_mid_start = 0;
+  int last_mid_end = 0;
+  std::uint64_t pack_events = 0;
+  double last_pack_ms = 0.0;
+  std::uint64_t active_bf16_kv_bytes = 0;
+  std::uint64_t active_kvarn_kv_bytes = 0;
+  double active_kv_compression_ratio = 1.0;
+  std::uint64_t packed_arena_bytes = 0;
+};
+
 struct Qwen38TcSm120DispatchStats {
   bool enabled = false;
   std::uint64_t target_nvfp4_calls = 0;
@@ -128,6 +146,7 @@ struct Qwen38DenseLoadOptions {
   std::string qsa_widen_schedule;
   ingine::model::NgramDraftConfig ngram_draft;
   ingine::phase1::TelescopingSpecCollarConfig phase1_telescoping_collar{};
+  ingine::phase1::KVarN3BitKvPolicy phase1_kvarn_kv{};
 };
 
 struct Qwen38DenseLoadStats {
@@ -257,11 +276,16 @@ class Qwen38DenseBackend final : public ingine::model::ModelBackend {
                                             std::uint32_t protection_cap = 16, float a4_clipping_factor = 1.0f);
   [[nodiscard]] const Qwen38ShifterStats& shifter_stats() const noexcept;
 
-  // Phase 1 Alpha Stage a6 runtime controls (default OFF -> Toggle-OFF bit-exact restoration).
+  // Phase 1 Alpha Stage a6/a8 runtime controls (default OFF -> Toggle-OFF bit-exact restoration).
   Qwen38Phase1Alpha3BpwStats configure_phase1_alpha_3bpw_mode(const Qwen38Phase1Alpha3BpwOptions& options);
   [[nodiscard]] const Qwen38Phase1Alpha3BpwStats& phase1_alpha_3bpw_stats() const noexcept;
   void configure_phase1_telescoping_collar(const ingine::phase1::TelescopingSpecCollarConfig& cfg);
   [[nodiscard]] const ingine::phase1::TelescopingSpecCollarConfig& phase1_telescoping_collar() const noexcept;
+  Qwen38Phase1AlphaKVarNStats configure_phase1_kvarn_kv(const ingine::phase1::KVarN3BitKvPolicy& policy);
+  [[nodiscard]] const Qwen38Phase1AlphaKVarNStats& phase1_kvarn_kv_stats() const noexcept;
+  // Audit helper: overwrites BF16 middle KV slots [mid_start, mid_end) with quiet NaN (0x7fc0) to prove
+  // decode reads 100% real packed 3-bit KVarN KV (0 BF16 middle reads).
+  void poison_bf16_kvarn_middle_nan_for_audit(Qwen38DenseSession* session = nullptr);
 
   [[nodiscard]] const Qwen38Manifest& manifest() const noexcept;
   [[nodiscard]] const Qwen38Config& config() const noexcept { return manifest().config; }

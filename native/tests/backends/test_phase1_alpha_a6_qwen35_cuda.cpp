@@ -555,8 +555,9 @@ int main(int argc, char** argv) {
   {
     char nbuf[256];
     std::snprintf(nbuf, sizeof(nbuf),
-                  "Real Qwen3.5-4B 32L Graphed B=1: %.2f->%.2f tok/s (%.3fx, %.2fms->%.2fms); "
+                  "Real Qwen3.5 %dL (%s) Graphed B=1: %.2f->%.2f tok/s (%.3fx, %.2fms->%.2fms); "
                   "saved=%.2fGB (4.923x); 3bpw+spec code=%.1f json=%.1f tok/s; quant=%.1fms",
+                  backend.config().num_hidden_layers, model_label.c_str(),
                   graph_bf16.tok_per_s, graph_3bpw.tok_per_s, graph_speedup,
                   graph_bf16.ms_per_tok, graph_3bpw.ms_per_tok,
                   static_cast<double>(chosen_stats.vram_bytes_saved) / 1e9,
