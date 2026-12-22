@@ -420,7 +420,7 @@ int main(int argc, char** argv) {
     gw.roofline_wall = {"wht64_512x2560_us", "lte", wht_512x2560_us, 25.81, 30.0,
                         25.81 / std::max(static_cast<double>(wht_512x2560_us), 1e-3), 0, sm_str,
                         std::string(prop.name) + " warp-shuffle WHT64 512x2560=" +
-                            std::to_string(wht_512x2560_us) + "us (vs 25.81us G2 SM89 ref)"};
+                            std::to_string(wht_512x2560_us) + "us (vs 25.81us G2 SM70 V100 ref)"};
     gw.provenance = {"67f88a4cb59dd8d0be5bd2ea6176bb5d895b3d0b",
                      real_ok ? real_w2xz_sha : wave3_sums_sha, std::nullopt};
     std::ofstream ofs(emit_wht_path, std::ios::binary | std::ios::trunc);

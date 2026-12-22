@@ -95,10 +95,11 @@ CollarExecutionPlan select_zerosum_middle_collar_plan(
 
 struct TelescopingSpecCollarConfig {
   bool enabled = false;             // Default OFF -> stock 1-token greedy (Toggle-OFF 0.0 KLD)
-  bool is_3to1_hybrid_arch = false; // When true & match_n>=3, clamps min burst rung to {3,5,12}
+  bool is_3to1_hybrid_arch = false; // W3.5-B: on 3:1 hybrid + match_n>=3 uses calibrated hybrid_rungs {5,8,12}
   std::size_t min_match_order = 3u;
   std::size_t max_match_order = 8u;
   std::array<int, 4> mesh_rungs = {1, 3, 5, 12};
+  std::array<int, 3> hybrid_rungs = {5, 8, 12};  // W3.5-B Qwen3.5-4B: 1.389x overall, 1.889x code, 0/640 miss
 };
 
 struct TelescopingDraftProposal {

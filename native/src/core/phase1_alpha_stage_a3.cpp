@@ -254,13 +254,16 @@ TelescopingDraftProposal TelescopingSeedSpreaderSpecCollar::propose(
     return out;
   }
 
-  // Stage a3 (G7): on 3:1 hybrid LLMs clamp min active burst rung to {3,5,12} on match_n>=3
-  // to skip wasteful 1-token Tail-Replay passes!
-  int eff_rung_idx = std::clamp(rung_idx_, 0, 3);
-  if (cfg_.is_3to1_hybrid_arch && best_ord >= 3u && eff_rung_idx == 0) {
-    eff_rung_idx = 1;  // jumps rung 1 -> rung 3 ({3, 5, 12})
+  // Stage a3 + W3.5-B: on 3:1 hybrid LLMs use empirically calibrated {5, 8, 12} ladder on match_n>=3
+  // (1.389x overall, 1.889x code, 0/640 mismatches on real Qwen3.5-4B); otherwise {1, 3, 5, 12}.
+  int rung_k = 0;
+  if (cfg_.is_3to1_hybrid_arch && best_ord >= 3u) {
+    const int hyb_idx = std::clamp(rung_idx_, 0, 2);
+    rung_k = cfg_.hybrid_rungs[static_cast<std::size_t>(hyb_idx)];
+  } else {
+    const int eff_rung_idx = std::clamp(rung_idx_, 0, 3);
+    rung_k = cfg_.mesh_rungs[static_cast<std::size_t>(eff_rung_idx)];
   }
-  const int rung_k = cfg_.mesh_rungs[static_cast<std::size_t>(eff_rung_idx)];
   const std::size_t avail = n - (best_pos + best_ord);
   const std::size_t emit_n = std::min<std::size_t>(static_cast<std::size_t>(rung_k), avail);
 
@@ -295,14 +298,14 @@ TelescopingVerifyOutcome TelescopingSeedSpreaderSpecCollar::verify_and_advance(
       break;
     }
   }
+  const int max_idx = cfg_.is_3to1_hybrid_arch ? 2 : 3;
   if (accepted == res.drafted_count) {
     // All draft tokens accepted -> also commit bonus token!
     res.committed_tokens.push_back(target_greedy[proposal.draft_tokens.size()]);
-    if (res.drafted_count > 0 && rung_idx_ < 3) {
+    if (res.drafted_count > 0 && rung_idx_ < max_idx) {
       ++rung_idx_;
     }
   } else {
-    // Rejection drops rung back down (preserving min rung 1 on 3:1 hybrids during propose)
     rung_idx_ = std::max(0, rung_idx_ - 1);
   }
 

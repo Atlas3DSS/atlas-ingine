@@ -173,22 +173,23 @@ void test_a3_4_telescoping_spec_collar_lossless_and_hybrid_clamp() {
   const auto p_std = std_collar.propose(hist);
   REQUIRE(p_std.rung_k == 1 && p_std.matched_order == 4u && p_std.draft_tokens == (std::vector<std::int32_t>{50}));
 
-  // 3. 3:1 Hybrid LLM clamps min active burst rung to {3, 5, 12} on match_n >= 3 (skips 1-tok Tail-Replay!)
+  // 3. 3:1 Hybrid LLM uses calibrated W3.5-B {5, 8, 12} ladder on match_n >= 3
   TelescopingSpecCollarConfig hyb_cfg;
   hyb_cfg.enabled = true;
   hyb_cfg.is_3to1_hybrid_arch = true;
   TelescopingSeedSpreaderSpecCollar hyb_collar(hyb_cfg);
   const auto p_hyb = hyb_collar.propose(hist);
-  REQUIRE(p_hyb.rung_k == 3 && p_hyb.matched_order == 4u);
-  REQUIRE(p_hyb.draft_tokens == (std::vector<std::int32_t>{50, 60, 70}));
+  REQUIRE(p_hyb.rung_k == 5 && p_hyb.matched_order == 4u);
+  REQUIRE(p_hyb.draft_tokens == (std::vector<std::int32_t>{50, 60, 70, 80, 90}));
 
-  // Full acceptance -> commits all 3 drafted + 1 bonus token = 4 tokens, advances rung
-  const std::vector<std::int32_t> target_full = {50, 60, 70, 80};
+  // Full acceptance -> commits all 5 drafted + 1 bonus token = 6 tokens, advances rung to 8!
+  const std::vector<std::int32_t> target_full = {50, 60, 70, 80, 90, 100};
   const auto v1 = hyb_collar.verify_and_advance(p_hyb, target_full);
-  REQUIRE(v1.accepted_count == 3 && v1.committed_tokens == target_full);
+  REQUIRE(v1.accepted_count == 5 && v1.committed_tokens == target_full && v1.next_rung_idx == 1);
+  REQUIRE(hyb_collar.propose(hist).rung_k == 8);
 
   // Partial mismatch at index 1 -> exact lossless recovery (commits 50 + target's 999, 0 mismatches!)
-  const std::vector<std::int32_t> target_miss = {50, 999, 70, 80};
+  const std::vector<std::int32_t> target_miss = {50, 999, 70, 80, 90, 100};
   const auto v2 = hyb_collar.verify_and_advance(p_hyb, target_miss);
   REQUIRE(v2.accepted_count == 1 && v2.committed_tokens == (std::vector<std::int32_t>{50, 999}));
 }

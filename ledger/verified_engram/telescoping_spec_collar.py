@@ -100,6 +100,7 @@ class TelescopingSpecCollarConfig:
     min_match_order: int = 3
     max_match_order: int = 8
     mesh_rungs: tuple[int, int, int, int] = (1, 3, 5, 12)
+    hybrid_rungs: tuple[int, int, int] = (5, 8, 12)  # W3.5-B calibrated Qwen3.5-4B ladder
 
 
 @dataclass(frozen=True)
@@ -149,10 +150,12 @@ class TelescopingSeedSpreaderSpecCollar:
                 break
         if best_ord == 0:
             return TelescopingDraftProposal()
-        eff_idx = max(0, min(3, self._rung_idx))
-        if self.cfg.is_3to1_hybrid_arch and best_ord >= 3 and eff_idx == 0:
-            eff_idx = 1  # Clamp min burst rung to {3, 5, 12} on 3:1 hybrid LLMs
-        rung_k = self.cfg.mesh_rungs[eff_idx]
+        if self.cfg.is_3to1_hybrid_arch and best_ord >= 3:
+            hyb_idx = max(0, min(2, self._rung_idx))
+            rung_k = self.cfg.hybrid_rungs[hyb_idx]  # W3.5-B {5, 8, 12} calibrated hybrid ladder
+        else:
+            eff_idx = max(0, min(3, self._rung_idx))
+            rung_k = self.cfg.mesh_rungs[eff_idx]
         avail = n - (best_pos + best_ord)
         emit_n = min(rung_k, avail)
         return TelescopingDraftProposal(
@@ -179,9 +182,10 @@ class TelescopingSeedSpreaderSpecCollar:
             else:
                 committed.append(int(target_greedy[i]))
                 break
+        max_idx = 2 if self.cfg.is_3to1_hybrid_arch else 3
         if accepted == drafted:
             committed.append(int(target_greedy[drafted]))
-            if drafted > 0 and self._rung_idx < 3:
+            if drafted > 0 and self._rung_idx < max_idx:
                 self._rung_idx += 1
         else:
             self._rung_idx = max(0, self._rung_idx - 1)

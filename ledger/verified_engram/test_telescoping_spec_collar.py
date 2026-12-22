@@ -61,14 +61,15 @@ class TestStageA3Contracts(unittest.TestCase):
             TelescopingSpecCollarConfig(enabled=True, is_3to1_hybrid_arch=True)
         )
         prop = hyb.propose(hist)
-        self.assertEqual(prop.rung_k, 3)  # Clamped from 1 -> 3 on 3:1 hybrid!
-        self.assertEqual(prop.draft_tokens, (50, 60, 70))
+        self.assertEqual(prop.rung_k, 5)  # W3.5-B calibrated {5, 8, 12} hybrid ladder!
+        self.assertEqual(prop.draft_tokens, (50, 60, 70, 80, 90))
 
-        v_ok = hyb.verify_and_advance(prop, [50, 60, 70, 80])
-        self.assertEqual(v_ok.committed_tokens, (50, 60, 70, 80))
-        self.assertEqual(v_ok.accepted_count, 3)
+        v_ok = hyb.verify_and_advance(prop, [50, 60, 70, 80, 90, 100])
+        self.assertEqual(v_ok.committed_tokens, (50, 60, 70, 80, 90, 100))
+        self.assertEqual(v_ok.accepted_count, 5)
+        self.assertEqual(hyb.propose(hist).rung_k, 8)
 
-        v_miss = hyb.verify_and_advance(prop, [50, 777, 70, 80])
+        v_miss = hyb.verify_and_advance(prop, [50, 777, 70, 80, 90, 100])
         self.assertEqual(v_miss.committed_tokens, (50, 777))
         self.assertEqual(v_miss.accepted_count, 1)
 

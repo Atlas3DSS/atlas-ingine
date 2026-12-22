@@ -76,7 +76,8 @@
       "enum": [
         "a0_bottom_prefill",
         "a1_middle_loop",
-        "a2_top_head"
+        "a2_top_head",
+        "a4_e2e_multilayer_decode"
       ]
     },
     "primitive_id": {
@@ -92,7 +93,8 @@
         "a3_kvarn_3bit_kv",
         "a3_wht64_8gon_ptq",
         "a3_telescoping_spec_collar",
-        "a3_zerosum_middle_collar"
+        "a3_zerosum_middle_collar",
+        "a4_multilayer_decode_poc"
       ]
     },
     "gate_verdict": {

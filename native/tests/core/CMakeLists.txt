@@ -18,6 +18,7 @@ ingine_add_test(NAME core_platonic_catalog_and_ddb SOURCES test_platonic_catalog
 ingine_add_test(NAME core_phase1_alpha_stage_a0 SOURCES test_phase1_alpha_stage_a0.cpp LIBS ingine_core)
 ingine_add_test(NAME core_phase1_alpha_stage_a1_a2 SOURCES test_phase1_alpha_stage_a1_a2.cpp LIBS ingine_core)
 ingine_add_test(NAME core_phase1_alpha_stage_a3 SOURCES test_phase1_alpha_stage_a3.cpp LIBS ingine_core)
+ingine_add_test(NAME core_phase1_alpha_stage_a4 SOURCES test_phase1_alpha_stage_a4.cpp LIBS ingine_core)
 ingine_add_test(NAME core_vendor_portability SOURCES test_vendor_portability.cpp LIBS ingine_core ORACLE)
 ingine_add_test(NAME core_tinygrad_hcq_metal_host SOURCES test_tinygrad_hcq_metal_host.cpp LIBS ingine_core)
 add_executable(core_mlx_uploader_host
@@ -84,6 +85,9 @@ if(INGINE_BACKEND STREQUAL "CUDA" OR INGINE_BACKEND STREQUAL "HIP")
                     LIBS ingine_kernels_dense ingine_core ${INGINE_GPU_RUNTIME_TARGET}
                     GPU)
     ingine_add_test(NAME core_phase1_alpha_a3_cuda SOURCES test_phase1_alpha_a3_cuda.cu
+                    LIBS ingine_kernels_prefill ingine_kernels_dense ingine_core ${INGINE_GPU_RUNTIME_TARGET} ${INGINE_GPU_BLAS_TARGETS} CUDA::cublas
+                    GPU)
+    ingine_add_test(NAME core_phase1_alpha_a4_cuda SOURCES test_phase1_alpha_a4_cuda.cu
                     LIBS ingine_kernels_prefill ingine_kernels_dense ingine_core ${INGINE_GPU_RUNTIME_TARGET} ${INGINE_GPU_BLAS_TARGETS} CUDA::cublas
                     GPU)
   endif()
