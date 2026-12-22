@@ -2,6 +2,7 @@ add_library(ingine_kernels_prefill STATIC
   attention.cu
   droptank_3bpw.cu
   stage_a4_multilayer_decode.cu
+  stage_a5_graph_executor.cu
   moe.cu
   wgemm.cu
   moe_decode_v70.cu

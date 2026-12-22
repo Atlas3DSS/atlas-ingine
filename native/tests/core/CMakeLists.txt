@@ -90,6 +90,9 @@ if(INGINE_BACKEND STREQUAL "CUDA" OR INGINE_BACKEND STREQUAL "HIP")
     ingine_add_test(NAME core_phase1_alpha_a4_cuda SOURCES test_phase1_alpha_a4_cuda.cu
                     LIBS ingine_kernels_prefill ingine_kernels_dense ingine_core ${INGINE_GPU_RUNTIME_TARGET} ${INGINE_GPU_BLAS_TARGETS} CUDA::cublas
                     GPU)
+    ingine_add_test(NAME core_phase1_alpha_a5_cuda SOURCES test_phase1_alpha_a5_cuda.cu
+                    LIBS ingine_kernels_prefill ingine_kernels_dense ingine_core ${INGINE_GPU_RUNTIME_TARGET} ${INGINE_GPU_BLAS_TARGETS} CUDA::cublas
+                    GPU)
   endif()
 else()
   ingine_add_test(NAME hal_embed_q4_parity SOURCES test_embed_q4_parity.cpp LIBS ingine_ops ingine_core ORACLE)

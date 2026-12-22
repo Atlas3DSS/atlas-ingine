@@ -31,7 +31,7 @@ namespace ingine::phase1 {
 
 inline constexpr int recommended_stage_a4_fused_gemv_max_m(int sm_major, int sm_minor) noexcept {
   (void)sm_minor;
-  return (sm_major >= 12) ? 6 : 8;
+  return (sm_major >= 12) ? 4 : 8;
 }
 
 struct StageA4DecodeConfig {

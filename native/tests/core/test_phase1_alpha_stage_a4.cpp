@@ -31,8 +31,8 @@ void test_a4_fail_closed_validation() {
   validate_stage_a4_config(def);
   REQUIRE(!def.enabled);
 
-  // 2. Arch-tuned GEMV/Drop-Tank crossover matches Stage a3 silicon measurements.
-  REQUIRE(recommended_stage_a4_fused_gemv_max_m(12, 0) == 6);
+  // 2. Arch-tuned full-layer GEMV/Drop-Tank crossover (Stage a4+a5 silicon: SM120=4, SM89/SM86=8).
+  REQUIRE(recommended_stage_a4_fused_gemv_max_m(12, 0) == 4);
   REQUIRE(recommended_stage_a4_fused_gemv_max_m(8, 9) == 8);
   REQUIRE(recommended_stage_a4_fused_gemv_max_m(8, 6) == 8);
 

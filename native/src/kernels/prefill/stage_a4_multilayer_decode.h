@@ -98,6 +98,7 @@ cudaError_t launch_residual_add_fp16(const half* d_a, const half* d_b, half* d_o
 // Appends K, V slices from d_qkv[M, H+2*KV] into d_k_cache/d_v_cache at [kv_pos .. kv_pos+M-1]
 // (when write_kv == true) and computes exact causal GQA attention for each burst token m in [0..M-1]
 // attending over [0 .. kv_pos + m]. Guarantees M-token burst matches 1-by-1 decode bit-for-bit!
+// If d_kv_pos != nullptr, reads kv_pos dynamically from device memory (CUDA Graph capture safe!).
 cudaError_t launch_kv_append_and_causal_gqa_fp16(
     const half* d_qkv,
     half* d_k_cache,
@@ -111,7 +112,8 @@ cudaError_t launch_kv_append_and_causal_gqa_fp16(
     int n_kv_heads,
     int head_dim,
     bool write_kv,
-    cudaStream_t stream = nullptr);
+    cudaStream_t stream = nullptr,
+    const int* d_kv_pos = nullptr);
 
 // Stage a3.1 GPU KVarN (2026) per-channel variance-norm 3-bit KV quantization over middle tokens
 // [sink_tokens .. seq_len - recent_tokens), leaving sink + recent bit-exact FP16.
@@ -125,7 +127,8 @@ cudaError_t launch_kvarn_3bit_kv_quant_fp16(
     bool enabled,
     cudaStream_t stream = nullptr);
 
-// Executes a complete Stage a4 multi-layer forward step for M tokens starting at KV position `kv_pos`:
+// Executes a complete Stage a4 multi-layer forward step for M tokens starting at KV position `kv_pos`
+// (or dynamically at `*d_kv_pos` when `d_kv_pos != nullptr` for zero-recapture CUDA Graph replay!):
 //   - Follows `plan` deterministically across Pass-1 [0..n_layers-1] and optional Pass-2 loop subset.
 //   - Writes output hidden states [M, H] to `d_out_hidden`.
 //   - When !cfg.enabled (Toggle-OFF), runs stock cuBLAS FP16 across all n_layers with 0x0 PASS and
@@ -141,6 +144,7 @@ StageA4ForwardStats launch_stage_a4_multilayer_forward(
     int M,
     int kv_pos,
     const StageA4GpuScratch& scratch,
-    cudaStream_t stream = nullptr);
+    cudaStream_t stream = nullptr,
+    const int* d_kv_pos = nullptr);
 
 }  // namespace ingine::kernels::prefill

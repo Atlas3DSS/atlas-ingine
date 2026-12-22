@@ -8,19 +8,12 @@ namespace ingine::kernels::dense {
 
 namespace {
 
-__device__ __forceinline__ uint32_t extract_6bit_from_6words(const uint32_t w[6], int pair_idx) {
-  const int bit_pos = pair_idx * 6;
-  const int word_idx = bit_pos >> 5;
-  const int bit_off = bit_pos & 31;
-  uint32_t lo = w[word_idx] >> bit_off;
-  if (bit_off > 26) {
-    lo |= (w[word_idx + 1] << (32 - bit_off));
-  }
-  return lo & 63u;
-}
-
-// Tail-safe fused half2-SHMEM 3.000 bpw LUT GEMV:
-// Handles ANY K with K % 64 == 0 (including n_groups % 4 != 0 tail groups without OOB loads).
+// Zero-spill direct-shuffle 3.000 bpw LUT GEMV:
+// Each lane l in [0..31] handles 2D weight pair l (bit_pos = l*6), which spans at most TWO
+// uint32 words (lane_word and lane_word+1). Fetching ONLY those 2 words directly via __shfl_sync
+// eliminates the dynamic-indexed uint32_t w6[6] array (zero local-memory spills / 6-way muxes)
+// and cuts warp shuffles 3x (2 vs 6 per 64-weight group), while pre-converting s_cb[64] to float2
+// once per block removes half2->float2 conversions from the inner K loop.
 template <int M_FIXED>
 __global__ void gemv_3bpw_half2_shmem_tail_safe_kernel(
     const half* __restrict__ X,
@@ -31,9 +24,9 @@ __global__ void gemv_3bpw_half2_shmem_tail_safe_kernel(
     int M,
     int N,
     int K) {
-  __shared__ half2 s_cb[64];
+  __shared__ float2 s_cb[64];
   if (threadIdx.x < 64) {
-    s_cb[threadIdx.x] = cb_h2[threadIdx.x];
+    s_cb[threadIdx.x] = __half22float2(cb_h2[threadIdx.x]);
   }
   __syncthreads();
 
@@ -41,6 +34,13 @@ __global__ void gemv_3bpw_half2_shmem_tail_safe_kernel(
   const int warp_in_blk = threadIdx.x >> 5;
   const int n = blockIdx.x * (blockDim.x >> 5) + warp_in_blk;
   if (n >= N) return;
+
+  const int lane_bit = lane * 6;
+  const int lane_word = lane_bit >> 5;
+  const int lane_off = lane_bit & 31;
+  const bool lane_hi = (lane_off > 26);
+  const int lane_word_hi = lane_hi ? (lane_word + 1) : lane_word;
+  const int lane_shift_hi = 32 - lane_off;
 
   const int n_groups = K >> 6;
   const uint32_t* row_w = Wpack + static_cast<size_t>(n) * static_cast<size_t>(n_groups * 6);
@@ -50,24 +50,23 @@ __global__ void gemv_3bpw_half2_shmem_tail_safe_kernel(
 #pragma unroll
   for (int m = 0; m < M_FIXED; ++m) acc[m] = 0.0f;
 
-  for (int g0 = 0; g0 < n_groups; g0 += 4) {
-    const int rem = n_groups - g0;
-    const int valid_g = (rem >= 4) ? 4 : rem;
-    const int valid_words = valid_g * 6;
-    const uint32_t burst = (lane < valid_words) ? row_w[static_cast<size_t>(g0) * 6 + lane] : 0u;
-    const float sc4 = (lane < valid_g) ? __half2float(row_s[g0 + lane]) : 0.0f;
+  const int bulk_groups = n_groups & ~3;
+  // Fast branchless bulk loop: 4 groups (256 weights) per burst load
+  for (int g0 = 0; g0 < bulk_groups; g0 += 4) {
+    const uint32_t burst = (lane < 24) ? __ldg(row_w + static_cast<size_t>(g0) * 6 + lane) : 0u;
+    const float sc4 = (lane < 4) ? __half2float(__ldg(row_s + g0 + lane)) : 0.0f;
 
 #pragma unroll
     for (int u = 0; u < 4; ++u) {
-      if (u >= valid_g) break;
-      uint32_t w6[6];
-#pragma unroll
-      for (int i = 0; i < 6; ++i) {
-        w6[i] = __shfl_sync(0xFFFFFFFFu, burst, u * 6 + i);
-      }
+      const int u6 = u * 6;
+      const uint32_t w_lo = __shfl_sync(0xFFFFFFFFu, burst, u6 + lane_word);
+      const uint32_t w_hi = __shfl_sync(0xFFFFFFFFu, burst, u6 + lane_word_hi);
+      uint32_t idx = (w_lo >> lane_off);
+      if (lane_hi) idx |= (w_hi << lane_shift_hi);
+      idx &= 63u;
+
       const float sc = __shfl_sync(0xFFFFFFFFu, sc4, u);
-      const uint32_t idx = extract_6bit_from_6words(w6, lane);
-      const float2 wf = __half22float2(s_cb[idx]);
+      const float2 wf = s_cb[idx];
       const float wx = wf.x * sc;
       const float wy = wf.y * sc;
       const int k0 = ((g0 + u) << 6) + (lane << 1);
@@ -75,7 +74,40 @@ __global__ void gemv_3bpw_half2_shmem_tail_safe_kernel(
 #pragma unroll
       for (int m = 0; m < M_FIXED; ++m) {
         if (m < M) {
-          const float2 xf = __half22float2(*reinterpret_cast<const half2*>(X + static_cast<size_t>(m) * K + k0));
+          const float2 xf = __half22float2(__ldg(reinterpret_cast<const half2*>(X + static_cast<size_t>(m) * K + k0)));
+          acc[m] = fmaf(xf.x, wx, acc[m]);
+          acc[m] = fmaf(xf.y, wy, acc[m]);
+        }
+      }
+    }
+  }
+
+  // Tail-safe cleanup for remaining 1..3 groups when K % 256 != 0
+  if (bulk_groups < n_groups) {
+    const int valid_g = n_groups - bulk_groups;
+    const int valid_words = valid_g * 6;
+    const uint32_t burst = (lane < valid_words) ? __ldg(row_w + static_cast<size_t>(bulk_groups) * 6 + lane) : 0u;
+    const float sc4 = (lane < valid_g) ? __half2float(__ldg(row_s + bulk_groups + lane)) : 0.0f;
+#pragma unroll
+    for (int u = 0; u < 3; ++u) {
+      if (u >= valid_g) break;
+      const int u6 = u * 6;
+      const uint32_t w_lo = __shfl_sync(0xFFFFFFFFu, burst, u6 + lane_word);
+      const uint32_t w_hi = __shfl_sync(0xFFFFFFFFu, burst, u6 + lane_word_hi);
+      uint32_t idx = (w_lo >> lane_off);
+      if (lane_hi) idx |= (w_hi << lane_shift_hi);
+      idx &= 63u;
+
+      const float sc = __shfl_sync(0xFFFFFFFFu, sc4, u);
+      const float2 wf = s_cb[idx];
+      const float wx = wf.x * sc;
+      const float wy = wf.y * sc;
+      const int k0 = ((bulk_groups + u) << 6) + (lane << 1);
+
+#pragma unroll
+      for (int m = 0; m < M_FIXED; ++m) {
+        if (m < M) {
+          const float2 xf = __half22float2(__ldg(reinterpret_cast<const half2*>(X + static_cast<size_t>(m) * K + k0)));
           acc[m] = fmaf(xf.x, wx, acc[m]);
           acc[m] = fmaf(xf.y, wy, acc[m]);
         }
@@ -98,17 +130,17 @@ __global__ void gemv_3bpw_half2_shmem_tail_safe_kernel(
   }
 }
 
-// Tail-safe burst FP16 dequantizer for single reusable Layer Drop-Tank buffer:
-// Bounds-checks burst loads against total_groups so tail warps never OOB-read Wpack/Wscale.
+// Tail-safe zero-spill burst FP16 dequantizer for single reusable Layer Drop-Tank buffer:
+// Uses the same direct 2-shuffle extraction (bit-exact identical FP16 outputs, zero spills!).
 __global__ void dequant_3bpw_half2_shmem_tail_safe_kernel(
     const uint32_t* __restrict__ Wpack,
     const half* __restrict__ Wscale,
     const half2* __restrict__ cb_h2,
     half* __restrict__ Wout,
     int total_groups) {
-  __shared__ half2 s_cb[64];
+  __shared__ float2 s_cb[64];
   if (threadIdx.x < 64) {
-    s_cb[threadIdx.x] = cb_h2[threadIdx.x];
+    s_cb[threadIdx.x] = __half22float2(cb_h2[threadIdx.x]);
   }
   __syncthreads();
 
@@ -117,25 +149,33 @@ __global__ void dequant_3bpw_half2_shmem_tail_safe_kernel(
   const int g_base = warp_id * 4;
   if (g_base >= total_groups) return;
 
+  const int lane_bit = lane * 6;
+  const int lane_word = lane_bit >> 5;
+  const int lane_off = lane_bit & 31;
+  const bool lane_hi = (lane_off > 26);
+  const int lane_word_hi = lane_hi ? (lane_word + 1) : lane_word;
+  const int lane_shift_hi = 32 - lane_off;
+
   const int rem = total_groups - g_base;
   const int valid_g = (rem >= 4) ? 4 : rem;
   const int valid_words = valid_g * 6;
 
-  const uint32_t burst = (lane < valid_words) ? Wpack[static_cast<size_t>(g_base) * 6 + lane] : 0u;
-  const float sc4 = (lane < valid_g) ? __half2float(Wscale[g_base + lane]) : 0.0f;
+  const uint32_t burst = (lane < valid_words) ? __ldg(Wpack + static_cast<size_t>(g_base) * 6 + lane) : 0u;
+  const float sc4 = (lane < valid_g) ? __half2float(__ldg(Wscale + g_base + lane)) : 0.0f;
 
 #pragma unroll
   for (int u = 0; u < 4; ++u) {
     if (u >= valid_g) break;
     const int gid = g_base + u;
-    uint32_t w6[6];
-#pragma unroll
-    for (int i = 0; i < 6; ++i) {
-      w6[i] = __shfl_sync(0xFFFFFFFFu, burst, u * 6 + i);
-    }
+    const int u6 = u * 6;
+    const uint32_t w_lo = __shfl_sync(0xFFFFFFFFu, burst, u6 + lane_word);
+    const uint32_t w_hi = __shfl_sync(0xFFFFFFFFu, burst, u6 + lane_word_hi);
+    uint32_t idx = (w_lo >> lane_off);
+    if (lane_hi) idx |= (w_hi << lane_shift_hi);
+    idx &= 63u;
+
     const float sc = __shfl_sync(0xFFFFFFFFu, sc4, u);
-    const uint32_t idx = extract_6bit_from_6words(w6, lane);
-    const float2 wf = __half22float2(s_cb[idx]);
+    const float2 wf = s_cb[idx];
     const half2 out2 = __floats2half2_rn(wf.x * sc, wf.y * sc);
     half2* dst = reinterpret_cast<half2*>(Wout + static_cast<size_t>(gid) * 64);
     dst[lane] = out2;

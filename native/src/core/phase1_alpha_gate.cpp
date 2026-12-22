@@ -25,7 +25,7 @@ bool is_lower_hex(std::string_view s, std::size_t min_len, std::size_t max_len) 
 
 bool is_valid_stage(std::string_view s) noexcept {
   return s == "a0_bottom_prefill" || s == "a1_middle_loop" || s == "a2_top_head" ||
-         s == "a4_e2e_multilayer_decode";
+         s == "a4_e2e_multilayer_decode" || s == "a5_graphed_full_model_decode";
 }
 
 bool is_valid_primitive(std::string_view s) noexcept {
@@ -34,7 +34,8 @@ bool is_valid_primitive(std::string_view s) noexcept {
          s == "cubemap_droptank_async_refuel" || s == "stage_a1_separate_rmsnorm_loop" ||
          s == "stage_a2_bidir_collar_m43_ville" || s == "a3_kvarn_3bit_kv" ||
          s == "a3_wht64_8gon_ptq" || s == "a3_telescoping_spec_collar" ||
-         s == "a3_zerosum_middle_collar" || s == "a4_multilayer_decode_poc";
+         s == "a3_zerosum_middle_collar" || s == "a4_multilayer_decode_poc" ||
+         s == "a5_cuda_graph_multilayer_decode";
 }
 
 bool is_valid_direction(std::string_view s) noexcept {

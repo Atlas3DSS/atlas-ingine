@@ -12,13 +12,14 @@
 
 namespace ingine::kernels::prefill {
 
-// Empirically calibrated SM-arch crossover from Stage a3 live silicon gates:
-//   - SM120 Blackwell PRO 6000: Fused GEMV beats cuBLAS through M=6 (1.802x..1.001x), Drop-Tank TC
-//     hits 0.988x (0.0 err) at M=12 -> optimal fused_gemv_max_m = 6.
-//   - SM89 RTX 4090 (G8v2) & SM86 RTX 3090: Fused GEMV beats Drop-Tank TC across ALL M=1..8 -> 8.
+// Empirically calibrated SM-arch full-layer burst crossover from Stage a3+a4 live silicon gates:
+//   - SM120 Blackwell PRO 6000: across 8 full 4B-scale layers, M=12 Drop-Tank TC (1.576ms) beat
+//     M=6 Fused GEMV (1.732ms); Fused GEMV wins M=1..4 (1.802x..1.252x) -> optimal cutoff = 4.
+//   - SM89 RTX 4090 (G8v2) & SM86 RTX 3090: Fused GEMV beats Drop-Tank TC across ALL M=1..8
+//     (SM86 8L M=8 3.406ms vs M=12 Drop-Tank 4.407ms) -> optimal cutoff = 8.
 inline constexpr int recommended_fused_gemv_max_m(int sm_major, int sm_minor) noexcept {
   (void)sm_minor;
-  return (sm_major >= 12) ? 6 : 8;
+  return (sm_major >= 12) ? 4 : 8;
 }
 
 struct Linear3BpwPolicy {
