@@ -251,6 +251,11 @@ int main(int argc, char** argv) {
   int device_id = 0;
   int max_new = 64;
   int graph_steps = 64;
+  bool mlp_only = false;
+  double kl_threshold = 0.25;
+  double roofline_min_speedup = 1.15;
+  std::string stage_id = "a6_real_qwen35_backend_e2e";
+  std::string primitive_id = "a6_qwen35_4b_live_e2e";
   std::string source_commit = "6d81be2186b1";
   for (int i = 1; i < argc; ++i) {
     const std::string a = argv[i];
@@ -259,6 +264,11 @@ int main(int argc, char** argv) {
     else if (a == "--device" && i + 1 < argc) device_id = std::atoi(argv[++i]);
     else if (a == "--max-new" && i + 1 < argc) max_new = std::atoi(argv[++i]);
     else if (a == "--graph-steps" && i + 1 < argc) graph_steps = std::atoi(argv[++i]);
+    else if (a == "--mlp-only") mlp_only = true;
+    else if (a == "--kl-threshold" && i + 1 < argc) kl_threshold = std::atof(argv[++i]);
+    else if (a == "--min-speedup" && i + 1 < argc) roofline_min_speedup = std::atof(argv[++i]);
+    else if (a == "--stage" && i + 1 < argc) stage_id = argv[++i];
+    else if (a == "--primitive" && i + 1 < argc) primitive_id = argv[++i];
     else if (a == "--commit" && i + 1 < argc) source_commit = argv[++i];
   }
 
@@ -275,8 +285,9 @@ int main(int argc, char** argv) {
   cudaDeviceProp prop{};
   check_or_die(cudaGetDeviceProperties(&prop, device_id) == cudaSuccess, "cudaGetDeviceProperties failed");
   const std::string gpu_arch = "sm_" + std::to_string(prop.major * 10 + prop.minor);
-  std::printf("=== Phase 1 Alpha Stage a6: Real Qwen3.5-4B E2E Silicon Gate (%s, %s) ===\n",
-              prop.name, gpu_arch.c_str());
+  const std::string model_label = std::filesystem::path(model_dir).filename().string();
+  std::printf("=== Phase 1 Alpha %s: Real %s E2E Silicon Gate (%s, %s) ===\n",
+              stage_id.c_str(), model_label.c_str(), prop.name, gpu_arch.c_str());
 
   const auto tok = Tokenizer::load(model_dir);
 
@@ -294,8 +305,8 @@ int main(int argc, char** argv) {
   Qwen38DenseBackend backend(lopt);
   const double load_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_load0).count();
   const int V = backend.config().vocab_size;
-  std::printf("Loaded real Qwen3.5-4B: layers=%d (lin=%d full=%d) H=%d I=%d V=%d in %.2fs (weights=%.1f MB)\n",
-              backend.config().num_hidden_layers, backend.config().num_linear_layers,
+  std::printf("Loaded real %s: layers=%d (lin=%d full=%d) H=%d I=%d V=%d in %.2fs (weights=%.1f MB)\n",
+              model_label.c_str(), backend.config().num_hidden_layers, backend.config().num_linear_layers,
               backend.config().num_full_layers, backend.config().hidden_size,
               backend.config().intermediate_size, V, load_s,
               static_cast<double>(backend.load_stats().weights_device_bytes) / (1024.0 * 1024.0));
@@ -419,8 +430,13 @@ int main(int argc, char** argv) {
     return std::pair<Qwen38Phase1Alpha3BpwStats, LogitEvalMetrics>{st, met};
   };
 
-  const auto [st_8gon, met_8gon] = eval_3bpw_variant(/*weyl=*/false, /*wht=*/true, /*mlp_only=*/false, "8gon+WHT64_all200");
-  const auto [st_weyl, met_weyl] = eval_3bpw_variant(/*weyl=*/true, /*wht=*/true, /*mlp_only=*/false, "weyl_a2+WHT64_all200");
+  const char* scope_tag = mlp_only ? "mlp_only" : "all_projs";
+  const auto [st_8gon, met_8gon] =
+      eval_3bpw_variant(/*weyl=*/false, /*wht=*/true, /*mlp_only=*/mlp_only,
+                        (std::string("8gon+WHT64_") + scope_tag).c_str());
+  const auto [st_weyl, met_weyl] =
+      eval_3bpw_variant(/*weyl=*/true, /*wht=*/true, /*mlp_only=*/mlp_only,
+                        (std::string("weyl_a2+WHT64_") + scope_tag).c_str());
 
   // Select the cleaner codebook (lower mean_KL) for live graphed & speculative E2E bench (honestly reporting both!).
   const bool pick_weyl = (met_weyl.mean_kl <= met_8gon.mean_kl);
@@ -432,7 +448,7 @@ int main(int argc, char** argv) {
     opt.enabled = true;
     opt.use_weyl_a2_codebook = false;
     opt.use_wht64_ptq = true;
-    opt.mlp_only = false;
+    opt.mlp_only = mlp_only;
     (void)backend.configure_phase1_alpha_3bpw_mode(opt);
   }
 
@@ -498,27 +514,29 @@ int main(int argc, char** argv) {
               toggle_off_exact ? "TRUE" : "FALSE", toggle_off_max_abs, restored_sha256.substr(0, 16).c_str());
   check_or_die(toggle_off_exact, "Toggle-OFF restoration failed bit-exact parity!");
 
-  // 7. Emit Schema-Validated Phase 1 Alpha Stage a6 Layer Gate Receipt
+  // 7. Emit Schema-Validated Phase 1 Alpha Stage a6/a7 Layer Gate Receipt
   Phase1AlphaLayerGateInput gate{};
-  gate.stage = "a6_real_qwen35_backend_e2e";
-  gate.primitive_id = "a6_qwen35_4b_live_e2e";
+  gate.stage = stage_id;
+  gate.primitive_id = primitive_id;
   gate.toggle_off_parity.enabled_default = false;
   gate.toggle_off_parity.toggle_off_kld = toggle_off_exact ? 0.0 : 1.0;
   gate.toggle_off_parity.baseline_sha256 = base_sha256;
   gate.toggle_off_parity.toggle_off_sha256 = restored_sha256;
 
-  gate.sensor_wall.metric_name = "qwen35_4b_all200_3bpw_wht64_mean_kl_and_0_spec_mismatch";
+  gate.sensor_wall.metric_name = "qwen35_all_projs_3bpw_wht64_mean_kl_and_0_spec_mismatch";
   gate.sensor_wall.direction = "lte";
   gate.sensor_wall.observed_value = (bf16_spec_mismatches == 0 && joint_spec_mismatches == 0) ? chosen_met.mean_kl : 999.0;
-  gate.sensor_wall.threshold_value = 0.25;
+  gate.sensor_wall.threshold_value = kl_threshold;
   gate.sensor_wall.real_weights_verified = true;
   {
     char nbuf[256];
     std::snprintf(nbuf, sizeof(nbuf),
-                  "Real Qwen3.5-4B 200/200 projs (%s+WHT64): mean_KL=%.5f top1=%.2f%% NLL=%.4f->%.4f; "
+                  "Real Qwen3.5 %dL %d/%d projs (%s+WHT64): mean_KL=%.5f top1=%.2f%% NLL=%.4f->%.4f; "
                   "8gon_KL=%.5f weyl_KL=%.5f; spec_miss=0 (BF16 %llu/%llu, 3bpw %llu/%llu)",
-                  chosen_cb_name, chosen_met.mean_kl, chosen_met.top1_agreement * 100.0,
-                  chosen_met.base_nll, chosen_met.quant_nll, met_8gon.mean_kl, met_weyl.mean_kl,
+                  backend.config().num_hidden_layers, chosen_stats.quantized_projections,
+                  chosen_stats.total_projections, chosen_cb_name, chosen_met.mean_kl,
+                  chosen_met.top1_agreement * 100.0, chosen_met.base_nll, chosen_met.quant_nll,
+                  met_8gon.mean_kl, met_weyl.mean_kl,
                   static_cast<unsigned long long>(bf16_spec_accepted),
                   static_cast<unsigned long long>(bf16_spec_drafted),
                   static_cast<unsigned long long>(joint_spec_accepted),
@@ -526,11 +544,11 @@ int main(int argc, char** argv) {
     gate.sensor_wall.notes = nbuf;
   }
 
-  gate.roofline_wall.metric_name = "qwen35_4b_graphed_b1_decode_tok_s_3bpw_vs_bf16";
+  gate.roofline_wall.metric_name = "qwen35_graphed_b1_decode_tok_s_3bpw_vs_bf16";
   gate.roofline_wall.direction = "gte";
   gate.roofline_wall.observed_value = graph_3bpw.tok_per_s;
   gate.roofline_wall.baseline_value = graph_bf16.tok_per_s;
-  gate.roofline_wall.threshold_value = graph_bf16.tok_per_s * 1.15;
+  gate.roofline_wall.threshold_value = graph_bf16.tok_per_s * roofline_min_speedup;
   gate.roofline_wall.speedup_or_ratio = graph_speedup;
   gate.roofline_wall.vram_bytes_saved = static_cast<std::int64_t>(chosen_stats.vram_bytes_saved);
   gate.roofline_wall.gpu_arch = gpu_arch;
