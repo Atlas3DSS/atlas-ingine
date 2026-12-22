@@ -3,12 +3,14 @@
 //   - Native Elastic Quant GEMV/GEMM (NVFP4 4.50 b/w, ATLAS3 3.50 b/w, ATLAS2 2.50 b/w)
 //   - Hyper-Connections (grouped RMSNorm, low-rank gate collapse, 2*sigmoid combine)
 //   - PLE Layer-1 step (signed-sqrt sigmoid gate + dilated causal depthwise conv1d + SiLU)
-//   - Gated DeltaNet with sigmoid output gate (causal conv1d+SiLU, L2 norm, exact FP32 delta rule)
+//   - Gated DeltaNet with sigmoid output gate (causal conv1d+SiLU, L2 norm, exact FP32 delta rule except default
+//     BF16 Tensor Core prefill on sm_80+ for m >= 64; see gdn_prefill_sigmoid_f32_cuda / INGINE_QWEN4EXP_GDN_TC=0)
 //   - Full Attention + QSA block-4 sparse indexer (partial NeoX RoPE, Q/K RMSNorm, gated GQA)
 //   - Top-K Softmax MoE router + SwiGLU expert accumulation + sigmoid-gated shared expert
 //
 // Strictly portable across SM70 (Volta V100) through SM120a (Blackwell PRO 6000) using FP32 activations
-// at operator boundaries for deterministic exact parity against qwen4exp_cpu_ops and llama.cpp.
+// at operator boundaries for parity against qwen4exp_cpu_ops and llama.cpp (exact FP32 GDN prefill parity
+// requires INGINE_QWEN4EXP_GDN_TC=0 on sm_80+).
 #pragma once
 
 #include "backends/qwen4exp/qwen4exp_config.h"
@@ -204,13 +206,21 @@ void gdn_step_sigmoid_f32_cuda(const float* qkv_mixed, const float* z_vdim, cons
                                float* recurrent_state, float* conv_tmp, float* out_vdim, cudaStream_t stream,
                                bool repeat_interleave = false);
 
-// Batched Gated DeltaNet prefill over `m` tokens (exact recurrent equivalence to `m` single-token steps):
-//   qkv_mixed/conv_tmp [m, conv_dim], z_vdim/out_vdim [m, v_dim], alpha/beta_raw [m, num_v_heads].
 // Zero-copy coalesced (kern-1)-tap GDN conv1d ring buffer inside the existing [kern, conv_dim] state buffer
 // (rows [0..kern-2] hold coalesced taps; row kern-1 holds per-channel device-resident ring_head).
 void gdn_conv1d_silu_ring_prefill_f32_cuda(const float* qkv_mixed, const float* ssm_conv_weight, float* conv_state_ring,
                                            float* out_seq, int m, int conv_dim, int conv_kernel, cudaStream_t stream);
 
+// Batched Gated DeltaNet prefill over `m` tokens:
+//   qkv_mixed/conv_tmp [m, conv_dim], z_vdim/out_vdim [m, v_dim], alpha/beta_raw [m, num_v_heads].
+// On sm_80+ with PTX/binary >= 80, head_dim == 128, num_v_heads == 2 * num_k_heads, and m >= 64, complete 64-token
+// chunks use an L2-striped BF16 Tensor Core WY scan (approximate BF16 matmul precision; rel output diff < 3.4e-3 and
+// recurrent state max-abs diff < 2.6e-4 measured on synthetic inputs for m in {64, 100, 1088} on sm_89; trailing
+// m % 64 tokens use scalar FP32). Falls back to exact FP32 scalar recurrence on any of: HIP builds,
+// INGINE_QWEN4EXP_GDN_TC=0, sm_<80 or PTX/binary <80, m < 64, head_dim != 128, num_v_heads != 2*num_k_heads, active
+// CUDA graph capture on `stream`, missing CUDA memory pools, insufficient opt-in SMEM, misaligned `conv_tmp`,
+// `cudaMallocAsync` OOM, or a failed kernel-attribute or stream-capture-status query. Set INGINE_QWEN4EXP_GDN_TC=0 for
+// deterministic exact FP32 recurrence matching `m` single-token steps regardless of chunk boundaries or VRAM headroom.
 void gdn_prefill_sigmoid_f32_cuda(const float* qkv_mixed, const float* z_vdim, const float* alpha_vheads,
                                   const float* beta_raw_vheads, const float* ssm_conv_weight, const float* ssm_dt_bias,
                                   const float* ssm_a_neg, const float* ssm_norm_weight, float rms_eps, int m,
@@ -218,12 +228,25 @@ void gdn_prefill_sigmoid_f32_cuda(const float* qkv_mixed, const float* z_vdim, c
                                   float* recurrent_state, float* conv_tmp, float* out_vdim, cudaStream_t stream,
                                   bool use_conv_ring = false, bool repeat_interleave = false);
 
+// Monotonic diagnostic counter of L2-striped BF16 Tensor Core GDN prefill dispatches (0 on pre-sm_80 or TC=0).
+std::uint64_t gdn_tc_prefill_launch_count_cuda() noexcept;
+
+// True iff the current CUDA device & compiled kernel binary/PTX support the BF16 Tensor Core GDN prefill path.
+bool gdn_tc_prefill_supported_cuda() noexcept;
+
 // On-GPU exact QSA top-K block selection (zero host syncs, bit-exact match to CPU stable_sort):
 //   All incomplete tail positions [n_blocks * compress_ratio .. pos] are always selected first,
 //   followed by the highest-scoring complete blocks (tie-broken by smaller block index).
 //   Writes `min(pos + 1, width)` ascending token indices into `selected_positions_out`.
 void qsa_select_top_k_positions_cuda(const float* block_scores, int n_blocks, int compress_ratio, int pos, int width,
                                      std::int32_t* selected_positions_out, cudaStream_t stream);
+
+// Policy-aware QSA block selector (pins leading sink_tokens and trailing local_tokens, selects top-K middle blocks
+// via 12+10+10-bit radix descent with tie-break by smaller block index, preserves incomplete tail tokens, and
+// pads trailing slots up to `pad_width` with -1).
+void qsa_select_policy_positions_cuda(const float* block_scores, int n_blocks, int compress_ratio, int pos,
+                                      int top_k_budget, int pad_width, int sink_tokens, int local_tokens,
+                                      std::int32_t* selected_positions_out, cudaStream_t stream);
 
 // QSA indexer scoring kernel (appends raw k_idx at `pos`, computes block-4 pooled scores on GPU when sparse).
 // Writes `n_blocks` block scores to `block_scores_out` (caller selects top blocks + tail, or dense when n_kv <= width).
