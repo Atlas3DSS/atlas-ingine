@@ -21,6 +21,7 @@
 #include "ingine/belief_isa.h"
 #include "ingine/graph_peel.h"
 #include "ingine/platonic_catalog.h"
+#include "ingine/residual_lattice_gate.h"
 #include "ingine/robot_glass_gate.h"
 #include "ingine/visual_diphthongs.h"
 #include "ingine/wave37_contracts.h"
@@ -467,6 +468,53 @@ int main(int argc, char** argv) {
       }
       const auto p = ingine::wave37::run_belief_isa_preset(q);
       std::cout << ingine::wave37::emit_belief_isa_json(p).dump(2) << '\n';
+      return 0;
+    }
+    if (cmd == "--residual-lattice-gate") {
+      ingine::wave37::ResidualLatticeGateQuery q;
+      for (int i = 2; i < argc; ++i) {
+        const std::string_view arg = argv[i];
+        if (arg == "--scenario" && i + 1 < argc) q.scenario = argv[++i];
+        else if (arg == "--enabled" && i + 1 < argc) {
+          const std::string_view v = argv[++i];
+          q.enabled = !(v == "0" || v == "false");
+        } else if (arg == "--z4-max" && i + 1 < argc) q.z4_max = std::stod(argv[++i]);
+        else if (arg == "--z-axial-max" && i + 1 < argc) q.z_axial_max = std::stod(argv[++i]);
+        else if (arg == "--n-rings" && i + 1 < argc) q.n_rings = std::stoi(argv[++i]);
+        else {
+          std::cerr << "Unknown --residual-lattice-gate option: " << arg << '\n';
+          return 2;
+        }
+      }
+      const auto p = ingine::wave37::run_residual_lattice_gate_preset(q);
+      std::cout << ingine::wave37::emit_residual_lattice_gate_json(p).dump(2) << '\n';
+      return 0;
+    }
+    if (cmd == "--residual-lattice-eval-bin") {
+      if (argc < 7) {
+        std::cerr << "--residual-lattice-eval-bin requires <H> <W> <C> <out_f64> <base_f64>\n";
+        return 2;
+      }
+      const int H = std::stoi(argv[2]);
+      const int W = std::stoi(argv[3]);
+      const int C = std::stoi(argv[4]);
+      const std::size_t n = static_cast<std::size_t>(H) * static_cast<std::size_t>(W) * static_cast<std::size_t>(C);
+      std::vector<double> out_buf(n), base_buf(n);
+      std::ifstream f1(argv[5], std::ios::binary);
+      std::ifstream f2(argv[6], std::ios::binary);
+      if (!f1.read(reinterpret_cast<char*>(out_buf.data()), static_cast<std::streamsize>(n * sizeof(double))) ||
+          !f2.read(reinterpret_cast<char*>(base_buf.data()), static_cast<std::streamsize>(n * sizeof(double)))) {
+        throw std::runtime_error("Failed reading f64 binary image inputs");
+      }
+      const auto r = ingine::wave37::evaluate_residual_lattice_gate_raw(out_buf.data(), base_buf.data(), H, W, C);
+      std::cout << nlohmann::json{
+          {"enabled", r.enabled},
+          {"z_4fold", r.z_4fold},
+          {"z_axial", r.z_axial},
+          {"nyquist_corner_z", r.nyquist_corner_z},
+          {"pass_gate", r.pass_gate},
+          {"toggle_off_exact_diff", r.toggle_off_exact_diff},
+      }.dump(2) << '\n';
       return 0;
     }
     std::cerr << "Unknown option: " << cmd << '\n';

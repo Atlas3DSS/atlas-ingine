@@ -208,6 +208,7 @@ target_sources(ingine_core PRIVATE
   platonic_catalog.cpp
   platonic_ddb_pop.cpp
   plovl_store.cpp
+  residual_lattice_gate.cpp
   robot_glass_gate.cpp
   thermal_kv_multi.cpp
   visual_diphthongs.cpp

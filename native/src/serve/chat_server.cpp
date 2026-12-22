@@ -2,6 +2,7 @@
 
 #include "ingine/belief_isa.h"
 #include "ingine/platonic_catalog.h"
+#include "ingine/residual_lattice_gate.h"
 #include "ingine/robot_glass_gate.h"
 #include "ingine/visual_diphthongs.h"
 
@@ -2616,6 +2617,24 @@ void ChatServer::handle_get(const httplib::Request& req, httplib::Response& res)
       send_json(res, 200, ingine::wave37::emit_belief_isa_json(payload));
     } catch (const std::exception& ex) {
       send_error(res, 400, std::string("invalid /v1/platonic/belief-isa query: ") + ex.what());
+    }
+  } else if (path == "/v1/platonic/residual-lattice-gate") {
+    try {
+      ingine::wave37::ResidualLatticeGateQuery q;
+      if (req.has_param("scenario") && !req.get_param_value("scenario").empty()) {
+        q.scenario = req.get_param_value("scenario");
+      }
+      if (req.has_param("enabled")) {
+        const std::string v = req.get_param_value("enabled");
+        q.enabled = !(v == "0" || v == "false");
+      }
+      if (req.has_param("z4_max")) q.z4_max = std::stod(req.get_param_value("z4_max"));
+      if (req.has_param("z_axial_max")) q.z_axial_max = std::stod(req.get_param_value("z_axial_max"));
+      if (req.has_param("n_rings")) q.n_rings = std::stoi(req.get_param_value("n_rings"));
+      const auto payload = ingine::wave37::run_residual_lattice_gate_preset(q);
+      send_json(res, 200, ingine::wave37::emit_residual_lattice_gate_json(payload));
+    } catch (const std::exception& ex) {
+      send_error(res, 400, std::string("invalid /v1/platonic/residual-lattice-gate query: ") + ex.what());
     }
   } else if (path == "/v1/ledger/status") {
     send_json(res, 200, verified_ledger_status_json(verified_ledger_->status()));

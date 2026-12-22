@@ -1,0 +1,158 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://atlas3dss.dev/schemas/residual-lattice-gate.v1.json",
+  "title": "Atlas Native-1x Full-Nyquist Residual Lattice Witness QA Gate Contract (W10-22E v2 / v1)",
+  "description": "Fail-closed Draft 2020-12 contract for native-1x VAE/Platonic key minting and visual QA lattice checks (Atlas3DSS/visual-diphthongs@d7357cfa7e19, W10-22E v2.1).",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "certifies_zero_unknowns",
+    "external_api_calls",
+    "zero_pickle",
+    "source_repo",
+    "source_commit",
+    "native_1x_resolution",
+    "pixel_space_masking_before_fft",
+    "honest_witness_note",
+    "config",
+    "active_result",
+    "qa_probes"
+  ],
+  "properties": {
+    "schema_version": {
+      "const": "residual_lattice_gate/v1"
+    },
+    "certifies_zero_unknowns": {
+      "const": false
+    },
+    "external_api_calls": {
+      "const": 0
+    },
+    "zero_pickle": {
+      "const": true
+    },
+    "source_repo": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128
+    },
+    "source_commit": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{7,40}$"
+    },
+    "native_1x_resolution": {
+      "const": true
+    },
+    "pixel_space_masking_before_fft": {
+      "const": false
+    },
+    "honest_witness_note": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 512
+    },
+    "config": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "scenario",
+        "enabled",
+        "z4_max",
+        "z_axial_max",
+        "n_rings",
+        "height",
+        "width"
+      ],
+      "properties": {
+        "scenario": {
+          "type": "string",
+          "enum": ["clean", "stride2", "stride4", "band1d", "framer4mat", "odd63x65"]
+        },
+        "enabled": { "type": "boolean" },
+        "z4_max": { "type": "number", "exclusiveMinimum": 0.0 },
+        "z_axial_max": { "type": "number", "exclusiveMinimum": 0.0 },
+        "n_rings": { "type": "integer", "minimum": 1, "maximum": 128 },
+        "height": { "type": "integer", "minimum": 16, "maximum": 4096 },
+        "width": { "type": "integer", "minimum": 16, "maximum": 4096 }
+      }
+    },
+    "active_result": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "enabled",
+        "z_4fold",
+        "z_axial",
+        "nyquist_corner_z",
+        "pass_gate",
+        "toggle_off_exact_diff",
+        "eval_ms"
+      ],
+      "allOf": [
+        {
+          "if": {
+            "properties": { "enabled": { "const": false } },
+            "required": ["enabled"]
+          },
+          "then": {
+            "properties": {
+              "z_4fold": { "const": 0.0 },
+              "z_axial": { "const": 0.0 },
+              "nyquist_corner_z": { "const": 0.0 },
+              "pass_gate": { "const": true },
+              "toggle_off_exact_diff": { "const": 0.0 }
+            }
+          }
+        }
+      ],
+      "properties": {
+        "enabled": { "type": "boolean" },
+        "z_4fold": { "type": "number", "minimum": 0.0 },
+        "z_axial": { "type": "number", "minimum": 0.0 },
+        "nyquist_corner_z": { "type": "number", "minimum": 0.0 },
+        "pass_gate": { "type": "boolean" },
+        "toggle_off_exact_diff": { "const": 0.0 },
+        "eval_ms": { "type": "number", "minimum": 0.0 }
+      }
+    },
+    "qa_probes": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "clean_z4",
+        "clean_pass",
+        "stride2_3_255_z4",
+        "stride2_3_255_caught",
+        "stride4_3_255_z4",
+        "stride4_3_255_caught",
+        "band1d_3_255_z_axial",
+        "band1d_3_255_caught",
+        "framer4mat_z4",
+        "framer4mat_pass",
+        "odd63x65_stride4_z4",
+        "odd63x65_stride4_caught",
+        "odd_reflection_max_freq_err",
+        "nan_rejected_fail_closed",
+        "toggle_off_exact_zero"
+      ],
+      "properties": {
+        "clean_z4": { "type": "number", "minimum": 0.0 },
+        "clean_pass": { "const": true },
+        "stride2_3_255_z4": { "type": "number", "minimum": 0.0 },
+        "stride2_3_255_caught": { "const": true },
+        "stride4_3_255_z4": { "type": "number", "minimum": 0.0 },
+        "stride4_3_255_caught": { "const": true },
+        "band1d_3_255_z_axial": { "type": "number", "minimum": 0.0 },
+        "band1d_3_255_caught": { "const": true },
+        "framer4mat_z4": { "type": "number", "minimum": 0.0 },
+        "framer4mat_pass": { "type": "boolean" },
+        "odd63x65_stride4_z4": { "type": "number", "minimum": 0.0 },
+        "odd63x65_stride4_caught": { "const": true },
+        "odd_reflection_max_freq_err": { "const": 0.0 },
+        "nan_rejected_fail_closed": { "const": true },
+        "toggle_off_exact_zero": { "const": true }
+      }
+    }
+  }
+}
