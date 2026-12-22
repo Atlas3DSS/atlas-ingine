@@ -6661,7 +6661,8 @@ Qwen38DenseBackend::Qwen38DenseBackend(const Qwen38DenseLoadOptions& options)
       ingine::kernels::dense::build_8gon_codebook_half2(h_cb);
     }
     impl_->p1_cb_h2.allocate(64u);
-    CUDA_CHECK(cudaMemcpy(impl_->p1_cb_h2.ptr, h_cb, 64u * sizeof(__half2), cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpyAsync(impl_->p1_cb_h2.ptr, h_cb, 64u * sizeof(__half2), cudaMemcpyHostToDevice, impl_->ctx.stream));
+    CUDA_CHECK(cudaStreamSynchronize(impl_->ctx.stream));
     impl_->p1_wpack_arena.allocate(stream_wpack_words);
     impl_->p1_wscale_arena.allocate(stream_wscale_elems);
     stream_stage_bf16.allocate(stream_max_w_elems);
@@ -6741,7 +6742,7 @@ Qwen38DenseBackend::Qwen38DenseBackend(const Qwen38DenseLoadOptions& options)
         const std::uint64_t dst_off = s0 - tg.file_begin;
         if (tg.stream_3bpw_idx >= 0) {
           auto* stage_u8 = reinterpret_cast<std::uint8_t*>(stream_stage_bf16.ptr);
-          CUDA_CHECK(cudaMemcpy(stage_u8 + dst_off, src, n, cudaMemcpyHostToDevice));
+          CUDA_CHECK(cudaMemcpyAsync(stage_u8 + dst_off, src, n, cudaMemcpyHostToDevice, impl_->ctx.stream));
           if (s1 == tg.file_end) {
             const auto tq0 = std::chrono::steady_clock::now();
             const auto& stg = stream_3bpw_targets[static_cast<std::size_t>(tg.stream_3bpw_idx)];
@@ -6842,6 +6843,8 @@ Qwen38DenseBackend::Qwen38DenseBackend(const Qwen38DenseLoadOptions& options)
     CUDA_CHECK(cudaMemcpy(impl_->f32_arena.ptr, host_f32_all.data(), f32_total_elems * sizeof(float),
                           cudaMemcpyHostToDevice));
   }
+  // Ensure all legacy stream-0 weight/f32 H2D transfers are fully visible to non-blocking ctx.stream.
+  CUDA_CHECK(cudaDeviceSynchronize());
 
   // Resolve device pointers inside arenas.
   const std::uint8_t* wbase = impl_->weights_arena.ptr;

@@ -465,9 +465,12 @@ int main(int argc, char** argv) {
                  "2K needle must lie strictly inside [8 .. seq-64)");
   }
 
-  const std::string long_eval_text = needles[1].prompt +
-      "385914\nSummary of verified telemetry findings and archival audit records across all eight stations: "
-      "the mirror housing remained thermally stabilized while optical bench drift stayed below tolerance.";
+  // Clean 2,150+ token long-context prose continuation for 32-token teacher-forced KL (no contradictory
+  // "ONLY 6 digits" + <think> instruction right before prose continuation).
+  const std::string archive_body = needles[1].prompt.substr(0, needles[1].prompt.find("\nQuestion:"));
+  const std::string long_eval_text = archive_body +
+      "\nArchive Summary: Across all eight monitoring stations, the mirror housing remained thermally stabilized "
+      "while optical bench drift and seismic attenuation stayed well within established archival tolerances.";
   const std::vector<std::int32_t> eval_ids = tok.encode(long_eval_text, /*add_special=*/false);
   check_or_die(eval_ids.size() >= 1950u, "2K eval sequence must be >= 1,950 tokens");
   const int eval_split = static_cast<int>(eval_ids.size()) - 33;
