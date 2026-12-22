@@ -11174,13 +11174,15 @@ void register_qwen38_cuda_backend() {
                                           "' (expected off|8gon|weyl_a2)");
             }
             p1_opt.use_wht64_ptq = options.phase1_3bpw_wht64;
-            p1_opt.mlp_only = options.phase1_3bpw_mlp_only;
+            const bool auto_narrow_mlp_only = (!options.phase1_3bpw_mlp_only && backend->config().hidden_size < 2048);
+            p1_opt.mlp_only = options.phase1_3bpw_mlp_only || auto_narrow_mlp_only;
             const auto st = backend->configure_phase1_alpha_3bpw_mode(p1_opt);
             ingine::engine::server_log().info(
-                "qwen38-dense: Phase 1 Alpha 3.000 bpw active (cb={}, wht64={}, projs={}/{}, saved={:.2f} GB, "
-                "quant={:.1f} ms, fused_gemv_max_m={})",
-                options.phase1_3bpw_mode, p1_opt.use_wht64_ptq ? "on" : "off", st.quantized_projections,
-                st.total_projections, static_cast<double>(st.vram_bytes_saved) / 1e9, st.quant_ms, st.fused_gemv_max_m);
+                "qwen38-dense: Phase 1 Alpha 3.000 bpw active (cb={}, wht64={}, mlp_only={}{}, projs={}/{}, "
+                "saved={:.2f} GB, quant={:.1f} ms, fused_gemv_max_m={})",
+                options.phase1_3bpw_mode, p1_opt.use_wht64_ptq ? "on" : "off", p1_opt.mlp_only ? "on" : "off",
+                auto_narrow_mlp_only ? ":auto_H<2048" : "", st.quantized_projections, st.total_projections,
+                static_cast<double>(st.vram_bytes_saved) / 1e9, st.quant_ms, st.fused_gemv_max_m);
           }
           return backend;
         },
