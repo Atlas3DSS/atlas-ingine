@@ -379,6 +379,7 @@ struct CopySpec {
   bool to_device = true;
   std::uint64_t dev_offset = 0;
   std::vector<std::uint8_t>* host_dst = nullptr;
+  int stream_3bpw_idx = -1;
 };
 
 struct ActiveTarget {
@@ -387,6 +388,7 @@ struct ActiveTarget {
   bool to_device = true;
   std::uint64_t dev_offset = 0;
   std::vector<std::uint8_t>* host_dst = nullptr;
+  int stream_3bpw_idx = -1;
 };
 
 struct HostScalarEntry {
@@ -6499,12 +6501,73 @@ Qwen38DenseBackend::Qwen38DenseBackend(const Qwen38DenseLoadOptions& options)
   std::vector<PlannedProj> planned_projs;
   planned_projs.reserve(static_cast<std::size_t>(c.num_hidden_layers) * 9u + 1u);
 
+  // Stage a9 opt-in Zero-Peak Streaming 3.000 bpw load: quantize eligible BF16 layer projections
+  // directly from a ~45 MiB single-matrix staging buffer into p1_wpack_arena/p1_wscale_arena during
+  // safetensors streaming so peak physical VRAM never allocates the 7.1 GiB BF16 projection arena.
+  const bool stream_3bpw_requested =
+      options.phase1_3bpw.enabled && options.phase1_3bpw.streaming_load && !impl_->use_tc_sm120 && !impl_->use_cublas_nvfp4;
+  bool stream_3bpw_mlp_only = options.phase1_3bpw.mlp_only;
+  int stream_3bpw_eff_max_m = 0;
+  if (stream_3bpw_requested) {
+    ingine::phase1::validate_phase1_3bpw_ptq_eligibility("qwen3_5", /*has_qat_or_flea_weights=*/false);
+    if (!options.phase1_3bpw.mlp_only && c.hidden_size < 2048) {
+      stream_3bpw_mlp_only = true;
+    }
+    cudaDeviceProp sprop{};
+    int sm_major = 8;
+    if (cudaGetDeviceProperties(&sprop, options.device_id) == cudaSuccess) {
+      sm_major = sprop.major;
+    }
+    stream_3bpw_eff_max_m = (options.phase1_3bpw.fused_gemv_max_m > 0)
+                                ? std::clamp(options.phase1_3bpw.fused_gemv_max_m, 1, 8)
+                                : ((sm_major >= 12) ? 4 : 8);
+  }
+  struct Stream3BpwTarget {
+    DevProj* dst = nullptr;
+    std::size_t wp_off = 0;
+    std::size_t ws_off = 0;
+    int n_rows = 0;
+    int in_cols = 0;
+  };
+  std::vector<Stream3BpwTarget> stream_3bpw_targets;
+  std::size_t stream_wpack_words = 0;
+  std::size_t stream_wscale_elems = 0;
+  std::size_t stream_max_w_elems = 0;
+  std::size_t stream_max_k = 0;
+  std::uint64_t stream_orig_bf16_bytes = 0;
+  int stream_total_layer_projs = 0;
+
   const bool is_elastic = !m.elastic_profile.empty();
-  auto plan_proj = [&](const std::string& prefix, int out_f, int in_f, Qwen38LinearQuantKind default_q, DevProj* dst) {
+  auto plan_proj = [&](const std::string& prefix, int out_f, int in_f, Qwen38LinearQuantKind default_q, DevProj* dst,
+                       bool is_layer_proj = true, bool is_mlp = false) {
     const Qwen38LinearQuantKind q = m.quant_for(prefix, default_q);
     dst->out_features = out_f;
     dst->in_features = in_f;
     dst->quant = q;
+    if (is_layer_proj) ++stream_total_layer_projs;
+    const bool use_stream_3bpw = stream_3bpw_requested && is_layer_proj && (q == Qwen38LinearQuantKind::Bf16) &&
+                                 (!stream_3bpw_mlp_only || is_mlp) && (out_f >= 64) && (in_f >= 64) &&
+                                 ((in_f % 64) == 0);
+    if (use_stream_3bpw) {
+      const auto it = m.active_tensors.find(prefix + ".weight");
+      if (it == m.active_tensors.end()) throw std::invalid_argument("missing active tensor: " + prefix + ".weight");
+      const std::size_t N = static_cast<std::size_t>(out_f);
+      const std::size_t K = static_cast<std::size_t>(in_f);
+      const std::uint64_t expect_bf16_bytes = static_cast<std::uint64_t>(N * K) * sizeof(__nv_bfloat16);
+      if (it->second.byte_size() != expect_bf16_bytes) {
+        throw std::invalid_argument("streaming 3bpw tensor byte size mismatch for " + prefix + ".weight");
+      }
+      const std::size_t groups = N * (K >> 6);
+      const int idx = static_cast<int>(stream_3bpw_targets.size());
+      stream_3bpw_targets.push_back(Stream3BpwTarget{dst, stream_wpack_words, stream_wscale_elems, out_f, in_f});
+      stream_wpack_words += groups * 6u;
+      stream_wscale_elems += groups;
+      stream_max_w_elems = std::max(stream_max_w_elems, N * K);
+      stream_max_k = std::max(stream_max_k, K);
+      stream_orig_bf16_bytes += expect_bf16_bytes;
+      copy_specs.emplace(prefix + ".weight", CopySpec{&it->second, true, 0ull, nullptr, idx});
+      return;
+    }
     PlannedProj pp;
     pp.dst = dst;
     pp.main_off = plan_dev(prefix + ".weight");
@@ -6532,7 +6595,8 @@ Qwen38DenseBackend::Qwen38DenseBackend(const Qwen38DenseLoadOptions& options)
   }
   const std::uint64_t norm_off = plan_dev("model.language_model.norm.weight");
   if (!c.tie_word_embeddings) {
-    plan_proj("lm_head", c.vocab_size, c.hidden_size, c.lm_head_quant(), &impl_->lm_head);
+    plan_proj("lm_head", c.vocab_size, c.hidden_size, c.lm_head_quant(), &impl_->lm_head,
+              /*is_layer_proj=*/false, /*is_mlp=*/false);
   }
 
   impl_->layers.resize(static_cast<std::size_t>(c.num_hidden_layers));
@@ -6557,27 +6621,54 @@ Qwen38DenseBackend::Qwen38DenseBackend(const Qwen38DenseLoadOptions& options)
           attn + ".conv1d.weight",
           static_cast<std::size_t>(c.linear_conv_dim()) * static_cast<std::size_t>(c.linear_conv_kernel_dim));
       lo.lin_norm = plan_f32_vec(attn + ".norm.weight", static_cast<std::size_t>(c.linear_value_head_dim));
-      plan_proj(attn + ".in_proj_a", c.linear_num_value_heads, c.hidden_size, Qwen38LinearQuantKind::Bf16, &l.in_proj_a);
-      plan_proj(attn + ".in_proj_b", c.linear_num_value_heads, c.hidden_size, Qwen38LinearQuantKind::Bf16, &l.in_proj_b);
-      plan_proj(attn + ".in_proj_qkv", c.linear_conv_dim(), c.hidden_size, c.linear_attn_quant(), &l.in_proj_qkv);
-      plan_proj(attn + ".in_proj_z", c.linear_value_dim(), c.hidden_size, c.linear_attn_quant(), &l.in_proj_z);
-      plan_proj(attn + ".out_proj", c.hidden_size, c.linear_value_dim(), c.linear_attn_quant(), &l.out_proj);
+      plan_proj(attn + ".in_proj_a", c.linear_num_value_heads, c.hidden_size, Qwen38LinearQuantKind::Bf16, &l.in_proj_a, true, false);
+      plan_proj(attn + ".in_proj_b", c.linear_num_value_heads, c.hidden_size, Qwen38LinearQuantKind::Bf16, &l.in_proj_b, true, false);
+      plan_proj(attn + ".in_proj_qkv", c.linear_conv_dim(), c.hidden_size, c.linear_attn_quant(), &l.in_proj_qkv, true, false);
+      plan_proj(attn + ".in_proj_z", c.linear_value_dim(), c.hidden_size, c.linear_attn_quant(), &l.in_proj_z, true, false);
+      plan_proj(attn + ".out_proj", c.hidden_size, c.linear_value_dim(), c.linear_attn_quant(), &l.out_proj, true, false);
     } else {
       const std::string attn = lp + ".self_attn";
       lo.q_norm = plan_dev(attn + ".q_norm.weight");
       lo.k_norm = plan_dev(attn + ".k_norm.weight");
-      plan_proj(attn + ".q_proj", c.full_q_proj_out_dim(), c.hidden_size, c.full_attn_quant(), &l.q_proj);
-      plan_proj(attn + ".k_proj", c.full_kv_proj_out_dim(), c.hidden_size, c.full_attn_quant(), &l.k_proj);
-      plan_proj(attn + ".v_proj", c.full_kv_proj_out_dim(), c.hidden_size, c.full_attn_quant(), &l.v_proj);
-      plan_proj(attn + ".o_proj", c.hidden_size, c.num_attention_heads * c.head_dim, c.full_attn_quant(), &l.o_proj);
+      plan_proj(attn + ".q_proj", c.full_q_proj_out_dim(), c.hidden_size, c.full_attn_quant(), &l.q_proj, true, false);
+      plan_proj(attn + ".k_proj", c.full_kv_proj_out_dim(), c.hidden_size, c.full_attn_quant(), &l.k_proj, true, false);
+      plan_proj(attn + ".v_proj", c.full_kv_proj_out_dim(), c.hidden_size, c.full_attn_quant(), &l.v_proj, true, false);
+      plan_proj(attn + ".o_proj", c.hidden_size, c.num_attention_heads * c.head_dim, c.full_attn_quant(), &l.o_proj, true, false);
     }
-    plan_proj(lp + ".mlp.gate_proj", c.intermediate_size, c.hidden_size, c.mlp_quant(), &l.gate_proj);
-    plan_proj(lp + ".mlp.up_proj", c.intermediate_size, c.hidden_size, c.mlp_quant(), &l.up_proj);
-    plan_proj(lp + ".mlp.down_proj", c.hidden_size, c.intermediate_size, c.mlp_quant(), &l.down_proj);
+    plan_proj(lp + ".mlp.gate_proj", c.intermediate_size, c.hidden_size, c.mlp_quant(), &l.gate_proj, true, true);
+    plan_proj(lp + ".mlp.up_proj", c.intermediate_size, c.hidden_size, c.mlp_quant(), &l.up_proj, true, true);
+    plan_proj(lp + ".mlp.down_proj", c.hidden_size, c.intermediate_size, c.mlp_quant(), &l.down_proj, true, true);
   }
 
   impl_->weights_arena.allocate(dev_arena_bytes);
   impl_->f32_arena.allocate(f32_total_elems);
+
+  const bool stream_3bpw_active = !stream_3bpw_targets.empty();
+  DevBuf<__nv_bfloat16> stream_stage_bf16;
+  double stream_quant_ms = 0.0;
+  std::uint64_t stream_peak_vram_bytes = 0ull;
+  if (stream_3bpw_active) {
+    __half2 h_cb[64]{};
+    if (options.phase1_3bpw.use_weyl_a2_codebook) {
+      const auto weyl = ingine::wave37::build_weyl_a2_codebook_64();
+      float cb_f32[128]{};
+      for (int i = 0; i < 64; ++i) {
+        cb_f32[2 * i + 0] = weyl[static_cast<std::size_t>(i)][0];
+        cb_f32[2 * i + 1] = weyl[static_cast<std::size_t>(i)][1];
+      }
+      ingine::kernels::dense::convert_codebook_f32_to_half2(cb_f32, h_cb);
+    } else {
+      ingine::kernels::dense::build_8gon_codebook_half2(h_cb);
+    }
+    impl_->p1_cb_h2.allocate(64u);
+    CUDA_CHECK(cudaMemcpy(impl_->p1_cb_h2.ptr, h_cb, 64u * sizeof(__half2), cudaMemcpyHostToDevice));
+    impl_->p1_wpack_arena.allocate(stream_wpack_words);
+    impl_->p1_wscale_arena.allocate(stream_wscale_elems);
+    stream_stage_bf16.allocate(stream_max_w_elems);
+    std::size_t vfree_s = 0, vtot_s = 0;
+    CUDA_CHECK(cudaMemGetInfo(&vfree_s, &vtot_s));
+    stream_peak_vram_bytes = (vram_free_before > vfree_s) ? (vram_free_before - vfree_s) : 0ull;
+  }
 
   // Group CopySpecs by shard and stream directly to device / tiny staging vectors.
   std::unordered_map<std::string, std::vector<const CopySpec*>> by_shard;
@@ -6630,7 +6721,7 @@ Qwen38DenseBackend::Qwen38DenseBackend(const Qwen38DenseLoadOptions& options)
           if (!sp->to_device) sp->host_dst->assign(sp->info->byte_size(), 0u);
           targets.push_back(ActiveTarget{data_base + sp->info->data_offset_begin,
                                          data_base + sp->info->data_offset_end, sp->to_device, sp->dev_offset,
-                                         sp->host_dst});
+                                         sp->host_dst, sp->stream_3bpw_idx});
         }
         std::sort(targets.begin(), targets.end(),
                   [](const ActiveTarget& a, const ActiveTarget& b) { return a.file_begin < b.file_begin; });
@@ -6648,7 +6739,28 @@ Qwen38DenseBackend::Qwen38DenseBackend(const Qwen38DenseLoadOptions& options)
         const std::size_t n = static_cast<std::size_t>(s1 - s0);
         const std::uint8_t* src = chunk.data() + static_cast<std::size_t>(s0 - c0);
         const std::uint64_t dst_off = s0 - tg.file_begin;
-        if (tg.to_device) {
+        if (tg.stream_3bpw_idx >= 0) {
+          auto* stage_u8 = reinterpret_cast<std::uint8_t*>(stream_stage_bf16.ptr);
+          CUDA_CHECK(cudaMemcpy(stage_u8 + dst_off, src, n, cudaMemcpyHostToDevice));
+          if (s1 == tg.file_end) {
+            const auto tq0 = std::chrono::steady_clock::now();
+            const auto& stg = stream_3bpw_targets[static_cast<std::size_t>(tg.stream_3bpw_idx)];
+            std::uint32_t* dst_wp = impl_->p1_wpack_arena.ptr + stg.wp_off;
+            __half* dst_ws = impl_->p1_wscale_arena.ptr + stg.ws_off;
+            const cudaError_t qe = ingine::kernels::dense::launch_quantize_bf16_to_3bpw_g64(
+                stream_stage_bf16.ptr, 1.0f, impl_->p1_cb_h2.ptr, options.phase1_3bpw.use_wht64_ptq, dst_wp, dst_ws,
+                stg.n_rows, stg.in_cols, impl_->ctx.stream);
+            if (qe != cudaSuccess) {
+              throw std::runtime_error(std::string("streaming 3bpw quant kernel failed: ") + cudaGetErrorString(qe));
+            }
+            CUDA_CHECK(cudaStreamSynchronize(impl_->ctx.stream));
+            stream_quant_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tq0).count();
+            stg.dst->p1_3bpw_active = true;
+            stg.dst->p1_wht64 = options.phase1_3bpw.use_wht64_ptq;
+            stg.dst->p1_wpack = dst_wp;
+            stg.dst->p1_wscale = dst_ws;
+          }
+        } else if (tg.to_device) {
           CUDA_CHECK(cudaMemcpy(impl_->weights_arena.ptr + tg.dev_offset + dst_off, src, n, cudaMemcpyHostToDevice));
         } else {
           std::memcpy(tg.host_dst->data() + dst_off, src, n);
@@ -6657,6 +6769,8 @@ Qwen38DenseBackend::Qwen38DenseBackend(const Qwen38DenseLoadOptions& options)
     };
 
     auto on_abort = [&]() {
+      stream_stage_bf16.free();
+      impl_->clear_p1_3bpw_plans();
       impl_->weights_arena.free();
       impl_->f32_arena.free();
     };
@@ -6673,6 +6787,47 @@ Qwen38DenseBackend::Qwen38DenseBackend(const Qwen38DenseLoadOptions& options)
                m.shard_files.size(), double(uploaded_shard_bytes) / double(1ull << 30),
                double(total_shard_bytes) / double(1ull << 30), up_s);
     }
+  }
+
+  std::uint64_t stream_3bpw_resident_bytes = 0ull;
+  if (stream_3bpw_active) {
+    stream_stage_bf16.free();
+    if (stream_max_w_elems > 0 && impl_->tc_w_bf16.count < stream_max_w_elems) {
+      impl_->tc_w_bf16.allocate(stream_max_w_elems);
+    }
+    const std::size_t max_act_m =
+        static_cast<std::size_t>(std::max({options.prefill_chunk, options.max_batch, 16}));
+    if (stream_max_k > 0) {
+      const std::size_t need_x = max_act_m * stream_max_k;
+      if (options.phase1_3bpw.use_wht64_ptq && impl_->p1_x_wht_f32.count < need_x) {
+        impl_->p1_x_wht_f32.allocate(need_x);
+      }
+      if (impl_->tc_x_bf16.count < need_x) {
+        impl_->tc_x_bf16.allocate(need_x);
+      }
+    }
+    stream_3bpw_resident_bytes = static_cast<std::uint64_t>(stream_wpack_words) * sizeof(std::uint32_t) +
+                                 static_cast<std::uint64_t>(stream_wscale_elems) * sizeof(__half) +
+                                 static_cast<std::uint64_t>(64u) * sizeof(__half2);
+    Qwen38Phase1Alpha3BpwStats st{};
+    st.enabled = true;
+    st.use_weyl_a2_codebook = options.phase1_3bpw.use_weyl_a2_codebook;
+    st.use_wht64_ptq = options.phase1_3bpw.use_wht64_ptq;
+    st.mlp_only = stream_3bpw_mlp_only;
+    st.streaming_loaded = true;
+    st.source_weights_released = true;
+    st.fused_gemv_max_m = stream_3bpw_eff_max_m;
+    st.quantized_projections = static_cast<int>(stream_3bpw_targets.size());
+    st.total_projections = stream_total_layer_projs;
+    st.quant_ms = stream_quant_ms;
+    st.original_bf16_bytes = stream_orig_bf16_bytes;
+    st.resident_3bpw_bytes = stream_3bpw_resident_bytes;
+    st.vram_bytes_saved = (stream_orig_bf16_bytes > stream_3bpw_resident_bytes)
+                              ? (stream_orig_bf16_bytes - stream_3bpw_resident_bytes)
+                              : 0ull;
+    impl_->p1_3bpw_stats = st;
+    profile_.state_identity.numeric_abi = impl_->make_numeric_abi(tc_prefill_active, options.use_fast_attn,
+                                                                  Qwen38ShifterMode::Off, false, st);
   }
 
   // Decode staged scalar scales and 1D F32 GDN arrays (ONLY after all shards verified/loaded).
@@ -7367,11 +7522,12 @@ Qwen38DenseBackend::Qwen38DenseBackend(const Qwen38DenseLoadOptions& options)
   }
   load_stats_.cold_safetensors_load_ms =
       std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_ld0).count();
-  load_stats_.weights_device_bytes = dev_arena_bytes + f32_total_elems * sizeof(float);
+  load_stats_.weights_device_bytes = dev_arena_bytes + f32_total_elems * sizeof(float) + stream_3bpw_resident_bytes;
   load_stats_.state_device_bytes = impl_->max_state_bytes;
   load_stats_.scratch_device_bytes = impl_->scratch_bytes;
   const std::uint64_t post_load_used = vram_free_before > vram_free_after ? (vram_free_before - vram_free_after) : 0ull;
-  load_stats_.peak_vram_bytes = std::max(post_load_used, load_stats_.tc_sm120_repack_peak_vram_bytes);
+  load_stats_.peak_vram_bytes =
+      std::max({post_load_used, load_stats_.tc_sm120_repack_peak_vram_bytes, stream_peak_vram_bytes});
   const double total_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_total0).count();
   log.info("qwen38-dense: ready in {:.1f}s (backend={}, arch={}, weights={:.2f} GiB, vram_used={:.2f} GiB, max_ctx={}, kv_mode={})",
            total_s, impl_->backend_name, impl_->device_arch,
@@ -11207,6 +11363,14 @@ std::string Qwen38DenseBackend::core_weights_sha256() const {
   if (impl_->f32_arena.count > 0) {
     hash_dev_range(impl_->f32_arena.ptr, impl_->f32_arena.count * sizeof(float));
   }
+  if (impl_->p1_3bpw_stats.streaming_loaded) {
+    if (impl_->p1_wpack_arena.count > 0) {
+      hash_dev_range(impl_->p1_wpack_arena.ptr, impl_->p1_wpack_arena.count * sizeof(std::uint32_t));
+    }
+    if (impl_->p1_wscale_arena.count > 0) {
+      hash_dev_range(impl_->p1_wscale_arena.ptr, impl_->p1_wscale_arena.count * sizeof(__half));
+    }
+  }
   return ingine::qsa_sha256_hex(combined.data(), combined.size());
 }
 
@@ -11358,8 +11522,21 @@ void register_qwen38_cuda_backend() {
           load_opts.use_tc_prefill = plan.use_tc_prefill;
           load_opts.allow_tc_sm120 = plan.allow_tc_sm120;
           if (!options.phase1_3bpw_mode.empty() && options.phase1_3bpw_mode != "off") {
-            // Keep loaded weights un-repacked so calibration-free 3.000 bpw quantizer runs cleanly.
+            // Keep loaded weights un-repacked and enable Stage a9 zero-peak streaming 3.000 bpw load
+            // so BF16 checkpoints never spike physical VRAM to full BF16 size.
             load_opts.allow_tc_sm120 = false;
+            load_opts.phase1_3bpw.enabled = true;
+            if (options.phase1_3bpw_mode == "8gon") {
+              load_opts.phase1_3bpw.use_weyl_a2_codebook = false;
+            } else if (options.phase1_3bpw_mode == "weyl_a2") {
+              load_opts.phase1_3bpw.use_weyl_a2_codebook = true;
+            } else {
+              throw std::invalid_argument("invalid --phase1-3bpw mode '" + options.phase1_3bpw_mode +
+                                          "' (expected off|8gon|weyl_a2)");
+            }
+            load_opts.phase1_3bpw.use_wht64_ptq = options.phase1_3bpw_wht64;
+            load_opts.phase1_3bpw.mlp_only = options.phase1_3bpw_mlp_only;
+            load_opts.phase1_3bpw.streaming_load = true;
           }
           if (options.phase1_telescoping_collar) {
             load_opts.phase1_telescoping_collar.enabled = true;
@@ -11439,26 +11616,32 @@ void register_qwen38_cuda_backend() {
           if (!options.phase1_3bpw_mode.empty() && options.phase1_3bpw_mode != "off") {
             ingine::phase1::validate_phase1_3bpw_ptq_eligibility(backend->model_family(),
                                                                  /*has_qat_or_flea_weights=*/false);
-            Qwen38Phase1Alpha3BpwOptions p1_opt{};
-            p1_opt.enabled = true;
-            if (options.phase1_3bpw_mode == "8gon") {
-              p1_opt.use_weyl_a2_codebook = false;
-            } else if (options.phase1_3bpw_mode == "weyl_a2") {
-              p1_opt.use_weyl_a2_codebook = true;
-            } else {
-              throw std::invalid_argument("invalid --phase1-3bpw mode '" + options.phase1_3bpw_mode +
-                                          "' (expected off|8gon|weyl_a2)");
-            }
-            p1_opt.use_wht64_ptq = options.phase1_3bpw_wht64;
             const bool auto_narrow_mlp_only = (!options.phase1_3bpw_mlp_only && backend->config().hidden_size < 2048);
-            p1_opt.mlp_only = options.phase1_3bpw_mlp_only || auto_narrow_mlp_only;
-            const auto st = backend->configure_phase1_alpha_3bpw_mode(p1_opt);
-            ingine::engine::server_log().info(
-                "qwen38-dense: Phase 1 Alpha 3.000 bpw active (cb={}, wht64={}, mlp_only={}{}, projs={}/{}, "
-                "saved={:.2f} GB, quant={:.1f} ms, fused_gemv_max_m={})",
-                options.phase1_3bpw_mode, p1_opt.use_wht64_ptq ? "on" : "off", p1_opt.mlp_only ? "on" : "off",
-                auto_narrow_mlp_only ? ":auto_H<2048" : "", st.quantized_projections, st.total_projections,
-                static_cast<double>(st.vram_bytes_saved) / 1e9, st.quant_ms, st.fused_gemv_max_m);
+            if (backend->phase1_alpha_3bpw_stats().enabled && backend->phase1_alpha_3bpw_stats().streaming_loaded) {
+              const auto& st = backend->phase1_alpha_3bpw_stats();
+              ingine::engine::server_log().info(
+                  "qwen38-dense: Phase 1 Alpha 3.000 bpw active (streaming=on, cb={}, wht64={}, mlp_only={}{}, "
+                  "projs={}/{}, saved={:.2f} GB, weights={:.2f} GiB, peak_vram={:.2f} GiB, quant={:.1f} ms, fused_gemv_max_m={})",
+                  options.phase1_3bpw_mode, st.use_wht64_ptq ? "on" : "off", st.mlp_only ? "on" : "off",
+                  auto_narrow_mlp_only ? ":auto_H<2048" : "", st.quantized_projections, st.total_projections,
+                  static_cast<double>(st.vram_bytes_saved) / 1e9,
+                  static_cast<double>(backend->load_stats().weights_device_bytes) / double(1ull << 30),
+                  static_cast<double>(backend->load_stats().peak_vram_bytes) / double(1ull << 30),
+                  st.quant_ms, st.fused_gemv_max_m);
+            } else {
+              Qwen38Phase1Alpha3BpwOptions p1_opt{};
+              p1_opt.enabled = true;
+              p1_opt.use_weyl_a2_codebook = (options.phase1_3bpw_mode == "weyl_a2");
+              p1_opt.use_wht64_ptq = options.phase1_3bpw_wht64;
+              p1_opt.mlp_only = options.phase1_3bpw_mlp_only || auto_narrow_mlp_only;
+              const auto st = backend->configure_phase1_alpha_3bpw_mode(p1_opt);
+              ingine::engine::server_log().info(
+                  "qwen38-dense: Phase 1 Alpha 3.000 bpw active (streaming=off, cb={}, wht64={}, mlp_only={}{}, "
+                  "projs={}/{}, saved={:.2f} GB, quant={:.1f} ms, fused_gemv_max_m={})",
+                  options.phase1_3bpw_mode, p1_opt.use_wht64_ptq ? "on" : "off", p1_opt.mlp_only ? "on" : "off",
+                  auto_narrow_mlp_only ? ":auto_H<2048" : "", st.quantized_projections, st.total_projections,
+                  static_cast<double>(st.vram_bytes_saved) / 1e9, st.quant_ms, st.fused_gemv_max_m);
+            }
           }
           if (options.phase1_kvarn_kv) {
             ingine::phase1::KVarN3BitKvPolicy kv_pol{};
@@ -11523,6 +11706,11 @@ const Qwen38ShifterStats& Qwen38DenseBackend::shifter_stats() const noexcept { r
 
 Qwen38ShifterStats Qwen38DenseBackend::configure_shifter_mode(Qwen38ShifterMode mode, int fit_iters, bool mlp_only,
                                                               std::uint32_t protection_cap, float a4_clipping_factor) {
+  if (impl_->p1_3bpw_stats.source_weights_released) {
+    throw std::logic_error(
+        "Qwen38DenseBackend::configure_shifter_mode: BF16 source weights were released by streaming zero-peak "
+        "3.000 bpw load; reload backend with phase1_3bpw.enabled=false first");
+  }
   if (mode != Qwen38ShifterMode::Off && (impl_->use_tc_sm120 || impl_->use_cublas_nvfp4)) {
     throw std::logic_error(
         "Qwen38DenseBackend::configure_shifter_mode cannot run when sm_120a / cuBLASLt NVFP4 in-place weight/scale "
@@ -11889,6 +12077,11 @@ void Qwen38DenseBackend::configure_phase1_telescoping_collar(const ingine::phase
 
 Qwen38Phase1Alpha3BpwStats Qwen38DenseBackend::configure_phase1_alpha_3bpw_mode(
     const Qwen38Phase1Alpha3BpwOptions& options) {
+  if (impl_->p1_3bpw_stats.source_weights_released) {
+    throw std::logic_error(
+        "Qwen38DenseBackend::configure_phase1_alpha_3bpw_mode: BF16 source weights were released by streaming zero-peak "
+        "3.000 bpw load; reload backend with phase1_3bpw.enabled=false for Toggle-OFF");
+  }
   if (options.enabled && (impl_->use_tc_sm120 || impl_->use_cublas_nvfp4)) {
     throw std::logic_error(
         "Qwen38DenseBackend::configure_phase1_alpha_3bpw_mode cannot run when sm_120a / cuBLASLt NVFP4 in-place "
