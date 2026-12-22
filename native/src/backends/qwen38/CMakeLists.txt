@@ -37,6 +37,7 @@ if(INGINE_BACKEND STREQUAL "CUDA")
   target_link_libraries(ingine_qwen38_cuda PUBLIC
     ingine_qwen38_cpu
     ingine_core
+    ingine_kernels_dense
     CUDA::cudart
     CUDA::cublasLt
   )

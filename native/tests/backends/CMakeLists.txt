@@ -165,4 +165,14 @@ if(INGINE_BACKEND STREQUAL "CUDA")
   add_executable(qwen38_elastic_eval test_qwen38_elastic_eval.cpp)
   ingine_internal_includes(qwen38_elastic_eval)
   target_link_libraries(qwen38_elastic_eval PRIVATE ingine_qwen38_cuda ingine_qwen38_cpu ingine_core ingine_text nlohmann_json::nlohmann_json)
+
+  ingine_add_test(
+    NAME qwen38_phase1_alpha_a6_cuda
+    SOURCES test_phase1_alpha_a6_qwen35_cuda.cpp
+    LIBS ingine_qwen38_cuda ingine_qwen38_cpu ingine_core ingine_text nlohmann_json::nlohmann_json CUDA::cudart
+    LABELS backend qwen38 phase1_alpha
+    GPU
+    MODEL
+    TIMEOUT 600
+  )
 endif()

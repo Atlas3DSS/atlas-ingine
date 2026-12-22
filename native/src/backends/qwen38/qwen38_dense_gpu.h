@@ -6,6 +6,7 @@
 #include "backends/qwen38/qwen38_manifest.h"
 #include "ingine/loop_detector.h"
 #include "ingine/model_backend.h"
+#include "ingine/phase1_alpha_stage_a3.h"
 #include "ingine/platos_key.h"
 #include "ingine/qsa_sidecar.h"
 #include "ingine/stop_channel.h"
@@ -47,6 +48,30 @@ struct Qwen38ShifterStats {
   std::uint64_t workspace_bytes = 0;
   std::string prefill_route;
   std::string decode_route;
+};
+
+// Phase 1 Alpha Stage a6: Opt-in zero-spill 3.000 bpw Weyl-A2/8-gon LUT + PTQ-only WHT64 runtime mode.
+// Default OFF -> Toggle-OFF bit-exact native BF16/FP8/NVFP4 dispatch with 0 bytes allocated.
+struct Qwen38Phase1Alpha3BpwOptions {
+  bool enabled = false;
+  bool use_weyl_a2_codebook = true;  // true: 64-pt hexagonal Weyl-A2; false: 8-gon 64-pt
+  bool use_wht64_ptq = true;         // PTQ-only orthonormal WHT64 rotation (strictly OFF on QAT/STE)
+  bool mlp_only = false;             // false: all eligible layer projections (N>=64, K%64==0); true: MLP only
+  int fused_gemv_max_m = 0;          // 0 => arch-optimal (SM120: 4, SM86/SM89: 8)
+};
+
+struct Qwen38Phase1Alpha3BpwStats {
+  bool enabled = false;
+  bool use_weyl_a2_codebook = true;
+  bool use_wht64_ptq = true;
+  bool mlp_only = false;
+  int fused_gemv_max_m = 0;
+  int quantized_projections = 0;
+  int total_projections = 0;
+  double quant_ms = 0.0;
+  std::uint64_t original_bf16_bytes = 0;
+  std::uint64_t resident_3bpw_bytes = 0;
+  std::uint64_t vram_bytes_saved = 0;
 };
 
 struct Qwen38TcSm120DispatchStats {
@@ -102,6 +127,7 @@ struct Qwen38DenseLoadOptions {
   int qsa_local_tokens = ingine::kQsaDefaultLocalTokens;
   std::string qsa_widen_schedule;
   ingine::model::NgramDraftConfig ngram_draft;
+  ingine::phase1::TelescopingSpecCollarConfig phase1_telescoping_collar{};
 };
 
 struct Qwen38DenseLoadStats {
@@ -230,6 +256,12 @@ class Qwen38DenseBackend final : public ingine::model::ModelBackend {
   Qwen38ShifterStats configure_shifter_mode(Qwen38ShifterMode mode, int fit_iters = 4, bool mlp_only = false,
                                             std::uint32_t protection_cap = 16, float a4_clipping_factor = 1.0f);
   [[nodiscard]] const Qwen38ShifterStats& shifter_stats() const noexcept;
+
+  // Phase 1 Alpha Stage a6 runtime controls (default OFF -> Toggle-OFF bit-exact restoration).
+  Qwen38Phase1Alpha3BpwStats configure_phase1_alpha_3bpw_mode(const Qwen38Phase1Alpha3BpwOptions& options);
+  [[nodiscard]] const Qwen38Phase1Alpha3BpwStats& phase1_alpha_3bpw_stats() const noexcept;
+  void configure_phase1_telescoping_collar(const ingine::phase1::TelescopingSpecCollarConfig& cfg);
+  [[nodiscard]] const ingine::phase1::TelescopingSpecCollarConfig& phase1_telescoping_collar() const noexcept;
 
   [[nodiscard]] const Qwen38Manifest& manifest() const noexcept;
   [[nodiscard]] const Qwen38Config& config() const noexcept { return manifest().config; }
