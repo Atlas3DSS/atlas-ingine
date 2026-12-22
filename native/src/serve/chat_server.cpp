@@ -1,5 +1,6 @@
 #include "serve/chat_server.h"
 
+#include "ingine/belief_isa.h"
 #include "ingine/platonic_catalog.h"
 #include "ingine/robot_glass_gate.h"
 #include "ingine/visual_diphthongs.h"
@@ -2586,6 +2587,35 @@ void ChatServer::handle_get(const httplib::Request& req, httplib::Response& res)
       send_json(res, 200, ingine::wave37::emit_robot_glass_gate_json(payload));
     } catch (const std::exception& ex) {
       send_error(res, 400, std::string("invalid /v1/platonic/robot-glass-gate query: ") + ex.what());
+    }
+  } else if (path == "/v1/platonic/belief-isa") {
+    try {
+      ingine::wave37::BeliefIsaQuery q;
+      if (req.has_param("ticks")) q.ticks_tested = std::clamp(std::stoi(req.get_param_value("ticks")), 1, 100000);
+      if (req.has_param("clamp_enabled")) {
+        const std::string v = req.get_param_value("clamp_enabled");
+        q.clamp_enabled = !(v == "0" || v == "false");
+      }
+      if (req.has_param("forbidden_mask")) {
+        const long long v = std::stoll(req.get_param_value("forbidden_mask"));
+        if (v < 0 || v > 65535) throw std::invalid_argument("forbidden_mask must be in [0, 65535]");
+        q.forbidden_action_mask = static_cast<std::uint32_t>(v);
+      }
+      if (req.has_param("leaf_enabled")) {
+        const std::string v = req.get_param_value("leaf_enabled");
+        q.leaf_enabled = !(v == "0" || v == "false");
+      }
+      if (req.has_param("baird_centered")) {
+        const std::string v = req.get_param_value("baird_centered");
+        q.baird_advantage_centered = !(v == "0" || v == "false");
+      }
+      if (req.has_param("leaf_id") && !req.get_param_value("leaf_id").empty()) {
+        q.leaf_id = req.get_param_value("leaf_id");
+      }
+      const auto payload = ingine::wave37::run_belief_isa_preset(q);
+      send_json(res, 200, ingine::wave37::emit_belief_isa_json(payload));
+    } catch (const std::exception& ex) {
+      send_error(res, 400, std::string("invalid /v1/platonic/belief-isa query: ") + ex.what());
     }
   } else if (path == "/v1/ledger/status") {
     send_json(res, 200, verified_ledger_status_json(verified_ledger_->status()));
