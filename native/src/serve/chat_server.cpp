@@ -24,6 +24,7 @@
 #include <limits>
 #include <mutex>
 #include <optional>
+#include <random>
 #include <span>
 #include <string>
 #include <utility>
@@ -798,6 +799,7 @@ ChatServer::ChatServer(model::Generator& generator, const text::ChatFormat& fmt,
       scheduler_(generator, fmt.stop_ids(), options.max_queue, fmt.stop_channel_config()),
       tandem_(std::move(options.tandem)),
       auto_scale_(std::move(options.auto_scale)),
+      lfg_bestfit_(std::move(options.lfg_bestfit)),
       verified_ledger_(options.verified_ledger_bridge
                            ? std::move(options.verified_ledger_bridge)
                            : std::make_shared<VerifiedLedgerBridge>(std::move(options.verified_ledger))) {
@@ -809,6 +811,17 @@ ChatServer::ChatServer(model::Generator& generator, const text::ChatFormat& fmt,
     verified_ledger_->attach_dual_polarity_ring(dual_polarity_ring_);
   }
   validate_auto_scale_options(auto_scale_);
+  validate_lfg_bestfit_options(lfg_bestfit_);
+  if (lfg_bestfit_.enabled && tandem_.enabled) {
+    throw std::invalid_argument("ChatServer: --lfg-bestfit cannot be combined with --mode tandem-array");
+  }
+  {
+    std::random_device rd;
+    auto rand_u64 = [&]() -> std::uint64_t {
+      return (static_cast<std::uint64_t>(rd()) << 32u) ^ static_cast<std::uint64_t>(rd());
+    };
+    lfg_hop_token_ = format_u64_hex(rand_u64()) + format_u64_hex(rand_u64());
+  }
   if (verified_ledger_ && verified_ledger_->is_loaded()) {
     user_ledger_backup_ = verified_ledger_->snapshot_entries();
   }
@@ -1061,7 +1074,14 @@ Json ChatServer::live_stats() {
       ng_tel.active_kind != ngram::NGramBackendKind::Off || ng_tel.human_override) {
     out["ngram"] = ngram_telemetry_json(ng_tel);
   }
-  if (verified_ledger_) out["verified_ledger"] = verified_ledger_status_json(verified_ledger_->status());
+  bool ledger_loaded = false;
+  bool ledger_chain_ok = false;
+  if (verified_ledger_) {
+    const ledger::VerifiedLedgerStatus lst = verified_ledger_->status();
+    ledger_loaded = lst.loaded;
+    ledger_chain_ok = lst.chain_verified;
+    out["verified_ledger"] = verified_ledger_status_json(lst);
+  }
   if (generator_.supports_cow_fork()) {
     const model::CowForkGeneratorStats cs = generator_.cow_fork_stats();
     out["cow_fork"] = Json{{"supported", cs.supported},
@@ -1082,7 +1102,18 @@ Json ChatServer::live_stats() {
   out["policy"] = policy_snapshot_json();
   out["dual_polarity"] = dual_polarity_snapshot_json();
   out["pack"] = pack_runtime_status_json(pack_status_snapshot());
+  out["lfg_bestfit"] = lfg_bestfit_status_snapshot_json(ledger_loaded, ledger_chain_ok);
   return out;
+}
+
+Json ChatServer::lfg_bestfit_status_snapshot_json(bool ledger_loaded, bool ledger_chain_ok) const {
+  LfgBestFitAggregateStats stats_copy;
+  {
+    std::lock_guard<std::mutex> lk(policy_mu_);
+    stats_copy = lfg_bestfit_stats_;
+  }
+  const bool overlay_isolated = !supports_ple_overlay_ || (generator_.ple_overlay_status().base_ple_edits == 0u);
+  return lfg_bestfit_status_json(lfg_bestfit_, stats_copy, ledger_loaded, ledger_chain_ok, overlay_isolated);
 }
 
 model::PolicyCapabilities ChatServer::effective_policy_capabilities(bool verifiable_request) const {
@@ -1959,6 +1990,79 @@ void ChatServer::record_dual_polarity_request_stats(const model::NgramDraftTelem
   dual_polarity_agg_.verify_steps_saved_total += tel.single_pass_verify_steps_saved;
 }
 
+std::shared_ptr<model::TokenMasker> ChatServer::build_request_logit_masker(const ChatRequest& request) const {
+  if (!supports_logit_masker_) return nullptr;
+  std::shared_ptr<model::TokenMasker> masker;
+  if (request.json_format_spec.mode != text::JsonFormatMode::None) {
+    masker = fmt_.make_json_masker(request.json_format_spec, request.prefill_ids);
+  }
+  std::shared_ptr<model::NgramCorpusRing> ring;
+  std::string tok_sha;
+  {
+    std::lock_guard<std::mutex> lk(policy_mu_);
+    ring = dual_polarity_ring_;
+    tok_sha = dual_polarity_tokenizer_sha256_;
+  }
+  if (ring && ring->active_tombstone_count() > 0u) {
+    const int vocab_size = static_cast<int>(fmt_.tokenizer().vocab_size());
+    auto dp_masker = std::make_shared<model::DualPolarityTokenMasker>(
+        ring, tok_sha, request.sampling.dual_polarity_state_hash, vocab_size, request.prompt_ids, ring->min_n(),
+        ring->max_n());
+    if (masker) {
+      masker = std::make_shared<model::CompositeTokenMasker>(std::move(masker), std::move(dp_masker));
+    } else {
+      masker = std::move(dp_masker);
+    }
+  }
+  return masker;
+}
+
+bool ChatServer::validate_lfg_json_format(std::string_view content, const text::JsonFormatSpec& spec) const {
+  if (spec.mode == text::JsonFormatMode::None) return true;
+  Json parsed;
+  try {
+    parsed = parse_lfg_strict_json(content, kLfgMaxJsonDepth, /*reject_duplicate_keys=*/false);
+  } catch (const std::exception&) {
+    return false;
+  }
+  if (spec.mode == text::JsonFormatMode::JsonObject) {
+    return parsed.is_object();
+  }
+  try {
+    const auto vocab = fmt_.vocab_index();
+    std::vector<std::int32_t> content_prefill;
+    if (vocab && vocab->content_text_id() >= 0) {
+      content_prefill.push_back(vocab->content_text_id());
+    }
+    auto masker = fmt_.make_json_masker(spec, content_prefill);
+    if (!masker || !masker->is_active()) return false;
+    const std::vector<std::int32_t> ids = fmt_.tokenizer().encode(content, /*special=*/false);
+    if (ids.empty()) return false;
+    std::vector<std::uint32_t> words(masker->mask_words(), 0u);
+    auto is_bit_set = [&](std::int32_t tid) -> bool {
+      if (tid < 0 || tid >= masker->vocab_size()) return false;
+      const std::size_t w = static_cast<std::size_t>(tid) / 32u;
+      const std::uint32_t b = 1u << (static_cast<std::size_t>(tid) % 32u);
+      return w < words.size() && ((words[w] & b) != 0u);
+    };
+    for (std::int32_t tid : ids) {
+      if (masker->fill_mask(words.data(), words.size()) && !is_bit_set(tid)) {
+        return false;
+      }
+      masker->advance(tid);
+    }
+    if (!masker->fill_mask(words.data(), words.size())) return false;
+    for (std::int32_t sid : fmt_.stop_ids()) {
+      if (is_bit_set(sid)) return true;
+    }
+    if (vocab && vocab->end_message_id() >= 0 && is_bit_set(vocab->end_message_id())) return true;
+    if (vocab && vocab->end_sampling_id() >= 0 && is_bit_set(vocab->end_sampling_id())) return true;
+    return false;
+  } catch (const std::exception&) {
+    return false;
+  }
+}
+
 void ChatServer::attach_dual_polarity_to_request(const httplib::Request& req, ChatRequest& request) {
   if (request.dual_polarity_state_id.empty() && req.has_header("X-Ingine-State-Id")) {
     const std::string hdr_state = req.get_header_value("X-Ingine-State-Id");
@@ -1988,15 +2092,7 @@ void ChatServer::attach_dual_polarity_to_request(const httplib::Request& req, Ch
   }
   // Wire active negative tombstones strictly via TokenMasker (-inf logits) with ZERO KV prefix mutation.
   if (has_tomb && supports_logit_masker_) {
-    const int vocab_size = static_cast<int>(fmt_.tokenizer().vocab_size());
-    auto dp_masker = std::make_shared<model::DualPolarityTokenMasker>(
-        ring, tok_sha, state_hash, vocab_size, request.prompt_ids, ring->min_n(), ring->max_n());
-    if (request.sampling.logit_masker) {
-      request.sampling.logit_masker =
-          std::make_shared<model::CompositeTokenMasker>(request.sampling.logit_masker, std::move(dp_masker));
-    } else {
-      request.sampling.logit_masker = std::move(dp_masker);
-    }
+    request.sampling.logit_masker = build_request_logit_masker(request);
   }
 }
 
@@ -2443,7 +2539,14 @@ void ChatServer::handle_get(const httplib::Request& req, httplib::Response& res)
         ng_tel.active_kind != ngram::NGramBackendKind::Off || ng_tel.human_override) {
       health["ngram"] = ngram_telemetry_json(ng_tel);
     }
-    if (verified_ledger_) health["verified_ledger"] = verified_ledger_status_json(verified_ledger_->status());
+    bool health_ledger_loaded = false;
+    bool health_ledger_chain_ok = false;
+    if (verified_ledger_) {
+      const ledger::VerifiedLedgerStatus lst = verified_ledger_->status();
+      health_ledger_loaded = lst.loaded;
+      health_ledger_chain_ok = lst.chain_verified;
+      health["verified_ledger"] = verified_ledger_status_json(lst);
+    }
     health["supports_cow_fork"] = generator_.supports_cow_fork();
     if (generator_.supports_cow_fork()) {
       const model::CowForkGeneratorStats cs = generator_.cow_fork_stats();
@@ -2464,6 +2567,7 @@ void ChatServer::handle_get(const httplib::Request& req, httplib::Response& res)
     health["loop_guard"] = loop_guard_stats_json();
     health["policy"] = policy_snapshot_json();
     health["dual_polarity"] = dual_polarity_snapshot_json();
+    health["lfg_bestfit"] = lfg_bestfit_status_snapshot_json(health_ledger_loaded, health_ledger_chain_ok);
     PackRuntimeStatus hpack = pack_status_snapshot();
     if (!is_loopback_peer(req.remote_addr) || !is_allowed_pack_host_header(req, bound_host_)) {
       hpack.source_path.clear();
@@ -3128,10 +3232,18 @@ void ChatServer::handle_post(const httplib::Request& req, httplib::Response& res
   }
   ChatRequest request;
   Json parsed_body;
+  Json lfg_forward_body;
   TandemPolicy effective_tandem_policy = tandem_.policy;
+  bool effective_lfg_bestfit = false;
+  bool explicit_lfg_toggle_off = false;
   try {
     try {
       parsed_body = parse_strict_http_json(req.body);
+      // Reject duplicate JSON keys (including Unicode-escaped keys) whenever lfg_bestfit is present
+      // so nogood or toggle smuggling via duplicate keys cannot bypass fail-closed validation.
+      if (parsed_body.is_object() && parsed_body.contains("lfg_bestfit")) {
+        parsed_body = parse_strict_http_json(req.body, kMaxStrictJsonDepth, /*reject_duplicate_keys=*/true);
+      }
     } catch (const std::invalid_argument& e) {
       fail_post(400, e.what());
       return;
@@ -3177,6 +3289,56 @@ void ChatServer::handle_post(const httplib::Request& req, httplib::Response& res
               }
             }
           }
+        }
+      }
+    }
+
+    // Resolve and validate LFG-v1.0-BestFit toggle, Brine Pool nogood rejection, and header syntax
+    // BEFORE auto-scale forwarding so remote tiers can never bypass nogood blocks, stream=true checks,
+    // or server-default LFG verification.
+    std::optional<LfgBestFitRequestConfig> early_lfg_req;
+    std::optional<bool> hdr_lfg_toggle;
+    if (!is_anthropic_count) {
+      early_lfg_req = parse_lfg_bestfit_request(parsed_body);
+      if (req.has_header("X-Ingine-Lfg-Bestfit")) {
+        const std::string raw_lfg = req.get_header_value("X-Ingine-Lfg-Bestfit");
+        if (!raw_lfg.empty()) {
+          try {
+            hdr_lfg_toggle = parse_lfg_toggle_header(raw_lfg);
+          } catch (const std::invalid_argument& e) {
+            throw BadRequest(e.what(), "X-Ingine-Lfg-Bestfit");
+          }
+        }
+      }
+      if (early_lfg_req.has_value()) {
+        effective_lfg_bestfit = early_lfg_req->enabled;
+      } else if (hdr_lfg_toggle.has_value()) {
+        effective_lfg_bestfit = *hdr_lfg_toggle;
+      } else {
+        effective_lfg_bestfit = is_openai && !tandem_.enabled && lfg_bestfit_.enabled;
+      }
+      explicit_lfg_toggle_off =
+          !effective_lfg_bestfit && (lfg_bestfit_.enabled || early_lfg_req.has_value() || hdr_lfg_toggle.has_value());
+      if (effective_lfg_bestfit) {
+        if (!is_openai) {
+          throw BadRequest("lfg_bestfit is supported on single-model POST /v1/chat/completions", "lfg_bestfit");
+        }
+        if (tandem_.enabled) {
+          throw BadRequest("lfg_bestfit cannot be combined with --mode tandem-array", "lfg_bestfit");
+        }
+        if (early_lfg_req.has_value() && early_lfg_req->critic_threshold.has_value() &&
+            lfg_bestfit_.escalate.configured() &&
+            *early_lfg_req->critic_threshold < lfg_bestfit_.critic_threshold) {
+          throw BadRequest(
+              "lfg_bestfit.critic_threshold cannot be lowered below the server floor when escalation is configured",
+              "lfg_bestfit.critic_threshold");
+        }
+        if (parsed_body.contains("stream") && parsed_body["stream"].is_boolean() &&
+            parsed_body["stream"].get<bool>()) {
+          throw BadRequest(
+              "lfg_bestfit requires stream=false so unverified candidate tokens are never streamed "
+              "(pass lfg_bestfit=false or X-Ingine-Lfg-Bestfit: off for unverified streaming)",
+              "stream");
         }
       }
     }
@@ -3260,6 +3422,7 @@ void ChatServer::handle_post(const httplib::Request& req, httplib::Response& res
 
     Json recall_augmented_body;
     const Json* body_for_parse = &parsed_body;
+    std::vector<std::pair<std::string, std::string>> recalled_ledger_vars;
     if (recall_outcome.effective_mode == ledger::RecallMode::Off) {
       if (verified_ledger_) verified_ledger_->record_bypass_off();
     } else if (recall_outcome.effective_mode == ledger::RecallMode::On &&
@@ -3278,6 +3441,11 @@ void ChatServer::handle_post(const httplib::Request& req, httplib::Response& res
         const ledger::RecallQueryResult qres = verified_ledger_->query(user_text, recall_ns);
         recall_outcome.hits = static_cast<int>(qres.hits.size());
         recall_outcome.quarantined = qres.quarantined_candidates;
+        for (const ledger::RecallHit& hit : qres.hits) {
+          if (hit.entry.kind == ledger::LedgerEntryKind::Var) {
+            recalled_ledger_vars.emplace_back(hit.entry.entity_key, hit.entry.canonical_value);
+          }
+        }
         if (!qres.hits.empty() && !qres.formatted_block.empty()) {
           recall_augmented_body = parsed_body;
           recall_augmented_body["messages"] =
@@ -3297,6 +3465,10 @@ void ChatServer::handle_post(const httplib::Request& req, httplib::Response& res
         // Strictly default-OFF privacy invariant: zero outbound HTTP calls ever.
         res.set_header("x-ingine-tier", to_string(auto_scale_.local_tier));
         res.set_header("x-ingine-route-reason", "auto_scale_disabled");
+      } else if (effective_lfg_bestfit) {
+        // Active LFG-v1.0-BestFit executes locally so monotonic verification, SNARK-Kill, and trace are never bypassed.
+        res.set_header("x-ingine-tier", to_string(auto_scale_.local_tier));
+        res.set_header("x-ingine-route-reason", "lfg_bestfit_local");
       } else if (req.has_header("X-Ingine-Auto-Scale-Hop")) {
         // Loop guard: an upstream auto-scale hop always executes locally.
         res.set_header("x-ingine-tier", to_string(auto_scale_.local_tier));
@@ -3340,6 +3512,17 @@ void ChatServer::handle_post(const httplib::Request& req, httplib::Response& res
         const bool want_stream =
             body_for_parse->contains("stream") && (*body_for_parse)["stream"].is_boolean() &&
             (*body_for_parse)["stream"].get<bool>();
+        // Propagate explicit LFG opt-out (INT-001 R3 MIN #11) and LFG hop chain (R3 MIN #1) across auto-scale tiers.
+        httplib::Headers extra_fwd_hdrs;
+        if (explicit_lfg_toggle_off) {
+          extra_fwd_hdrs.emplace("X-Ingine-Lfg-Bestfit", "off");
+        }
+        if (req.has_header("X-Ingine-Lfg-Bestfit-Hop")) {
+          const std::string raw_hop = req.get_header_value("X-Ingine-Lfg-Bestfit-Hop");
+          if (!raw_hop.empty()) extra_fwd_hdrs.emplace("X-Ingine-Lfg-Bestfit-Hop", raw_hop);
+        }
+        const httplib::Headers* extra_fwd_ptr = extra_fwd_hdrs.empty() ? nullptr : &extra_fwd_hdrs;
+
         std::string failures;
         for (AutoScaleTier candidate : chain) {
           if (candidate == auto_scale_.local_tier) break;
@@ -3350,8 +3533,15 @@ void ChatServer::handle_post(const httplib::Request& req, httplib::Response& res
           else if (candidate != plan.requested_tier) eff_reason += std::string(";routed_available_") + to_string(candidate);
           const AutoScaleForwardResult fwd = forward_chat_completion_to_tier(
               candidate, *ep, *body_for_parse, want_stream, eff_reason, plan.requested_tier, &bridge_ctx, &auto_scale_,
-              res);
+              res, extra_fwd_ptr);
           if (fwd.ok) {
+            if (explicit_lfg_toggle_off) {
+              {
+                std::lock_guard<std::mutex> lk(policy_mu_);
+                ++lfg_bestfit_stats_.toggle_off_bypasses_total;
+              }
+              res.set_header("X-Ingine-Lfg-Bestfit", "off");
+            }
             set_recall_headers(res, recall_outcome);
             engine::server_log().info("auto-scale: routed turn to tier={} (requested={}, bridge={}, reason={})",
                                       to_string(candidate), to_string(plan.requested_tier), to_string(bridge_ctx.mode),
@@ -3367,8 +3557,15 @@ void ChatServer::handle_post(const httplib::Request& req, httplib::Response& res
             plan.target_tier == auto_scale_.local_tier && auto_scale_fast_talker_eligible(*body_for_parse)) {
           const AutoScaleForwardResult ft = forward_chat_completion_to_fast_talker(
               auto_scale_.fast_talker, *body_for_parse, want_stream, plan.reason + ";phone_fast_talker_0.8b",
-              plan.requested_tier, res);
+              plan.requested_tier, res, extra_fwd_ptr);
           if (ft.ok) {
+            if (explicit_lfg_toggle_off) {
+              {
+                std::lock_guard<std::mutex> lk(policy_mu_);
+                ++lfg_bestfit_stats_.toggle_off_bypasses_total;
+              }
+              res.set_header("X-Ingine-Lfg-Bestfit", "off");
+            }
             set_recall_headers(res, recall_outcome);
             engine::server_log().info("auto-scale: routed simple turn to phone_fast_talker (reason={})", plan.reason);
             return;
@@ -3413,15 +3610,23 @@ void ChatServer::handle_post(const httplib::Request& req, httplib::Response& res
                                         /*require_max_tokens=*/is_anthropic);
       if (is_anthropic) {
         request.qsa_widen = parse_qsa_widen_request(parsed_body);
+        request.lfg_bestfit = std::move(early_lfg_req);
       }
     }
     request.recall_outcome = std::move(recall_outcome);
+    request.recalled_ledger_vars = std::move(recalled_ledger_vars);
     if (is_anthropic_count) {
       res.set_header("X-Ingine-Kv-Mode", server_kv_mode_);
       res.set_header("X-Ingine-Kv-Cache-Mode", model::to_string(kv_cache_mode_));
       res.set_header("X-Ingine-Loop-Passes", std::to_string(loop_passes_));
       send_json(res, 200, Json{{"input_tokens", int(request.prompt_ids.size())}});
       return;
+    }
+    if (effective_lfg_bestfit) {
+      if (request.qsa_widen.has_value()) {
+        throw BadRequest("lfg_bestfit cannot be combined with qsa_widen in the same request", "lfg_bestfit");
+      }
+      lfg_forward_body = *body_for_parse;
     }
     if (request.qsa_widen.has_value()) {
       if (!supports_qsa_widen_) {
@@ -3443,6 +3648,10 @@ void ChatServer::handle_post(const httplib::Request& req, httplib::Response& res
       throw BadRequest("unknown persona '" + request.persona_name + "' (no --persona-spec loaded)", "persona");
     }
   } catch (const BadRequest& e) {
+    if (e.param.has_value() && e.param->rfind("lfg_bestfit.nogood.", 0) == 0) {
+      std::lock_guard<std::mutex> lk(policy_mu_);
+      ++lfg_bestfit_stats_.nogood_rejections_total;
+    }
     res.set_header("X-Ingine-Kv-Mode", server_kv_mode_);
     fail_post(e.status, e.what(), e.param);
     return;
@@ -3475,9 +3684,22 @@ void ChatServer::handle_post(const httplib::Request& req, httplib::Response& res
     engine::server_log().warn("{}", kv_adm.warning);
     res.set_header("X-Ingine-Kv-Warning", kv_adm.warning);
   }
-  if (is_anthropic) complete_anthropic(req, res, std::move(request), kv_adm);
-  else if (tandem_.enabled) complete_tandem(req, res, std::move(parsed_body), std::move(request), effective_tandem_policy, kv_adm);
-  else complete(req, res, std::move(request), kv_adm);
+  if (is_anthropic) {
+    complete_anthropic(req, res, std::move(request), kv_adm);
+  } else if (tandem_.enabled) {
+    complete_tandem(req, res, std::move(parsed_body), std::move(request), effective_tandem_policy, kv_adm);
+  } else if (effective_lfg_bestfit) {
+    complete_lfg_bestfit(req, res, std::move(lfg_forward_body), std::move(request), kv_adm);
+  } else {
+    if (explicit_lfg_toggle_off) {
+      {
+        std::lock_guard<std::mutex> lk(policy_mu_);
+        ++lfg_bestfit_stats_.toggle_off_bypasses_total;
+      }
+      res.set_header("X-Ingine-Lfg-Bestfit", "off");
+    }
+    complete(req, res, std::move(request), kv_adm);
+  }
 }
 
 void ChatServer::complete(const httplib::Request& req, httplib::Response& res, ChatRequest request,
@@ -3702,6 +3924,572 @@ void ChatServer::complete(const httplib::Request& req, httplib::Response& res, C
         live_end(state->x->job->id, state->x->parser.num_tokens());
         if (!success || !state->started.load(std::memory_order_acquire)) scheduler_.withdraw(state->x->job);
       });
+}
+
+void ChatServer::complete_lfg_bestfit(const httplib::Request& req, httplib::Response& res, Json forward_body,
+                                      ChatRequest request, const model::ElasticKvAdmission& kv_adm) {
+  // Enforce separate RMSNorm/overlay slot isolation fail-closed.
+  const bool overlay_slot_isolated = !supports_ple_overlay_ || (generator_.ple_overlay_status().base_ple_edits == 0u);
+  if (!overlay_slot_isolated) {
+    send_error(res, 500, "lfg_bestfit: base weights modified; separate RMSNorm/overlay slot isolation violated");
+    return;
+  }
+
+  // Enforce Verified Ledger SHA-256 hash-chain integrity fail-closed before serving verified output.
+  bool ledger_loaded = false;
+  bool ledger_chain_ok = false;
+  if (verified_ledger_ && verified_ledger_->is_loaded()) {
+    ledger_loaded = true;
+    ledger_chain_ok = verified_ledger_->verify_integrity();
+    if (!ledger_chain_ok) {
+      send_error(res, 500, "lfg_bestfit: Verified Ledger hash-chain integrity check failed (tamper detected)");
+      return;
+    }
+  }
+
+  const LfgBestFitRequestConfig req_cfg = request.lfg_bestfit.value_or(LfgBestFitRequestConfig{});
+  const int eff_max_retries = req_cfg.max_retries.value_or(lfg_bestfit_.max_retries);
+  const bool eff_snark_kill = req_cfg.snark_kill.value_or(lfg_bestfit_.snark_kill);
+  const LfgSparsePokeMode eff_poke = req_cfg.sparse_poke.value_or(lfg_bestfit_.sparse_poke);
+  const LfgVerifierMode eff_verifier = req_cfg.verifier_mode;
+  const std::string eff_expected = req_cfg.expected;
+  const double eff_critic_threshold = req_cfg.critic_threshold.value_or(lfg_bestfit_.critic_threshold);
+
+  std::string cache_namespace;
+  bool bypass_prefix_cache = false;
+  if (!cache_namespace_header_.empty()) {
+    if (req.has_header(cache_namespace_header_)) {
+      cache_namespace = req.get_header_value(cache_namespace_header_);
+    }
+    if (cache_namespace.empty()) bypass_prefix_cache = true;
+  } else {
+    const bool has_auth = (req.has_header("Authorization") && !req.get_header_value("Authorization").empty()) ||
+                          (req.has_header("x-api-key") && !req.get_header_value("x-api-key").empty());
+    if (request.has_isolation_hint || request.has_user_or_cache_key || has_auth) bypass_prefix_cache = true;
+  }
+
+  struct LocalCandidatePayload {
+    std::string job_id;
+    int64_t created = 0;
+    text::Completion completion;
+    std::optional<model::GenerateStats> prefill_stats;
+    std::vector<model::TokenLogprob> collected_logprobs;
+    Json usage_json;
+    int loop_events_total = 0;
+    model::Sampling sampling_used;
+    bool capture_first_logits = false;
+  };
+
+  MonotonicCandidateSelector selector;
+  std::optional<LocalCandidatePayload> best_local;
+  std::optional<LfgEscalateResult> best_escalate;
+  std::optional<std::string> last_failure;
+  int total_attempts_run = 0;
+  int total_retries_run = 0;
+  int total_prompt_tokens_all = 0;
+  int total_completion_tokens_all = 0;
+
+  for (int attempt = 0; attempt <= eff_max_retries; ++attempt) {
+    if (attempt > 0 && req.is_connection_closed()) {
+      res.set_header("Connection", "close");
+      send_error(res, 500, "client disconnected");
+      return;
+    }
+
+    ChatRequest attempt_req = request;
+    std::string poke_label = "primary";
+    if (attempt > 0) {
+      LfgRetrySamplingPlan plan =
+          prepare_lfg_retry_sampling(request.sampling, request.prompt_ids, attempt, eff_poke, eff_snark_kill);
+      attempt_req.sampling = std::move(plan.sampling);
+      poke_label = std::move(plan.poke_label);
+      ++total_retries_run;
+    }
+    // Always build a fresh composite TokenMasker (JSON FSM + DualPolarityTokenMasker) per attempt
+    // so retries never drop operator tombstones or inherit a stale suffix state from attempt 0.
+    attempt_req.sampling.logit_masker = build_request_logit_masker(attempt_req);
+
+    auto job = std::make_shared<engine::Job>(attempt_req.prompt_ids, attempt_req.max_new_tokens, attempt_req.sampling,
+                                             attempt_req.images, attempt_req.root_prefix_tokens, cache_namespace,
+                                             bypass_prefix_cache, attempt_req.pre_think_prefix_tokens);
+    if (!scheduler_.submit(job)) {
+      if (!selector.has_best()) {
+        res.set_header("Retry-After", "1");
+        send_error(res, 503, "server busy: request queue is full");
+        return;
+      }
+      // Monotonic keep-best: retain incumbent candidate when queue is temporarily saturated on retry.
+      break;
+    }
+
+    text::StreamParser parser =
+        fmt_.parser(attempt_req.prefill_ids, attempt_req.stop, {}, attempt_req.forbid_thinking);
+    configure_parser_loop_guard(parser, attempt_req);
+    auto x = std::make_shared<Exchange>(std::move(job), std::move(parser), std::move(attempt_req));
+    live_begin(x->job->id, int(x->job->prompt_ids.size()), x->req.max_new_tokens);
+    {
+      auto live_guard = std::shared_ptr<void>(static_cast<void*>(nullptr), [this, x](void*) {
+        live_end(x->job->id, x->parser.num_tokens());
+      });
+      try {
+        pump(*x, [&req] { return req.is_connection_closed(); },
+             [this, x](std::vector<text::Delta>&) {
+               live_update(x->job->id, x->parser.num_tokens(), x->t_first.has_value());
+             });
+      } catch (const ClientDisconnected&) {
+        scheduler_.withdraw(x->job);
+        log_disconnected(*x);
+        res.set_header("Connection", "close");
+        send_error(res, 500, "client disconnected");
+        return;
+      }
+    }
+
+    x->prefill_stats = x->job->wait_final_stats();
+    if (x->prefill_stats) record_dual_polarity_request_stats(x->prefill_stats->ngram_draft);
+    record_loop_stats(x->req.sampling.loop_guard, x->parser.num_tokens(), x->parser.loop_witness(),
+                      x->job->loop_events(), x->job->loop_bans_applied(), x->job->loop_rollbacks_applied(),
+                      x->parser.tool_loop_hits());
+    log_done(*x, kv_cache_mode_);
+    ++total_attempts_run;
+    total_prompt_tokens_all += int(x->job->prompt_ids.size());
+    total_completion_tokens_all += x->parser.num_tokens();
+
+    if (x->failure) {
+      last_failure = *x->failure;
+      continue;
+    }
+
+    text::Completion result = x->parser.result();
+    const bool has_tools = !result.tool_calls.empty();
+    const LfgVerifyOutcome ver =
+        evaluate_lfg_verifier(eff_verifier, eff_expected, result.content, has_tools, request.recalled_ledger_vars);
+    const bool stopped_by_loop = x->prefill_stats && x->prefill_stats->stopped_by_loop;
+    const int stopping_tool_loop_hits =
+        (x->req.sampling.loop_guard.action == model::LoopAction::TelemetryOnly) ? 0 : x->parser.tool_loop_hits();
+    const LfgSnarkOutcome snark =
+        eff_snark_kill
+            ? evaluate_lfg_snark_kill(result.content, has_tools, result.finish_reason, stopped_by_loop,
+                                      stopping_tool_loop_hits,
+                                      /*check_call_markers=*/eff_verifier == LfgVerifierMode::CallEndCallBalanced)
+            : LfgSnarkOutcome{true, "snark_disabled"};
+
+    std::string hash_input = result.content;
+    for (const text::ToolCall& tc : result.tool_calls) {
+      hash_input.push_back('\0');
+      hash_input.append(tc.name).append(":").append(tc.arguments);
+    }
+
+    LfgCandidateQuality q;
+    q.attempt_index = attempt;
+    q.source = "local";
+    q.poke_label = poke_label;
+    q.verifier_passed = ver.passed;
+    q.snark_clean = snark.clean;
+    q.truncated = result.finish_reason.has_value() && (*result.finish_reason == "length");
+    q.completion_tokens = x->parser.num_tokens();
+    q.output_sha256 = ingine::sha256_hex(ingine::sha256_bytes(hash_input.data(), hash_input.size()));
+    q.verifier_reason = ver.reason;
+    q.snark_reason = snark.reason;
+
+    if (selector.consider(q, /*escalated_after_critic_flag=*/false)) {
+      LocalCandidatePayload payload;
+      payload.job_id = x->job->id;
+      payload.created = x->created;
+      payload.completion = std::move(result);
+      payload.prefill_stats = std::move(x->prefill_stats);
+      payload.collected_logprobs = std::move(x->collected_logprobs);
+      payload.usage_json = usage(*x);
+      payload.loop_events_total = x->job->loop_events() + x->parser.tool_loop_hits();
+      payload.sampling_used = x->req.sampling;
+      payload.capture_first_logits = x->req.return_first_logits_b64;
+      best_local = std::move(payload);
+    }
+
+    if (selector.has_best() && selector.best().verifier_passed && selector.best().snark_clean &&
+        !selector.best().truncated) {
+      break;
+    }
+  }
+
+  // Optional 1-token Atlas/LFG-Critic-4B silent-failure router & escalation (strictly outside all locks).
+  // Multi-hop unspoofable cycle guard: incoming X-Ingine-Lfg-Bestfit-Hop is a comma-separated chain of server
+  // random 32-hex hop tokens; this server halts escalation iff its own secret lfg_hop_token_ already appears
+  // in the chain (stopping both A->A and A->B->...->A cycles while preventing external client spoofing).
+  bool is_lfg_hop = false;
+  std::string outbound_hop_hdr;
+  {
+    auto is_hex32 = [](std::string_view tok) noexcept {
+      if (tok.size() != 32u) return false;
+      for (char ch : tok) {
+        const bool ok = (ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f') || (ch >= 'A' && ch <= 'F');
+        if (!ok) return false;
+      }
+      return true;
+    };
+    std::vector<std::string> valid_hops;
+    if (req.has_header("X-Ingine-Lfg-Bestfit-Hop")) {
+      const std::string raw_hop = req.get_header_value("X-Ingine-Lfg-Bestfit-Hop");
+      std::size_t p = 0;
+      while (p < raw_hop.size()) {
+        std::size_t comma = raw_hop.find(',', p);
+        if (comma == std::string::npos) comma = raw_hop.size();
+        std::string_view tok = std::string_view(raw_hop).substr(p, comma - p);
+        while (!tok.empty() && (tok.front() == ' ' || tok.front() == '\t')) tok.remove_prefix(1);
+        while (!tok.empty() && (tok.back() == ' ' || tok.back() == '\t')) tok.remove_suffix(1);
+        if (tok == lfg_hop_token_) {
+          is_lfg_hop = true;
+          break;
+        }
+        if (is_hex32(tok)) {
+          valid_hops.emplace_back(tok);
+        }
+        p = (comma < raw_hop.size()) ? (comma + 1u) : raw_hop.size();
+      }
+    }
+    // INT-001 R3 MIN #1: halt escalation fail-closed when the hop chain reaches kLfgMaxHopChain (4)
+    // instead of trimming earlier tokens (which allowed 5+-server cycles A->B->C->D->E->A to loop forever).
+    if (!is_lfg_hop && valid_hops.size() >= kLfgMaxHopChain) {
+      is_lfg_hop = true;
+    }
+    for (const std::string& ht : valid_hops) {
+      outbound_hop_hdr.append(ht).push_back(',');
+    }
+    outbound_hop_hdr.append(lfg_hop_token_);
+  }
+  bool critic_called = false;
+  bool critic_flagged = false;
+  int critic_calls_run = 0;
+  int critic_errors_run = 0;
+  std::optional<LfgCriticResult> critic_res;
+  bool escalation_attempted = false;
+  bool escalation_committed = false;
+  bool escalation_rejected_monotonic = false;
+  std::string escalation_note = "not_needed";
+
+  const std::string user_text =
+      (forward_body.contains("messages") && forward_body["messages"].is_array())
+          ? extract_latest_user_message_text(forward_body["messages"])
+          : std::string{};
+
+  if (!is_lfg_hop && selector.has_best() && best_local.has_value() && lfg_bestfit_.critic.configured() &&
+      selector.best().verifier_passed && selector.best().snark_clean) {
+    if (req.is_connection_closed()) {
+      res.set_header("Connection", "close");
+      send_error(res, 500, "client disconnected");
+      return;
+    }
+    Json local_tool_calls = Json::array();
+    for (const text::ToolCall& tc : best_local->completion.tool_calls) {
+      local_tool_calls.push_back(Json{{"id", tc.id},
+                                      {"type", "function"},
+                                      {"function", {{"name", tc.name}, {"arguments", tc.arguments}}}});
+    }
+    const std::string local_critic_candidate =
+        format_lfg_candidate_for_critic(best_local->completion.content, local_tool_calls);
+    critic_called = true;
+    ++critic_calls_run;
+    critic_res = call_lfg_critic_1tok(lfg_bestfit_.critic, user_text, local_critic_candidate,
+                                      selector.best().verifier_reason, request.recalled_ledger_vars, outbound_hop_hdr);
+    if (critic_res->ok) {
+      selector.attach_incumbent_critic_score(critic_res->p_fail);
+      if (critic_res->p_fail >= eff_critic_threshold) {
+        critic_flagged = true;
+      }
+    } else {
+      ++critic_errors_run;
+    }
+  }
+
+  const bool need_escalate =
+      !is_lfg_hop && lfg_bestfit_.escalate.configured() &&
+      (!selector.has_best() || critic_flagged || !selector.best().verifier_passed || !selector.best().snark_clean);
+  if (need_escalate) {
+    if (req.is_connection_closed()) {
+      res.set_header("Connection", "close");
+      send_error(res, 500, "client disconnected");
+      return;
+    }
+    escalation_attempted = true;
+    LfgEscalateResult esc = call_lfg_escalate_completion(lfg_bestfit_.escalate, forward_body, outbound_hop_hdr);
+    if (!esc.ok) {
+      escalation_note = "fail_closed_kept_incumbent:" + esc.error;
+    } else {
+      const bool esc_has_tools = esc.tool_calls.is_array() && !esc.tool_calls.empty();
+      // INT-001 R3 MIN #2: verify that any tool_calls returned by an escalation upstream were actually
+      // declared in the caller's request.tools (never let unsolicited tool calls bypass response_format!).
+      bool esc_tools_authorized = false;
+      if (esc_has_tools && forward_body.contains("tools") && forward_body["tools"].is_array() &&
+          !forward_body["tools"].empty()) {
+        std::vector<std::string> allowed_tool_names;
+        for (const Json& tdef : forward_body["tools"]) {
+          if (!tdef.is_object()) continue;
+          if (const auto fit = tdef.find("function"); fit != tdef.end() && fit->is_object()) {
+            if (const auto nit = fit->find("name"); nit != fit->end() && nit->is_string()) {
+              allowed_tool_names.push_back(nit->get<std::string>());
+            }
+          } else if (const auto nit = tdef.find("name"); nit != tdef.end() && nit->is_string()) {
+            allowed_tool_names.push_back(nit->get<std::string>());
+          }
+        }
+        esc_tools_authorized = !allowed_tool_names.empty();
+        for (const Json& tc : esc.tool_calls) {
+          if (!tc.is_object() || !tc.contains("function") || !tc["function"].is_object() ||
+              !tc["function"].contains("name") || !tc["function"]["name"].is_string()) {
+            esc_tools_authorized = false;
+            break;
+          }
+          const std::string& nm = tc["function"]["name"].get_ref<const std::string&>();
+          if (std::find(allowed_tool_names.begin(), allowed_tool_names.end(), nm) == allowed_tool_names.end()) {
+            esc_tools_authorized = false;
+            break;
+          }
+        }
+      }
+      const bool esc_unsolicited_tools = esc_has_tools && !esc_tools_authorized;
+      const bool esc_schema_invalid =
+          esc_unsolicited_tools ||
+          ((request.json_format_spec.mode != text::JsonFormatMode::None) &&
+           (!esc_tools_authorized || !esc.content.empty()) &&
+           !validate_lfg_json_format(esc.content, request.json_format_spec));
+      LfgVerifyOutcome esc_ver =
+          esc_unsolicited_tools
+              ? LfgVerifyOutcome{false, "fail_unsolicited_tool_calls"}
+              : (esc_schema_invalid
+                     ? LfgVerifyOutcome{false, "fail_response_format_schema"}
+                     : evaluate_lfg_verifier(eff_verifier, eff_expected, esc.content, esc_has_tools,
+                                             request.recalled_ledger_vars));
+      const LfgSnarkOutcome esc_snark =
+          eff_snark_kill
+              ? evaluate_lfg_snark_kill(esc.content, esc_has_tools, esc.finish_reason, /*stopped_by_loop=*/false,
+                                        /*tool_loop_hits=*/0,
+                                        /*check_call_markers=*/eff_verifier == LfgVerifierMode::CallEndCallBalanced)
+              : LfgSnarkOutcome{true, "snark_disabled"};
+
+      std::string esc_hash_in = esc.content;
+      if (esc_has_tools) {
+        esc_hash_in.push_back('\0');
+        esc_hash_in.append(dump(esc.tool_calls));
+      }
+      int esc_comp_tokens = 0;
+      if (esc.usage.is_object() && esc.usage.contains("completion_tokens") &&
+          esc.usage["completion_tokens"].is_number_integer()) {
+        esc_comp_tokens = esc.usage["completion_tokens"].get<int>();
+      }
+
+      LfgCandidateQuality esc_q;
+      esc_q.attempt_index = total_attempts_run;
+      esc_q.source = "escalate";
+      esc_q.poke_label = critic_flagged ? "critic_escalate" : "verifier_fail_escalate";
+      esc_q.verifier_passed = esc_ver.passed;
+      esc_q.snark_clean = esc_snark.clean;
+      esc_q.truncated = esc.finish_reason.has_value() && (*esc.finish_reason == "length");
+      esc_q.completion_tokens = esc_comp_tokens;
+      esc_q.output_sha256 = ingine::sha256_hex(ingine::sha256_bytes(esc_hash_in.data(), esc_hash_in.size()));
+      esc_q.verifier_reason = esc_ver.reason;
+      esc_q.snark_reason = esc_snark.reason;
+      ++total_attempts_run;
+
+      if (esc_schema_invalid) {
+        // Hard-reject escalations that violate request.json_format_spec before consider() so schema-invalid
+        // prose can never outrank a truncated incumbent or commit when all local attempts errored.
+        selector.record_rejected_candidate(esc_q, "rejected_invalid_response_format");
+        escalation_rejected_monotonic = true;
+        escalation_note = "rejected_invalid_response_format";
+      } else {
+        // Re-score escalated candidate with the 1-token critic when escalation was triggered by a critic flag;
+        // MonotonicCandidateSelector commits ONLY if the re-scored p_fail is strictly lower than the incumbent's.
+        if (critic_flagged && esc_ver.passed && esc_snark.clean && lfg_bestfit_.critic.configured()) {
+          if (req.is_connection_closed()) {
+            res.set_header("Connection", "close");
+            send_error(res, 500, "client disconnected");
+            return;
+          }
+          const std::string esc_critic_candidate = format_lfg_candidate_for_critic(esc.content, esc.tool_calls);
+          const LfgCriticResult esc_critic = call_lfg_critic_1tok(
+              lfg_bestfit_.critic, user_text, esc_critic_candidate, esc_ver.reason, request.recalled_ledger_vars,
+              outbound_hop_hdr);
+          ++critic_calls_run;
+          if (esc_critic.ok) {
+            esc_q.critic_p_fail = esc_critic.p_fail;
+          } else {
+            ++critic_errors_run;
+          }
+        }
+
+        if (selector.consider(esc_q, /*escalated_after_critic_flag=*/critic_flagged)) {
+          best_escalate = std::move(esc);
+          escalation_committed = true;
+          escalation_note = "committed_escalate";
+        } else {
+          escalation_rejected_monotonic = true;
+          escalation_note = "rejected_monotonic_kept_incumbent";
+        }
+      }
+    }
+  } else if (critic_flagged && !lfg_bestfit_.escalate.configured()) {
+    escalation_note = "critic_flagged_no_escalate_endpoint";
+  }
+
+  if (!selector.has_best() || (!best_local.has_value() && !best_escalate.has_value())) {
+    {
+      std::lock_guard<std::mutex> lk(policy_mu_);
+      ++lfg_bestfit_stats_.requests_total;
+      lfg_bestfit_stats_.attempts_total += static_cast<std::uint64_t>(total_attempts_run);
+      lfg_bestfit_stats_.retries_total += static_cast<std::uint64_t>(total_retries_run);
+      ++lfg_bestfit_stats_.verifier_failures_total;
+      if (escalation_attempted) ++lfg_bestfit_stats_.escalations_attempted_total;
+    }
+    send_error(res, 500, last_failure.value_or("lfg_bestfit: all generation attempts failed"));
+    return;
+  }
+
+  // Update aggregate telemetry under policy_mu_.
+  {
+    std::lock_guard<std::mutex> lk(policy_mu_);
+    ++lfg_bestfit_stats_.requests_total;
+    lfg_bestfit_stats_.attempts_total += static_cast<std::uint64_t>(total_attempts_run);
+    lfg_bestfit_stats_.retries_total += static_cast<std::uint64_t>(total_retries_run);
+    if (selector.best().verifier_passed) ++lfg_bestfit_stats_.verifier_passes_total;
+    else ++lfg_bestfit_stats_.verifier_failures_total;
+    lfg_bestfit_stats_.snark_kills_total += selector.snark_kills();
+    lfg_bestfit_stats_.w_to_r_commits_total += selector.w_to_r_commits();
+    lfg_bestfit_stats_.r_to_w_prevented_total += selector.r_to_w_prevented();
+    lfg_bestfit_stats_.r_to_w_regressions_total += selector.r_to_w_regressions();
+    lfg_bestfit_stats_.critic_calls_total += static_cast<std::uint64_t>(critic_calls_run);
+    lfg_bestfit_stats_.critic_errors_total += static_cast<std::uint64_t>(critic_errors_run);
+    if (critic_flagged) ++lfg_bestfit_stats_.critic_flags_total;
+    if (escalation_attempted) ++lfg_bestfit_stats_.escalations_attempted_total;
+    if (escalation_committed) ++lfg_bestfit_stats_.escalations_committed_total;
+    if (escalation_rejected_monotonic) ++lfg_bestfit_stats_.escalations_rejected_monotonic_total;
+  }
+
+  // Assemble standard OpenAI chat.completion JSON from the monotonic winning candidate.
+  Json resp;
+  const bool use_escalate = (selector.best().source == "escalate" && best_escalate.has_value());
+  if (use_escalate) {
+    const LfgEscalateResult& esc = *best_escalate;
+    const bool has_tools = esc.tool_calls.is_array() && !esc.tool_calls.empty();
+    Json message{{"role", "assistant"},
+                 {"content", !esc.content.empty() || !has_tools ? Json(esc.content) : Json()},
+                 {"reasoning_content", esc.reasoning_content.empty() ? Json() : Json(esc.reasoning_content)},
+                 {"refusal", nullptr}};
+    if (has_tools) message["tool_calls"] = esc.tool_calls;
+    Json esc_usage = esc.usage.is_object() && !esc.usage.empty()
+                         ? esc.usage
+                         : Json{{"prompt_tokens", int(request.prompt_ids.size())},
+                                {"completion_tokens", selector.best().completion_tokens},
+                                {"total_tokens", int(request.prompt_ids.size()) + selector.best().completion_tokens}};
+    resp = Json{{"id", best_local ? best_local->job_id : std::string("chatcmpl-lfg-escalate")},
+                {"object", "chat.completion"},
+                {"created", best_local ? best_local->created : static_cast<int64_t>(std::time(nullptr))},
+                {"model", esc.model.empty() ? model_id_ : esc.model},
+                {"kv_mode", kv_adm.kv_mode},
+                {"kv_cache_mode", model::to_string(kv_cache_mode_)},
+                {"loop_passes", loop_passes_},
+                {"system_fingerprint", nullptr},
+                {"choices", Json::array({Json{{"index", 0},
+                                              {"message", std::move(message)},
+                                              {"logprobs", nullptr},
+                                              {"finish_reason", esc.finish_reason ? Json(*esc.finish_reason) : Json()}}})},
+                {"usage", std::move(esc_usage)}};
+  } else {
+    const LocalCandidatePayload& win = *best_local;
+    const text::Completion& result = win.completion;
+    Json message{{"role", "assistant"},
+                 {"content", !result.content.empty() || result.tool_calls.empty() ? Json(result.content) : Json()},
+                 {"reasoning_content", result.reasoning_content.empty() ? Json() : Json(result.reasoning_content)},
+                 {"refusal", nullptr}};
+    if (!result.tool_calls.empty()) {
+      Json calls = Json::array();
+      for (const text::ToolCall& tc : result.tool_calls) {
+        calls.push_back(Json{{"id", tc.id},
+                             {"type", "function"},
+                             {"function", {{"name", tc.name}, {"arguments", tc.arguments}}}});
+      }
+      message["tool_calls"] = std::move(calls);
+    }
+    Json choice_logprobs = nullptr;
+    if (win.sampling_used.logprobs) {
+      choice_logprobs = logprobs_json(win.collected_logprobs, fmt_.tokenizer());
+    }
+    resp = Json{{"id", win.job_id},
+                {"object", "chat.completion"},
+                {"created", win.created},
+                {"model", model_id_},
+                {"kv_mode", kv_adm.kv_mode},
+                {"kv_cache_mode", model::to_string(kv_cache_mode_)},
+                {"loop_passes", loop_passes_},
+                {"system_fingerprint", nullptr},
+                {"choices", Json::array({Json{{"index", 0},
+                                              {"message", std::move(message)},
+                                              {"logprobs", std::move(choice_logprobs)},
+                                              {"finish_reason", result.finish_reason ? Json(*result.finish_reason) : Json()}}})},
+                {"usage", win.usage_json}};
+    if (win.sampling_used.persona) resp["persona_metadata"] = persona_meta_json(*win.sampling_used.persona);
+    if (result.loop_witness.has_value()) resp["atlas_loop_event"] = loop_witness_json(*result.loop_witness);
+    if (win.capture_first_logits && win.prefill_stats && !win.prefill_stats->first_step_logits.empty()) {
+      const auto& fl = win.prefill_stats->first_step_logits;
+      resp["first_step_logits_dim"] = fl.size();
+      resp["first_step_logits_f32_b64"] = encode_embedding_base64(fl);
+      resp["first_step_logits_sha256"] = persona::sha256_hex(fl.data(), fl.size() * sizeof(float));
+    }
+  }
+
+  const bool separate_rmsnorm_isolated = lfg_bestfit_.require_separate_rmsnorm_slot && overlay_slot_isolated;
+  if (!kv_adm.warning.empty()) resp["kv_warning"] = kv_adm.warning;
+  Json trace_json = lfg_bestfit_trace_json(
+      selector, eff_verifier, eff_poke, eff_snark_kill, critic_called, critic_flagged, critic_res, eff_critic_threshold,
+      escalation_attempted, escalation_committed, escalation_note, ledger_loaded, ledger_chain_ok,
+      request.recall_outcome.hits, overlay_slot_isolated, separate_rmsnorm_isolated);
+  trace_json["total_local_prompt_tokens"] = total_prompt_tokens_all;
+  trace_json["total_local_completion_tokens"] = total_completion_tokens_all;
+  resp["lfg_bestfit_trace"] = std::move(trace_json);
+
+  const model::NgramDraftPolicy eff_nd = request.sampling.ngram_draft_policy.value_or(ngram_draft_policy_);
+  res.set_header("X-Ingine-Kv-Mode", kv_adm.kv_mode);
+  if (!kv_adm.warning.empty()) res.set_header("X-Ingine-Kv-Warning", kv_adm.warning);
+  res.set_header("X-Ingine-Kv-Cache-Mode", model::to_string(kv_cache_mode_));
+  res.set_header("X-Ingine-Loop-Passes", std::to_string(loop_passes_));
+  res.set_header("X-Ingine-LoopCD", model::to_string(loopcd_mode_));
+  res.set_header("X-Ingine-Ngram-Draft", model::to_string(eff_nd));
+  if (!use_escalate && best_local.has_value()) {
+    const LocalCandidatePayload& win = *best_local;
+    if (win.prefill_stats && win.prefill_stats->ngram_draft.queries > 0) {
+      const auto& nd = win.prefill_stats->ngram_draft;
+      res.set_header("X-Ingine-Ngram-Draft-Rounds", std::to_string(nd.verify_rounds));
+      res.set_header("X-Ingine-Ngram-Draft-Accepted", std::to_string(nd.accepted_tokens));
+      res.set_header("X-Ingine-Ngram-Draft-Proposed", std::to_string(nd.proposed_tokens));
+      res.set_header("X-Ingine-Ngram-Voi-State", ingine::ngram::to_string(nd.voi_state));
+      res.set_header("X-Ingine-Ngram-Cost-Guard-Triggers", std::to_string(nd.cost_guard_cooloff_triggers));
+      res.set_header("X-Ingine-Ngram-Cost-Guard-Muted-Steps", std::to_string(nd.cost_guard_muted_steps));
+      res.set_header("X-Ingine-Ngram-Verify-Ratio", fmt::format("{:.4f}", nd.ewma_verify_to_1tok_ratio));
+      res.set_header("X-Ingine-Ngram-Voi-Net-Us", fmt::format("{:.2f}", nd.voi_net_us));
+    }
+    if (win.prefill_stats &&
+        (win.prefill_stats->ngram_draft.dual_polarity_lookups > 0 ||
+         win.prefill_stats->ngram_draft.tombstone_hits > 0 ||
+         win.prefill_stats->ngram_draft.tombstone_tokens_masked > 0 ||
+         !request.dual_polarity_state_id.empty())) {
+      const auto& nd = win.prefill_stats->ngram_draft;
+      res.set_header("X-Ingine-Dual-Polarity-State-Hash", format_u64_hex(win.sampling_used.dual_polarity_state_hash));
+      res.set_header("X-Ingine-Dual-Polarity-Positive-Hits", std::to_string(nd.positive_corpus_hits));
+      res.set_header("X-Ingine-Dual-Polarity-Tombstone-Hits", std::to_string(nd.tombstone_hits));
+      res.set_header("X-Ingine-Dual-Polarity-Tokens-Masked", std::to_string(nd.tombstone_tokens_masked));
+      res.set_header("X-Ingine-Dual-Polarity-Steps-Saved", std::to_string(nd.single_pass_verify_steps_saved));
+      res.set_header("X-Ingine-Dual-Polarity-Prefix-Invalidations", "0");
+    }
+  }
+  res.set_header("X-Ingine-Lfg-Bestfit", "on");
+  res.set_header("X-Ingine-Lfg-Bestfit-Version", std::string(kLfgBestFitVersion));
+  res.set_header("X-Ingine-Lfg-Bestfit-Attempts", std::to_string(total_attempts_run));
+  res.set_header("X-Ingine-Lfg-Bestfit-Selected", std::to_string(selector.selected_attempt()));
+  res.set_header("X-Ingine-Lfg-Bestfit-Source", selector.best().source);
+  res.set_header("X-Ingine-Lfg-Bestfit-Verified", selector.best().verifier_passed ? "true" : "false");
+  res.set_header("X-Ingine-Lfg-Bestfit-R-To-W", std::to_string(selector.r_to_w_regressions()));
+  set_recall_headers(res, request.recall_outcome);
+  set_policy_headers(res, request, best_local ? best_local->loop_events_total : 0);
+  send_json(res, 200, resp);
 }
 
 void ChatServer::complete_tandem(const httplib::Request& req, httplib::Response& res, Json body,

@@ -66,20 +66,7 @@ if(TARGET ingine_model)
     ingine_add_test(NAME model_vision SOURCES test_vision_generate.cpp LIBS ingine_model ingine_serve
                     LABELS vision GPU MODEL TIMEOUT 900)
   endif()
-  # Standalone Part 1 (--kv-q4) KL, VRAM, and 64K/128K/245K needle evaluator
-  add_executable(eval_kv_q4 eval_kv_q4.cpp)
-  target_link_libraries(eval_kv_q4 PRIVATE ingine_model ingine_text nlohmann_json::nlohmann_json)
-  target_compile_definitions(eval_kv_q4 PRIVATE INGINE_GOLDEN_DIR="${PROJECT_SOURCE_DIR}/tests/golden")
-  # Standalone #829 paired per_pass vs L11/L17 last_full evaluator (VRAM, multi-chunk NLL/KL, >1024 decode, ckpt isolation)
-  add_executable(eval_kv_last_full eval_kv_last_full.cpp)
-  target_link_libraries(eval_kv_last_full PRIVATE ingine_model ingine_text nlohmann_json::nlohmann_json)
-  target_compile_definitions(eval_kv_last_full PRIVATE INGINE_GOLDEN_DIR="${PROJECT_SOURCE_DIR}/tests/golden")
-  # Arm3 streaming evaluator of the published 20M-token repro (docs/evidence/long_context_videos). Its retrieval
-  # (eval_thermal_kv_1021_retrieval.cpp) is an eval-only copy that is not linked into ingine_model; the CPU test
-  # pins it to DeepMetalRamStore::retrieve_top_k_v3 at neutral options.
   find_package(Threads REQUIRED)
-  add_executable(eval_thermal_kv_1021 eval_thermal_kv_1021.cpp eval_thermal_kv_1021_retrieval.cpp)
-  target_link_libraries(eval_thermal_kv_1021 PRIVATE ingine_model ingine_text nlohmann_json::nlohmann_json Threads::Threads)
   ingine_add_test(NAME model_eval_thermal_kv_1021_retrieval_cpu
                   SOURCES test_eval_thermal_kv_1021_retrieval_cpu.cpp eval_thermal_kv_1021_retrieval.cpp
                   LIBS ingine_model Threads::Threads TIMEOUT 300)
@@ -88,12 +75,25 @@ if(TARGET ingine_model)
   ingine_add_test(NAME model_thermal_kv_100m_overflow_cpu
                   SOURCES test_thermal_kv_100m_overflow_cpu.cpp eval_thermal_kv_1021_retrieval.cpp
                   LIBS ingine_model Threads::Threads TIMEOUT 300)
-  # Standalone #1034 Thermal-Sparse Speculative Drafting unit + CUDA parity & speed gate
-  add_executable(eval_thermal_spec_1034 eval_thermal_spec_1034.cpp)
-  target_link_libraries(eval_thermal_spec_1034 PRIVATE ingine_model ingine_text nlohmann_json::nlohmann_json)
-  # Standalone #815 Paged Experts + Next-Layer Pre-Copy + Paper 2 Domain-Warm LMSYS Section 6 benchmark & parity suite
-  add_executable(eval_paged_experts_815 eval_paged_experts_815.cpp)
-  target_link_libraries(eval_paged_experts_815 PRIVATE ingine_model ingine_text ingine_serve ${INGINE_GPU_RUNTIME_TARGET} nlohmann_json::nlohmann_json)
+  if(INGINE_BUILD_LEGACY_EVALS)
+    # Standalone Part 1 (--kv-q4) KL, VRAM, and 64K/128K/245K needle evaluator
+    add_executable(eval_kv_q4 eval_kv_q4.cpp)
+    target_link_libraries(eval_kv_q4 PRIVATE ingine_model ingine_text nlohmann_json::nlohmann_json)
+    target_compile_definitions(eval_kv_q4 PRIVATE INGINE_GOLDEN_DIR="${PROJECT_SOURCE_DIR}/tests/golden")
+    # Standalone #829 paired per_pass vs L11/L17 last_full evaluator
+    add_executable(eval_kv_last_full eval_kv_last_full.cpp)
+    target_link_libraries(eval_kv_last_full PRIVATE ingine_model ingine_text nlohmann_json::nlohmann_json)
+    target_compile_definitions(eval_kv_last_full PRIVATE INGINE_GOLDEN_DIR="${PROJECT_SOURCE_DIR}/tests/golden")
+    # Arm3 streaming evaluator of the published 20M-token repro
+    add_executable(eval_thermal_kv_1021 eval_thermal_kv_1021.cpp eval_thermal_kv_1021_retrieval.cpp)
+    target_link_libraries(eval_thermal_kv_1021 PRIVATE ingine_model ingine_text nlohmann_json::nlohmann_json Threads::Threads)
+    # Standalone #1034 Thermal-Sparse Speculative Drafting unit + CUDA parity & speed gate
+    add_executable(eval_thermal_spec_1034 eval_thermal_spec_1034.cpp)
+    target_link_libraries(eval_thermal_spec_1034 PRIVATE ingine_model ingine_text nlohmann_json::nlohmann_json)
+    # Standalone #815 Paged Experts + Next-Layer Pre-Copy benchmark & parity suite
+    add_executable(eval_paged_experts_815 eval_paged_experts_815.cpp)
+    target_link_libraries(eval_paged_experts_815 PRIVATE ingine_model ingine_text ingine_serve ${INGINE_GPU_RUNTIME_TARGET} nlohmann_json::nlohmann_json)
+  endif()
 else()
   ingine_add_test(NAME model_data SOURCES test_model_data.cpp LIBS ingine_core)
   ingine_add_test(NAME model_qsa_sidecar_cpu SOURCES test_qsa_sidecar_cpu.cpp LIBS ingine_core nlohmann_json::nlohmann_json)

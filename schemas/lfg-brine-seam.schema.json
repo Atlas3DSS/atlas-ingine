@@ -1,0 +1,111 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://atlas3dss.github.io/atlas-ingine/schemas/lfg-brine-seam.schema.json",
+  "title": "Atlas LFG Ephemeral Brine Seam Contract (atlas_lfg_brine_seam/v1)",
+  "description": "Additive versioned contract for the 1-bit reversible LFG flip-on seam, 64B AtlasLfgBrineFrame, Bucket-B (t,l,p,q) dynamic knee table, and permanent fail-closed Brine ban list. Zero mutations to the 8 locked UX schemas.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "certifies_zero_unknowns",
+    "external_api_calls",
+    "zero_pickle",
+    "toggle_enable",
+    "abi_sizes",
+    "m92_mode",
+    "model_param_bucket",
+    "state_epoch_id",
+    "r_to_w_regressions",
+    "excluded_v2_nogood_ids"
+  ],
+  "properties": {
+    "schema_version": {
+      "const": "atlas_lfg_brine_seam/v1"
+    },
+    "certifies_zero_unknowns": {
+      "const": false
+    },
+    "external_api_calls": {
+      "const": 0
+    },
+    "zero_pickle": {
+      "const": true
+    },
+    "toggle_enable": {
+      "type": "boolean"
+    },
+    "abi_sizes": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["frame_bytes", "knee_key_bytes", "knee_entry_bytes"],
+      "properties": {
+        "frame_bytes": { "const": 64 },
+        "knee_key_bytes": { "const": 16 },
+        "knee_entry_bytes": { "const": 32 }
+      }
+    },
+    "m92_mode": {
+      "type": "string",
+      "enum": ["NEITHER", "NOGOOD_ONLY", "GREEDY_ONLY", "BOTH"]
+    },
+    "in_m08_bubble": {
+      "type": "boolean"
+    },
+    "allow_base_commit": {
+      "type": "boolean"
+    },
+    "model_param_bucket": {
+      "type": "string",
+      "enum": ["LE_1B", "LE_4B", "LE_9B", "GE_27B"]
+    },
+    "state_epoch_id": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "r_to_w_regressions": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "r_to_w_prevented": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "w_to_r_commits": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "knee_table_ver": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "active_leaf_sha64": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{16}$"
+    },
+    "ledger_head_sha64": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{16}$"
+    },
+    "excluded_v2_nogood_ids": {
+      "type": "array",
+      "items": { "type": "string" },
+      "minItems": 14
+    },
+    "rtl_gate_parity": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "noise_cube_visor_512",
+        "atomic_brine_sieve_512",
+        "graph_grinder_router_512",
+        "tlpq_m92_controller_512"
+      ],
+      "properties": {
+        "noise_cube_visor_512": { "const": 512 },
+        "atomic_brine_sieve_512": { "const": 512 },
+        "graph_grinder_router_512": { "const": 512 },
+        "tlpq_m92_controller_512": { "const": 512 }
+      }
+    }
+  }
+}

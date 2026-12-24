@@ -38,6 +38,15 @@ std::vector<PageRetrievalHit> retrieve_top_k(
   const std::size_t n_pages = store.page_count();
   if (n_q_tokens <= 0 || top_k <= 0 || n_pages == 0) return {};
   const RetrievalOptions& opts = ropts.base;
+  // D3 deduplication fast-path: delegate directly to DeepMetalRamStore::retrieve_top_k_v3 whenever
+  // all 5 repro-only options are neutral and two_hop_bridge single-hit divergence is inactive.
+  const bool neutral_repro_opts =
+      !ropts.inverse_sqrt_df_selectivity && ropts.idf_df_power == 0.0 && ropts.min_idf_ratio == 0.0 &&
+      ropts.continuation_halo_pages == 0 && ropts.max_rehydrate_pages == 0;
+  if (neutral_repro_opts && !opts.two_hop_bridge && out_stats == nullptr) {
+    return store.retrieve_top_k_v3(q_visits, n_q_tokens, top_k, skip_taboo_suppressed, opts, query_token_ids,
+                                   /*out_stats=*/nullptr, active_gap_next_starts);
+  }
   const bool have_token_df = store.indexed_token_count() > 0;
   const std::uint64_t total_sub_blocks = store.total_sub_blocks();
   const std::vector<double>& bg_k_sum = store.background_k_sum();

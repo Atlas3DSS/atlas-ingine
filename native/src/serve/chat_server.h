@@ -12,6 +12,7 @@
 #include "ingine/persona.h"
 #include "serve/auto_scale_router.h"
 #include "serve/dropin_pack.h"
+#include "serve/lfg_bestfit.h"
 #include "serve/openai.h"
 #include "serve/tandem_array.h"
 #include "serve/verified_ledger_bridge.h"
@@ -52,6 +53,8 @@ struct ServerOptions {
   TandemOptions tandem;
   // Opt-in 4-Tier Invisible Auto-Scale Router (#1049 / #1051): strictly default-OFF (zero outbound calls).
   AutoScaleOptions auto_scale;
+  // Opt-in LFG-v1.0-BestFit Live Mode: strictly default-OFF (exact 0.000000 KLD Toggle-OFF parity).
+  LfgBestFitOptions lfg_bestfit;
   // Verified Ledger external recall bridge (--verified-ledger / X-Ingine-Recall: auto|on|off).
   VerifiedLedgerOptions verified_ledger;
   // Optional pre-constructed bridge (for tests or shared callers; overrides verified_ledger.ledger_path when set).
@@ -97,6 +100,8 @@ class ChatServer {
   void handle_delete(const httplib::Request& req, httplib::Response& res);
   void complete(const httplib::Request& req, httplib::Response& res, ChatRequest request,
                 const model::ElasticKvAdmission& kv_adm);
+  void complete_lfg_bestfit(const httplib::Request& req, httplib::Response& res, Json forward_body,
+                            ChatRequest request, const model::ElasticKvAdmission& kv_adm);
   void complete_tandem(const httplib::Request& req, httplib::Response& res, Json body, ChatRequest fast_request,
                        TandemPolicy effective_policy, const model::ElasticKvAdmission& kv_adm);
   void complete_anthropic(const httplib::Request& req, httplib::Response& res, ChatRequest request,
@@ -108,6 +113,9 @@ class ChatServer {
   Json policy_snapshot_json() const;
   Json loop_guard_stats_json() const;
   Json dual_polarity_snapshot_json() const;
+  Json lfg_bestfit_status_snapshot_json(bool ledger_loaded, bool ledger_chain_ok) const;
+  std::shared_ptr<model::TokenMasker> build_request_logit_masker(const ChatRequest& request) const;
+  bool validate_lfg_json_format(std::string_view content, const text::JsonFormatSpec& spec) const;
   model::PolicyCapabilities effective_policy_capabilities(bool verifiable_request) const;
   void handle_get_policy(const httplib::Request& req, httplib::Response& res);
   void handle_post_policy(const httplib::Request& req, httplib::Response& res);
@@ -215,6 +223,9 @@ class ChatServer {
   engine::Scheduler scheduler_;
   TandemOptions tandem_;
   AutoScaleOptions auto_scale_;
+  LfgBestFitOptions lfg_bestfit_;
+  std::string lfg_hop_token_;                      // random per-server 128-bit hex self-loop guard
+  LfgBestFitAggregateStats lfg_bestfit_stats_{};   // guarded by policy_mu_
   std::shared_ptr<VerifiedLedgerBridge> verified_ledger_;
   std::string deep_model_id_;
   std::string deep_model_family_;
