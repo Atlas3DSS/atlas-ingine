@@ -904,7 +904,8 @@ AutoScaleForwardResult forward_direct_impl(std::string_view tier_label,
                                            bool stream,
                                            std::string_view route_reason,
                                            std::optional<AutoScaleTier> requested_tier,
-                                           httplib::Response& res) {
+                                           httplib::Response& res,
+                                           const httplib::Headers* extra_headers = nullptr) {
   AutoScaleForwardResult out;
   if (!endpoint.configured()) {
     out.failure_reason = std::string(tier_label) + "_unconfigured";
@@ -926,6 +927,11 @@ AutoScaleForwardResult forward_direct_impl(std::string_view tier_label,
   httplib::Headers hdrs;
   hdrs.emplace("Accept", stream ? "text/event-stream" : "application/json");
   hdrs.emplace("X-Ingine-Auto-Scale-Hop", "1");
+  if (extra_headers != nullptr) {
+    for (const auto& [hk, hv] : *extra_headers) {
+      hdrs.emplace(hk, hv);
+    }
+  }
   if (!endpoint.api_key.empty()) {
     hdrs.emplace("Authorization", "Bearer " + endpoint.api_key);
   }
@@ -1183,9 +1189,10 @@ AutoScaleForwardResult forward_chat_completion_to_fast_talker(const AutoScaleEnd
                                                               bool stream,
                                                               std::string_view route_reason,
                                                               std::optional<AutoScaleTier> requested_tier,
-                                                              httplib::Response& res) {
+                                                              httplib::Response& res,
+                                                              const httplib::Headers* extra_headers) {
   return forward_direct_impl("phone_fast_talker", fast_talker, incoming_body, stream, route_reason, requested_tier,
-                             res);
+                             res, extra_headers);
 }
 
 AutoScaleForwardResult forward_chat_completion_to_tier(AutoScaleTier tier,
@@ -1194,9 +1201,10 @@ AutoScaleForwardResult forward_chat_completion_to_tier(AutoScaleTier tier,
                                                        bool stream,
                                                        std::string_view route_reason,
                                                        std::optional<AutoScaleTier> requested_tier,
-                                                       httplib::Response& res) {
+                                                       httplib::Response& res,
+                                                       const httplib::Headers* extra_headers) {
   return forward_chat_completion_to_tier(tier, endpoint, incoming_body, stream, route_reason, requested_tier,
-                                         /*bridge_ctx=*/nullptr, /*opts=*/nullptr, res);
+                                         /*bridge_ctx=*/nullptr, /*opts=*/nullptr, res, extra_headers);
 }
 
 AutoScaleForwardResult forward_chat_completion_to_tier(AutoScaleTier tier,
@@ -1207,11 +1215,13 @@ AutoScaleForwardResult forward_chat_completion_to_tier(AutoScaleTier tier,
                                                        std::optional<AutoScaleTier> requested_tier,
                                                        const AutoScaleBridgeContext* bridge_ctx,
                                                        const AutoScaleOptions* opts,
-                                                       httplib::Response& res) {
+                                                       httplib::Response& res,
+                                                       const httplib::Headers* extra_headers) {
   const bool use_bridge = stream && bridge_ctx != nullptr && bridge_ctx->mode != AutoScaleBridgeMode::Off &&
                           opts != nullptr && opts->fast_talker.configured();
   if (!use_bridge) {
-    return forward_direct_impl(to_string(tier), endpoint, incoming_body, stream, route_reason, requested_tier, res);
+    return forward_direct_impl(to_string(tier), endpoint, incoming_body, stream, route_reason, requested_tier, res,
+                               extra_headers);
   }
 
   AutoScaleForwardResult out;
@@ -1231,7 +1241,8 @@ AutoScaleForwardResult forward_chat_completion_to_tier(AutoScaleTier tier,
     ft_url = parse_upstream_url(opts->fast_talker.base_url);
   } catch (const std::exception&) {
     // Bad fast-talker URL should never block the escalated tier.
-    return forward_direct_impl(to_string(tier), endpoint, incoming_body, stream, route_reason, requested_tier, res);
+    return forward_direct_impl(to_string(tier), endpoint, incoming_body, stream, route_reason, requested_tier, res,
+                               extra_headers);
   }
 
   const Json up_body = prepare_forwarded_body(incoming_body, endpoint, stream);
@@ -1240,6 +1251,11 @@ AutoScaleForwardResult forward_chat_completion_to_tier(AutoScaleTier tier,
   httplib::Headers up_hdrs;
   up_hdrs.emplace("Accept", stream ? "text/event-stream" : "application/json");
   up_hdrs.emplace("X-Ingine-Auto-Scale-Hop", "1");
+  if (extra_headers != nullptr) {
+    for (const auto& [hk, hv] : *extra_headers) {
+      up_hdrs.emplace(hk, hv);
+    }
+  }
   if (!endpoint.api_key.empty()) {
     up_hdrs.emplace("Authorization", "Bearer " + endpoint.api_key);
   }
@@ -1252,6 +1268,11 @@ AutoScaleForwardResult forward_chat_completion_to_tier(AutoScaleTier tier,
   httplib::Headers ft_hdrs;
   ft_hdrs.emplace("Accept", stream ? "text/event-stream" : "application/json");
   ft_hdrs.emplace("X-Ingine-Auto-Scale-Hop", "1");
+  if (extra_headers != nullptr) {
+    for (const auto& [hk, hv] : *extra_headers) {
+      ft_hdrs.emplace(hk, hv);
+    }
+  }
   if (!ft_ep.api_key.empty()) {
     ft_hdrs.emplace("Authorization", "Bearer " + ft_ep.api_key);
   }

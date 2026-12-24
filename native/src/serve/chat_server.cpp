@@ -3512,6 +3512,17 @@ void ChatServer::handle_post(const httplib::Request& req, httplib::Response& res
         const bool want_stream =
             body_for_parse->contains("stream") && (*body_for_parse)["stream"].is_boolean() &&
             (*body_for_parse)["stream"].get<bool>();
+        // Propagate explicit LFG opt-out (INT-001 R3 MIN #11) and LFG hop chain (R3 MIN #1) across auto-scale tiers.
+        httplib::Headers extra_fwd_hdrs;
+        if (explicit_lfg_toggle_off) {
+          extra_fwd_hdrs.emplace("X-Ingine-Lfg-Bestfit", "off");
+        }
+        if (req.has_header("X-Ingine-Lfg-Bestfit-Hop")) {
+          const std::string raw_hop = req.get_header_value("X-Ingine-Lfg-Bestfit-Hop");
+          if (!raw_hop.empty()) extra_fwd_hdrs.emplace("X-Ingine-Lfg-Bestfit-Hop", raw_hop);
+        }
+        const httplib::Headers* extra_fwd_ptr = extra_fwd_hdrs.empty() ? nullptr : &extra_fwd_hdrs;
+
         std::string failures;
         for (AutoScaleTier candidate : chain) {
           if (candidate == auto_scale_.local_tier) break;
@@ -3522,7 +3533,7 @@ void ChatServer::handle_post(const httplib::Request& req, httplib::Response& res
           else if (candidate != plan.requested_tier) eff_reason += std::string(";routed_available_") + to_string(candidate);
           const AutoScaleForwardResult fwd = forward_chat_completion_to_tier(
               candidate, *ep, *body_for_parse, want_stream, eff_reason, plan.requested_tier, &bridge_ctx, &auto_scale_,
-              res);
+              res, extra_fwd_ptr);
           if (fwd.ok) {
             if (explicit_lfg_toggle_off) {
               {
@@ -3546,7 +3557,7 @@ void ChatServer::handle_post(const httplib::Request& req, httplib::Response& res
             plan.target_tier == auto_scale_.local_tier && auto_scale_fast_talker_eligible(*body_for_parse)) {
           const AutoScaleForwardResult ft = forward_chat_completion_to_fast_talker(
               auto_scale_.fast_talker, *body_for_parse, want_stream, plan.reason + ";phone_fast_talker_0.8b",
-              plan.requested_tier, res);
+              plan.requested_tier, res, extra_fwd_ptr);
           if (ft.ok) {
             if (explicit_lfg_toggle_off) {
               {
@@ -4136,9 +4147,13 @@ void ChatServer::complete_lfg_bestfit(const httplib::Request& req, httplib::Resp
         p = (comma < raw_hop.size()) ? (comma + 1u) : raw_hop.size();
       }
     }
-    const std::size_t keep_start = (valid_hops.size() > 3u) ? (valid_hops.size() - 3u) : 0u;
-    for (std::size_t hi = keep_start; hi < valid_hops.size(); ++hi) {
-      outbound_hop_hdr.append(valid_hops[hi]).push_back(',');
+    // INT-001 R3 MIN #1: halt escalation fail-closed when the hop chain reaches kLfgMaxHopChain (4)
+    // instead of trimming earlier tokens (which allowed 5+-server cycles A->B->C->D->E->A to loop forever).
+    if (!is_lfg_hop && valid_hops.size() >= kLfgMaxHopChain) {
+      is_lfg_hop = true;
+    }
+    for (const std::string& ht : valid_hops) {
+      outbound_hop_hdr.append(ht).push_back(',');
     }
     outbound_hop_hdr.append(lfg_hop_token_);
   }
@@ -4201,14 +4216,49 @@ void ChatServer::complete_lfg_bestfit(const httplib::Request& req, httplib::Resp
       escalation_note = "fail_closed_kept_incumbent:" + esc.error;
     } else {
       const bool esc_has_tools = esc.tool_calls.is_array() && !esc.tool_calls.empty();
+      // INT-001 R3 MIN #2: verify that any tool_calls returned by an escalation upstream were actually
+      // declared in the caller's request.tools (never let unsolicited tool calls bypass response_format!).
+      bool esc_tools_authorized = false;
+      if (esc_has_tools && forward_body.contains("tools") && forward_body["tools"].is_array() &&
+          !forward_body["tools"].empty()) {
+        std::vector<std::string> allowed_tool_names;
+        for (const Json& tdef : forward_body["tools"]) {
+          if (!tdef.is_object()) continue;
+          if (const auto fit = tdef.find("function"); fit != tdef.end() && fit->is_object()) {
+            if (const auto nit = fit->find("name"); nit != fit->end() && nit->is_string()) {
+              allowed_tool_names.push_back(nit->get<std::string>());
+            }
+          } else if (const auto nit = tdef.find("name"); nit != tdef.end() && nit->is_string()) {
+            allowed_tool_names.push_back(nit->get<std::string>());
+          }
+        }
+        esc_tools_authorized = !allowed_tool_names.empty();
+        for (const Json& tc : esc.tool_calls) {
+          if (!tc.is_object() || !tc.contains("function") || !tc["function"].is_object() ||
+              !tc["function"].contains("name") || !tc["function"]["name"].is_string()) {
+            esc_tools_authorized = false;
+            break;
+          }
+          const std::string& nm = tc["function"]["name"].get_ref<const std::string&>();
+          if (std::find(allowed_tool_names.begin(), allowed_tool_names.end(), nm) == allowed_tool_names.end()) {
+            esc_tools_authorized = false;
+            break;
+          }
+        }
+      }
+      const bool esc_unsolicited_tools = esc_has_tools && !esc_tools_authorized;
       const bool esc_schema_invalid =
-          (request.json_format_spec.mode != text::JsonFormatMode::None) &&
-          (!esc_has_tools || !esc.content.empty()) &&
-          !validate_lfg_json_format(esc.content, request.json_format_spec);
-      LfgVerifyOutcome esc_ver = esc_schema_invalid
-                                     ? LfgVerifyOutcome{false, "fail_response_format_schema"}
-                                     : evaluate_lfg_verifier(eff_verifier, eff_expected, esc.content, esc_has_tools,
-                                                             request.recalled_ledger_vars);
+          esc_unsolicited_tools ||
+          ((request.json_format_spec.mode != text::JsonFormatMode::None) &&
+           (!esc_tools_authorized || !esc.content.empty()) &&
+           !validate_lfg_json_format(esc.content, request.json_format_spec));
+      LfgVerifyOutcome esc_ver =
+          esc_unsolicited_tools
+              ? LfgVerifyOutcome{false, "fail_unsolicited_tool_calls"}
+              : (esc_schema_invalid
+                     ? LfgVerifyOutcome{false, "fail_response_format_schema"}
+                     : evaluate_lfg_verifier(eff_verifier, eff_expected, esc.content, esc_has_tools,
+                                             request.recalled_ledger_vars));
       const LfgSnarkOutcome esc_snark =
           eff_snark_kill
               ? evaluate_lfg_snark_kill(esc.content, esc_has_tools, esc.finish_reason, /*stopped_by_loop=*/false,
@@ -4305,6 +4355,7 @@ void ChatServer::complete_lfg_bestfit(const httplib::Request& req, httplib::Resp
     lfg_bestfit_stats_.snark_kills_total += selector.snark_kills();
     lfg_bestfit_stats_.w_to_r_commits_total += selector.w_to_r_commits();
     lfg_bestfit_stats_.r_to_w_prevented_total += selector.r_to_w_prevented();
+    lfg_bestfit_stats_.r_to_w_regressions_total += selector.r_to_w_regressions();
     lfg_bestfit_stats_.critic_calls_total += static_cast<std::uint64_t>(critic_calls_run);
     lfg_bestfit_stats_.critic_errors_total += static_cast<std::uint64_t>(critic_errors_run);
     if (critic_flagged) ++lfg_bestfit_stats_.critic_flags_total;
@@ -4385,11 +4436,12 @@ void ChatServer::complete_lfg_bestfit(const httplib::Request& req, httplib::Resp
     }
   }
 
+  const bool separate_rmsnorm_isolated = lfg_bestfit_.require_separate_rmsnorm_slot && overlay_slot_isolated;
   if (!kv_adm.warning.empty()) resp["kv_warning"] = kv_adm.warning;
   Json trace_json = lfg_bestfit_trace_json(
       selector, eff_verifier, eff_poke, eff_snark_kill, critic_called, critic_flagged, critic_res, eff_critic_threshold,
       escalation_attempted, escalation_committed, escalation_note, ledger_loaded, ledger_chain_ok,
-      request.recall_outcome.hits, overlay_slot_isolated);
+      request.recall_outcome.hits, overlay_slot_isolated, separate_rmsnorm_isolated);
   trace_json["total_local_prompt_tokens"] = total_prompt_tokens_all;
   trace_json["total_local_completion_tokens"] = total_completion_tokens_all;
   resp["lfg_bestfit_trace"] = std::move(trace_json);
@@ -4434,7 +4486,7 @@ void ChatServer::complete_lfg_bestfit(const httplib::Request& req, httplib::Resp
   res.set_header("X-Ingine-Lfg-Bestfit-Selected", std::to_string(selector.selected_attempt()));
   res.set_header("X-Ingine-Lfg-Bestfit-Source", selector.best().source);
   res.set_header("X-Ingine-Lfg-Bestfit-Verified", selector.best().verifier_passed ? "true" : "false");
-  res.set_header("X-Ingine-Lfg-Bestfit-R-To-W", "0");
+  res.set_header("X-Ingine-Lfg-Bestfit-R-To-W", std::to_string(selector.r_to_w_regressions()));
   set_recall_headers(res, request.recall_outcome);
   set_policy_headers(res, request, best_local ? best_local->loop_events_total : 0);
   send_json(res, 200, resp);

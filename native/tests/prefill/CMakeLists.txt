@@ -37,7 +37,7 @@ if(TARGET ingine_model AND EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/profile_prefill_mo
 endif()
 
 # Long-prompt raw logits (tensor equality) + greedy raw token IDs (token equality) + Split-K dispatch evaluator (#1034).
-if(TARGET ingine_model AND TARGET ingine_text AND EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/eval_prefill_parity_1034.cpp)
+if(INGINE_BUILD_LEGACY_EVALS AND TARGET ingine_model AND TARGET ingine_text AND EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/eval_prefill_parity_1034.cpp)
   add_executable(eval_prefill_parity_1034 eval_prefill_parity_1034.cpp)
   target_link_libraries(eval_prefill_parity_1034 PRIVATE ingine_model ingine_text)
 endif()

@@ -172,7 +172,8 @@ AutoScaleForwardResult forward_chat_completion_to_fast_talker(const AutoScaleEnd
                                                               bool stream,
                                                               std::string_view route_reason,
                                                               std::optional<AutoScaleTier> requested_tier,
-                                                              httplib::Response& res);
+                                                              httplib::Response& res,
+                                                              const httplib::Headers* extra_headers = nullptr);
 
 // Forwards an OpenAI /v1/chat/completions request (streaming SSE or non-streaming JSON) to a configured remote tier.
 // On success (ok == true), populates `res` (including `x-ingine-tier`, `x-ingine-route-reason`, and optional
@@ -183,7 +184,8 @@ AutoScaleForwardResult forward_chat_completion_to_tier(AutoScaleTier tier,
                                                        bool stream,
                                                        std::string_view route_reason,
                                                        std::optional<AutoScaleTier> requested_tier,
-                                                       httplib::Response& res);
+                                                       httplib::Response& res,
+                                                       const httplib::Headers* extra_headers = nullptr);
 
 // Same as above, plus an optional parallel 0.8B Fast Talker bridge sentence (Lace 4th-wall or seamless) streamed
 // while the escalated remote tier prefills. Streamed requests only; others are forwarded unchanged.
@@ -195,6 +197,7 @@ AutoScaleForwardResult forward_chat_completion_to_tier(AutoScaleTier tier,
                                                        std::optional<AutoScaleTier> requested_tier,
                                                        const AutoScaleBridgeContext* bridge_ctx,
                                                        const AutoScaleOptions* opts,
-                                                       httplib::Response& res);
+                                                       httplib::Response& res,
+                                                       const httplib::Headers* extra_headers = nullptr);
 
 }  // namespace ingine::serve

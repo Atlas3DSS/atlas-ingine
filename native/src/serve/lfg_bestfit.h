@@ -41,7 +41,14 @@ inline constexpr std::array<std::string_view, 7> kLfgExcludedNogoodIds = {
     "NOGOOD-LFG-01", "NOGOOD-LFG-02", "NOGOOD-LFG-03", "NOGOOD-LFG-04",
     "NOGOOD-LFG-05", "NOGOOD-LFG-06", "NOGOOD-LFG-07",
 };
+inline constexpr std::array<std::string_view, 14> kLfgV2PoppedNogoodIds = {
+    "NG-POP-01", "NG-POP-02", "NG-POP-03", "NG-POP-04", "NG-POP-05",
+    "NG-POP-06", "NG-POP-07", "NG-POP-08", "NG-POP-09", "NG-POP-10",
+    "NOGOOD-W10-POKERMASK", "NOGOOD-W10-VOL-LR", "NOGOOD-W10-OP-ROLL-AUX000",
+    "NOGOOD-A3-DUOATTENTION",
+};
 
+inline constexpr std::size_t kLfgMaxHopChain = 4u;
 inline constexpr int kLfgDefaultMaxRetries = 2;
 inline constexpr int kLfgMaxRetriesCeiling = 4;
 inline constexpr double kLfgDefaultCriticThreshold = 0.50;
@@ -224,7 +231,7 @@ class MonotonicCandidateSelector {
   [[nodiscard]] const std::vector<LfgAttemptTraceEntry>& trace() const noexcept { return trace_; }
   [[nodiscard]] std::uint64_t w_to_r_commits() const noexcept { return w_to_r_commits_; }
   [[nodiscard]] std::uint64_t r_to_w_prevented() const noexcept { return r_to_w_prevented_; }
-  [[nodiscard]] std::uint64_t r_to_w_regressions() const noexcept { return 0u; }
+  [[nodiscard]] std::uint64_t r_to_w_regressions() const noexcept { return r_to_w_regressions_; }
   [[nodiscard]] std::uint64_t snark_kills() const noexcept { return snark_kills_; }
 
  private:
@@ -232,6 +239,7 @@ class MonotonicCandidateSelector {
   std::vector<LfgAttemptTraceEntry> trace_;
   std::uint64_t w_to_r_commits_ = 0;
   std::uint64_t r_to_w_prevented_ = 0;
+  std::uint64_t r_to_w_regressions_ = 0;
   std::uint64_t snark_kills_ = 0;
 };
 
@@ -309,6 +317,6 @@ Json lfg_bestfit_trace_json(const MonotonicCandidateSelector& selector, LfgVerif
                             double critic_threshold, bool escalation_attempted, bool escalation_committed,
                             const std::string& escalation_note, bool verified_ledger_loaded,
                             bool verified_ledger_chain_verified, int verified_ledger_hits,
-                            bool overlay_slot_isolated);
+                            bool overlay_slot_isolated, bool separate_rmsnorm_slot_isolation);
 
 }  // namespace ingine::serve

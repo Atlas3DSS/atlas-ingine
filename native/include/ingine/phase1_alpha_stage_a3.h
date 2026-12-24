@@ -19,6 +19,7 @@
 #include <string>
 #include <vector>
 
+#include "ingine/atlas_lfg_brine_seam.h"
 #include "ingine/phase1_alpha_stage_a1_a2.h"
 
 namespace ingine::phase1 {
@@ -77,6 +78,27 @@ struct ZeroSumMiddleCollarConfig {
   float skip_maxp_thresh = 0.70f;  // G9 Blackwell 52.5M knee (0.9856x FLOPs); V100 knee = 0.85f (0.9954x)
   float imply_ent_thresh = 5.60f;  // G9 Blackwell 52.5M knee; V100 knee = 6.00f
   bool enable_blend_init = true;
+
+  // Stage-2 Bucket-B dynamic (t,l,p,q) knee builder replacing hardcoded SM70/SM120 & 8L layer bounds.
+  static ZeroSumMiddleCollarConfig from_dynamic_knee(const AtlasDynamicKneeKey& key,
+                                                     int num_layers,
+                                                     const AtlasDynamicKneeTable* overrides = nullptr,
+                                                     bool enable = false) noexcept {
+    const AtlasDynamicKneeEntry e = atlas_dynamic_knee_lookup(&key, overrides);
+    ZeroSumMiddleCollarConfig cfg;
+    cfg.enabled = enable;
+    cfg.skip_maxp_thresh = e.skip_maxp_thresh;
+    cfg.imply_ent_thresh = e.imply_ent_thresh;
+    if (num_layers >= 4) {
+      // Normalized [25%..69%] middle band maps exact [2..5] on 8L and scales cleanly to 24L/32L/42L.
+      cfg.skip_layer_min = (num_layers * 64) / 256;
+      cfg.skip_layer_max = (num_layers * 176) / 256;
+      if (cfg.skip_layer_min < 1) cfg.skip_layer_min = 1;
+      if (cfg.skip_layer_max >= num_layers - 1) cfg.skip_layer_max = num_layers - 2;
+      if (cfg.skip_layer_max < cfg.skip_layer_min) cfg.skip_layer_max = cfg.skip_layer_min;
+    }
+    return cfg;
+  }
 };
 
 // Layer-aware Collar ISA selector enforcing middle-layer [skip_layer_min..skip_layer_max] lock

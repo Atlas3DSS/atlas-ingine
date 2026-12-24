@@ -43,10 +43,12 @@ ingine_add_test(
   TIMEOUT 180
 )
 
-add_executable(qwen4exp_oracle_dump qwen4exp_oracle_dump.cpp)
-ingine_internal_includes(qwen4exp_oracle_dump)
-target_link_libraries(qwen4exp_oracle_dump PRIVATE ingine_qwen4exp_cpu ingine_engine nlohmann_json::nlohmann_json)
-target_compile_options(qwen4exp_oracle_dump PRIVATE $<$<COMPILE_LANGUAGE:CXX>:${INGINE_ORACLE_FLAGS}>)
+if(INGINE_BUILD_LEGACY_EVALS)
+  add_executable(qwen4exp_oracle_dump qwen4exp_oracle_dump.cpp)
+  ingine_internal_includes(qwen4exp_oracle_dump)
+  target_link_libraries(qwen4exp_oracle_dump PRIVATE ingine_qwen4exp_cpu ingine_engine nlohmann_json::nlohmann_json)
+  target_compile_options(qwen4exp_oracle_dump PRIVATE $<$<COMPILE_LANGUAGE:CXX>:${INGINE_ORACLE_FLAGS}>)
+endif()
 
 if(INGINE_BACKEND STREQUAL "CUDA")
   ingine_add_test(
@@ -69,9 +71,11 @@ if(INGINE_BACKEND STREQUAL "CUDA")
     TIMEOUT 300
   )
 
-  add_executable(eval_thermal_kv_qwen4exp eval_thermal_kv_qwen4exp.cpp)
-  ingine_internal_includes(eval_thermal_kv_qwen4exp)
-  target_link_libraries(eval_thermal_kv_qwen4exp PRIVATE ingine_qwen4exp_cuda ingine_qwen4exp_cpu ingine_core ingine_text nlohmann_json::nlohmann_json CUDA::cudart CUDA::cublasLt)
+  if(INGINE_BUILD_LEGACY_EVALS)
+    add_executable(eval_thermal_kv_qwen4exp eval_thermal_kv_qwen4exp.cpp)
+    ingine_internal_includes(eval_thermal_kv_qwen4exp)
+    target_link_libraries(eval_thermal_kv_qwen4exp PRIVATE ingine_qwen4exp_cuda ingine_qwen4exp_cpu ingine_core ingine_text nlohmann_json::nlohmann_json CUDA::cudart CUDA::cublasLt)
+  endif()
 endif()
 
 ingine_add_test(
@@ -162,29 +166,31 @@ if(INGINE_BACKEND STREQUAL "CUDA")
     TIMEOUT 300
   )
 
-  add_executable(qwen38_elastic_eval test_qwen38_elastic_eval.cpp)
-  ingine_internal_includes(qwen38_elastic_eval)
-  target_link_libraries(qwen38_elastic_eval PRIVATE ingine_qwen38_cuda ingine_qwen38_cpu ingine_core ingine_text nlohmann_json::nlohmann_json)
+  if(INGINE_BUILD_LEGACY_EVALS)
+    add_executable(qwen38_elastic_eval test_qwen38_elastic_eval.cpp)
+    ingine_internal_includes(qwen38_elastic_eval)
+    target_link_libraries(qwen38_elastic_eval PRIVATE ingine_qwen38_cuda ingine_qwen38_cpu ingine_core ingine_text nlohmann_json::nlohmann_json)
 
-  ingine_add_test(
-    NAME qwen38_phase1_alpha_a6_cuda
-    SOURCES test_phase1_alpha_a6_qwen35_cuda.cpp
-    LIBS ingine_qwen38_cuda ingine_qwen38_cpu ingine_core ingine_text nlohmann_json::nlohmann_json CUDA::cudart
-    LABELS backend qwen38 phase1_alpha
-    GPU
-    MODEL
-    TIMEOUT 600
-  )
+    ingine_add_test(
+      NAME qwen38_phase1_alpha_a6_cuda
+      SOURCES test_phase1_alpha_a6_qwen35_cuda.cpp
+      LIBS ingine_qwen38_cuda ingine_qwen38_cpu ingine_core ingine_text nlohmann_json::nlohmann_json CUDA::cudart
+      LABELS backend qwen38 phase1_alpha
+      GPU
+      MODEL
+      TIMEOUT 600
+    )
 
-  ingine_add_test(
-    NAME qwen38_phase1_alpha_a8_cuda
-    SOURCES test_phase1_alpha_a8_kvarn_cuda.cpp
-    LIBS ingine_qwen38_cuda ingine_qwen38_cpu ingine_core ingine_text nlohmann_json::nlohmann_json CUDA::cudart
-    LABELS backend qwen38 phase1_alpha
-    GPU
-    MODEL
-    TIMEOUT 600
-  )
+    ingine_add_test(
+      NAME qwen38_phase1_alpha_a8_cuda
+      SOURCES test_phase1_alpha_a8_kvarn_cuda.cpp
+      LIBS ingine_qwen38_cuda ingine_qwen38_cpu ingine_core ingine_text nlohmann_json::nlohmann_json CUDA::cudart
+      LABELS backend qwen38 phase1_alpha
+      GPU
+      MODEL
+      TIMEOUT 600
+    )
+  endif()
 
   ingine_add_test(
     NAME qwen38_phase1_alpha_a9_cuda

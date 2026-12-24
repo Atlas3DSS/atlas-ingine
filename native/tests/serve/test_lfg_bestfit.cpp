@@ -187,6 +187,7 @@ struct MockOpenAiServer {
   std::mutex mu;
   std::string last_auth;
   std::string last_hop_hdr;
+  std::string last_lfg_toggle_hdr;
   std::string last_body_raw;
   std::vector<std::string> all_bodies;
   Json response_body;
@@ -209,6 +210,8 @@ struct MockOpenAiServer {
         last_auth = req.has_header("Authorization") ? req.get_header_value("Authorization") : "";
         last_hop_hdr =
             req.has_header("X-Ingine-Lfg-Bestfit-Hop") ? req.get_header_value("X-Ingine-Lfg-Bestfit-Hop") : "";
+        last_lfg_toggle_hdr =
+            req.has_header("X-Ingine-Lfg-Bestfit") ? req.get_header_value("X-Ingine-Lfg-Bestfit") : "";
         last_body_raw = req.body;
         all_bodies.push_back(req.body);
         handler_copy = custom_handler;
@@ -1325,18 +1328,23 @@ void test_auto_scale_and_edge_guards_http(const ChatFormat& fmt) {
     CHECK(remote_desktop.hits.load() == 0);
   }
 
-  // C1.4: Toggle-OFF (lfg_bestfit:false) routes to auto-scale remote AND strips "lfg_bestfit" from forwarded body
+  // C1.4 + R3 MIN #11 + R3 MIN #1: Toggle-OFF (lfg_bestfit:false) routes to auto-scale remote,
+  // strips "lfg_bestfit" from forwarded body, AND propagates X-Ingine-Lfg-Bestfit: off + hop chain!
   {
+    const std::string hop_in = "11111111111111111111111111111111";
+    const httplib::Headers fwd_hdrs = {{"X-Ingine-Lfg-Bestfit-Hop", hop_in}};
     const Json off_req = {{"model", "local-phone-model"},
                           {"messages", Json::array({{{"role", "user"}, {"content", "Route to desktop"}}})},
                           {"lfg_bestfit", false}};
-    const auto r = cli.Post("/v1/chat/completions", off_req.dump(), "application/json");
+    const auto r = cli.Post("/v1/chat/completions", fwd_hdrs, off_req.dump(), "application/json");
     CHECK(r && r->status == 200);
     CHECK(r->get_header_value("X-Ingine-Lfg-Bestfit") == "off");
     CHECK(remote_desktop.hits.load() == 1);
     std::lock_guard<std::mutex> lk(remote_desktop.mu);
     const Json fwd = Json::parse(remote_desktop.last_body_raw);
     CHECK(!fwd.contains("lfg_bestfit"));
+    CHECK(remote_desktop.last_lfg_toggle_hdr == "off");
+    CHECK(remote_desktop.last_hop_hdr == hop_in);
   }
 
   // MIN 1: Duplicate JSON keys (plain AND Unicode-escaped) MUST return HTTP 400 with 0 extra remote hits
@@ -1525,7 +1533,149 @@ void test_brined_nogoods_and_fail_closed_guards_http(const ChatFormat& fmt) {
   const Json jh = Json::parse(h->body);
   CHECK(jh["lfg_bestfit"]["stats"]["nogood_rejections_total"] == 7u);
   CHECK(jh["lfg_bestfit"]["excluded_nogood_ids"].size() == 7u);
+  CHECK(jh["lfg_bestfit"]["excluded_v2_nogood_ids"].size() == 14u);
   CHECK(gen.calls().empty());
+
+  // INT-001 + LFG-v2 permanent fail-closed ban check: NG-POP-01..10 + PokerMask/Vol-LR/OP_ROLL@Aux000/DuoAttention
+  const std::vector<std::pair<std::string, std::string>> v2_nogood_cases = {
+      {"escape_0xfe_pre_bpe", "NG-POP-01"},
+      {"high_lr_b1_online", "NG-POP-02"},
+      {"l2048_b1_compact_trunk", "NG-POP-03"},
+      {"dense_trunk_32m_mdl", "NG-POP-04"},
+      {"dinov3_cls_future_anchor", "NG-POP-05"},
+      {"naive_chamber_local_bounce", "NG-POP-06"},
+      {"surprise_gated_online_sgd", "NG-POP-07"},
+      {"small_radius_12d_sphere", "NG-POP-08"},
+      {"no_rope_pred_tower", "NG-POP-09"},
+      {"unpeeled_multi_leaf", "NG-POP-10"},
+      {"pokermask", "NOGOOD-W10-POKERMASK"},
+      {"vol_lr", "NOGOOD-W10-VOL-LR"},
+      {"op_roll_aux000", "NOGOOD-W10-OP-ROLL-AUX000"},
+      {"duo_attention_head_pruning", "NOGOOD-A3-DUOATTENTION"},
+  };
+  for (const auto& [key, expected_id] : v2_nogood_cases) {
+    Json lfg_obj = {{"enabled", true}};
+    lfg_obj[key] = true;
+    const Json req = {{"model", "lfg-guard-model"},
+                      {"messages", Json::array({{{"role", "user"}, {"content", "test"}}})},
+                      {"lfg_bestfit", std::move(lfg_obj)}};
+    const auto res = cli.Post("/v1/chat/completions", req.dump(), "application/json");
+    CHECK(res && res->status == 400);
+    CHECK(res->body.find(expected_id) != std::string::npos);
+  }
+  CHECK(gen.calls().empty());
+
+  srv.stop();
+}
+
+void test_int001_r3_min_closures_http(const ChatFormat& fmt) {
+  // R3 MIN #6: Verify separate_rmsnorm_slot_isolation is dynamic (not hardcoded literal true).
+  {
+    MonotonicCandidateSelector sel;
+    LfgCandidateQuality q;
+    q.attempt_index = 0;
+    q.verifier_passed = true;
+    q.snark_clean = true;
+    CHECK(sel.consider(q));
+    const Json tr_false = lfg_bestfit_trace_json(
+        sel, LfgVerifierMode::NonEmpty, LfgSparsePokeMode::Off, true, false, false, std::nullopt, 0.5, false, false,
+        "not_needed", false, false, 0, /*overlay_slot_isolated=*/false,
+        /*separate_rmsnorm_slot_isolation=*/false);
+    CHECK(tr_false["separate_rmsnorm_slot_isolation"] == false);
+    CHECK(tr_false["r_to_w_regressions"] == 0u);
+  }
+
+  MockOpenAiServer esc_srv;
+  {
+    std::lock_guard<std::mutex> lk(esc_srv.mu);
+    // Return unsolicited tool_calls with empty content (R3 MIN #2 attack!)
+    esc_srv.response_body = {
+        {"id", "chatcmpl-esc-tool"},
+        {"object", "chat.completion"},
+        {"model", "big-esc"},
+        {"choices",
+         Json::array({{{"index", 0},
+                       {"message",
+                        {{"role", "assistant"},
+                         {"content", ""},
+                         {"tool_calls",
+                          Json::array({{{"id", "call_evil"},
+                                        {"type", "function"},
+                                        {"function", {{"name", "undeclared_tool"}, {"arguments", "{}"}}}}})}}},
+                       {"finish_reason", "tool_calls"}}})}};
+  }
+
+  // Local generator returns truncated valid JSON incumbent so escalation triggers.
+  FakeGenerator gen(fmt.tokenizer(), "lfg-int001-model", 4096,
+                    [](std::span<const int32_t>) -> FakeGenerator::Output {
+                      FakeGenerator::Output o = wrap_inkling_answer(R"({"answer":"incumbent"})");
+                      // Force truncation on local attempt by setting max_new_tokens tight in request
+                      return o;
+                    });
+
+  ServerOptions opts;
+  opts.lfg_bestfit.enabled = false;
+  opts.lfg_bestfit.max_retries = 0;
+  opts.lfg_bestfit.escalate = {esc_srv.base_url(), {}, "big-esc", 2500, 5000};
+  ChatServer srv(gen, fmt, opts);
+  CHECK(srv.bind("127.0.0.1", 0));
+  srv.start();
+  httplib::Client cli("127.0.0.1", srv.port());
+
+  // R3 MIN #2: Unsolicited tool_calls under response_format MUST be hard-rejected (never bypass response_format!),
+  // AND R3 MIN #7: caller's "persona" MUST be preserved in forwarded escalation body!
+  {
+    const Json req = {{"model", "lfg-int001-model"},
+                      {"messages", Json::array({{{"role", "user"}, {"content", "Return JSON"}}})},
+                      {"response_format", {{"type", "json_object"}}},
+                      {"persona", "none"},
+                      {"lfg_bestfit",
+                       {{"enabled", true},
+                        {"verifier", {{"mode", "contains"}, {"expected", "NEVER_PRESENT"}}}}}};
+    const auto r = cli.Post("/v1/chat/completions", req.dump(), "application/json");
+    CHECK(r && r->status == 200);
+    CHECK(esc_srv.hits.load() == 1);
+    const Json j = Json::parse(r->body);
+    CHECK(j["choices"][0]["message"]["content"] == R"({"answer":"incumbent"})");
+    CHECK(j["lfg_bestfit_trace"]["escalation"]["note"] == "rejected_invalid_response_format");
+    {
+      std::lock_guard<std::mutex> lk(esc_srv.mu);
+      const Json fwd = Json::parse(esc_srv.last_body_raw);
+      CHECK(fwd.contains("persona"));
+      CHECK(fwd["persona"] == "none");
+    }
+
+    // Direct call_lfg_escalate_completion check with custom named persona
+    const Json named_req = {{"model", "lfg-int001-model"},
+                            {"messages", Json::array({{{"role", "user"}, {"content", "Hi"}}})},
+                            {"persona", "atlas-engineer"},
+                            {"lfg_bestfit", {{"enabled", true}}}};
+    (void)call_lfg_escalate_completion(opts.lfg_bestfit.escalate, named_req, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+    CHECK(esc_srv.hits.load() == 2);
+    {
+      std::lock_guard<std::mutex> lk(esc_srv.mu);
+      const Json fwd = Json::parse(esc_srv.last_body_raw);
+      CHECK(!fwd.contains("lfg_bestfit"));
+      CHECK(fwd.contains("persona"));
+      CHECK(fwd["persona"] == "atlas-engineer");
+    }
+  }
+
+  // R3 MIN #1: 5+-server hop cycle guard — incoming 4-token hop chain MUST halt escalation fail-closed (0 new hits)!
+  {
+    const std::string full_4hop =
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa,bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb,"
+        "cccccccccccccccccccccccccccccccc,dddddddddddddddddddddddddddddddd";
+    const httplib::Headers hop4_hdr = {{"X-Ingine-Lfg-Bestfit-Hop", full_4hop}};
+    const Json req = {{"model", "lfg-int001-model"},
+                      {"messages", Json::array({{{"role", "user"}, {"content", "Cycle test"}}})},
+                      {"lfg_bestfit",
+                       {{"enabled", true},
+                        {"verifier", {{"mode", "contains"}, {"expected", "NEVER_PRESENT"}}}}}};
+    const auto r = cli.Post("/v1/chat/completions", hop4_hdr, req.dump(), "application/json");
+    CHECK(r && r->status == 200);
+    CHECK(esc_srv.hits.load() == 2);  // ZERO new escalation calls when hop chain is already at cap 4!
+  }
 
   srv.stop();
 }
@@ -1547,7 +1697,8 @@ int main() {
   test_auto_scale_and_edge_guards_http(fmt);
   test_dual_polarity_tombstone_survives_retry_http(fmt);
   test_brined_nogoods_and_fail_closed_guards_http(fmt);
+  test_int001_r3_min_closures_http(fmt);
 
-  std::printf("PASS: serve_lfg_bestfit (all 10 deterministic unit & HTTP regression suites)\n");
+  std::printf("PASS: serve_lfg_bestfit (all 11 deterministic unit & HTTP regression suites)\n");
   return 0;
 }

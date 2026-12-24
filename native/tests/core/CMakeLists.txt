@@ -19,10 +19,30 @@ ingine_add_test(NAME core_visual_diphthongs SOURCES test_visual_diphthongs.cpp L
 ingine_add_test(NAME core_robot_glass_gate SOURCES test_robot_glass_gate.cpp LIBS ingine_core)
 ingine_add_test(NAME core_belief_isa SOURCES test_belief_isa.cpp LIBS ingine_core)
 ingine_add_test(NAME core_residual_lattice_gate SOURCES test_residual_lattice_gate.cpp LIBS ingine_core)
-ingine_add_test(NAME core_phase1_alpha_stage_a0 SOURCES test_phase1_alpha_stage_a0.cpp LIBS ingine_core)
-ingine_add_test(NAME core_phase1_alpha_stage_a1_a2 SOURCES test_phase1_alpha_stage_a1_a2.cpp LIBS ingine_core)
-ingine_add_test(NAME core_phase1_alpha_stage_a3 SOURCES test_phase1_alpha_stage_a3.cpp LIBS ingine_core)
-ingine_add_test(NAME core_phase1_alpha_stage_a4 SOURCES test_phase1_alpha_stage_a4.cpp LIBS ingine_core)
+ingine_add_test(NAME core_lfg_brine_seam SOURCES test_lfg_brine_seam.cpp LIBS ingine_core)
+
+# Consolidated Phase 1 Alpha CPU suite (D2: a0 + a1_a2 + a3 + a4 -> 1 target, 0 lost assertions).
+foreach(_p1_stage a0 a1_a2 a3 a4)
+  add_library(ingine_obj_p1_cpu_${_p1_stage} OBJECT test_phase1_alpha_stage_${_p1_stage}.cpp)
+  ingine_internal_includes(ingine_obj_p1_cpu_${_p1_stage})
+  target_include_directories(ingine_obj_p1_cpu_${_p1_stage} PRIVATE ${PROJECT_SOURCE_DIR}/tests)
+  target_link_libraries(ingine_obj_p1_cpu_${_p1_stage} PRIVATE ingine_core)
+  target_compile_definitions(ingine_obj_p1_cpu_${_p1_stage} PRIVATE main=phase1_alpha_stage_${_p1_stage}_main)
+endforeach()
+ingine_add_test(
+  NAME core_phase1_alpha_suite
+  SOURCES test_phase1_alpha_suite.cpp
+          $<TARGET_OBJECTS:ingine_obj_p1_cpu_a0>
+          $<TARGET_OBJECTS:ingine_obj_p1_cpu_a1_a2>
+          $<TARGET_OBJECTS:ingine_obj_p1_cpu_a3>
+          $<TARGET_OBJECTS:ingine_obj_p1_cpu_a4>
+  LIBS ingine_core)
+if(INGINE_BUILD_LEGACY_EVALS)
+  ingine_add_test(NAME core_phase1_alpha_stage_a0 SOURCES test_phase1_alpha_stage_a0.cpp LIBS ingine_core)
+  ingine_add_test(NAME core_phase1_alpha_stage_a1_a2 SOURCES test_phase1_alpha_stage_a1_a2.cpp LIBS ingine_core)
+  ingine_add_test(NAME core_phase1_alpha_stage_a3 SOURCES test_phase1_alpha_stage_a3.cpp LIBS ingine_core)
+  ingine_add_test(NAME core_phase1_alpha_stage_a4 SOURCES test_phase1_alpha_stage_a4.cpp LIBS ingine_core)
+endif()
 ingine_add_test(NAME core_vendor_portability SOURCES test_vendor_portability.cpp LIBS ingine_core ORACLE)
 ingine_add_test(NAME core_tinygrad_hcq_metal_host SOURCES test_tinygrad_hcq_metal_host.cpp LIBS ingine_core)
 add_executable(core_mlx_uploader_host
@@ -82,21 +102,45 @@ if(INGINE_BACKEND STREQUAL "CUDA" OR INGINE_BACKEND STREQUAL "HIP")
                   ingine_kernels_moe ${INGINE_GPU_RUNTIME_TARGET} GPU ORACLE)
   ingine_add_test(NAME core_weight_pack SOURCES test_weight_pack.cpp LIBS ingine_core ${INGINE_GPU_RUNTIME_TARGET} GPU)
   if(INGINE_BACKEND STREQUAL "CUDA")
-    ingine_add_test(NAME core_phase1_alpha_p6v2_cuda SOURCES test_phase1_alpha_p6v2_cuda.cu
-                    LIBS ingine_kernels_prefill ingine_kernels_dense ingine_core ${INGINE_GPU_RUNTIME_TARGET} ${INGINE_GPU_BLAS_TARGETS} CUDA::cublas
+    ingine_add_test(NAME core_slab_nomad_cuda SOURCES test_slab_nomad_cuda.cu
+                    LIBS ingine_kernels_slab_nomad ingine_core ${INGINE_GPU_RUNTIME_TARGET}
                     GPU)
-    ingine_add_test(NAME core_phase1_alpha_a1_a2_cuda SOURCES test_phase1_alpha_a1_a2_cuda.cu
-                    LIBS ingine_kernels_dense ingine_core ${INGINE_GPU_RUNTIME_TARGET}
-                    GPU)
-    ingine_add_test(NAME core_phase1_alpha_a3_cuda SOURCES test_phase1_alpha_a3_cuda.cu
-                    LIBS ingine_kernels_prefill ingine_kernels_dense ingine_core ${INGINE_GPU_RUNTIME_TARGET} ${INGINE_GPU_BLAS_TARGETS} CUDA::cublas
-                    GPU)
-    ingine_add_test(NAME core_phase1_alpha_a4_cuda SOURCES test_phase1_alpha_a4_cuda.cu
-                    LIBS ingine_kernels_prefill ingine_kernels_dense ingine_core ${INGINE_GPU_RUNTIME_TARGET} ${INGINE_GPU_BLAS_TARGETS} CUDA::cublas
-                    GPU)
-    ingine_add_test(NAME core_phase1_alpha_a5_cuda SOURCES test_phase1_alpha_a5_cuda.cu
-                    LIBS ingine_kernels_prefill ingine_kernels_dense ingine_core ${INGINE_GPU_RUNTIME_TARGET} ${INGINE_GPU_BLAS_TARGETS} CUDA::cublas
-                    GPU)
+    # Consolidated Phase 1 Alpha CUDA microkernel suite (D2: p6v2 + a1_a2 + a3 + a4 + a5 -> 1 target, 0 lost assertions).
+    foreach(_p1_cu p6v2 a1_a2 a3 a4 a5)
+      add_library(ingine_obj_p1_cu_${_p1_cu} OBJECT test_phase1_alpha_${_p1_cu}_cuda.cu)
+      ingine_internal_includes(ingine_obj_p1_cu_${_p1_cu})
+      target_include_directories(ingine_obj_p1_cu_${_p1_cu} PRIVATE ${PROJECT_SOURCE_DIR}/tests)
+      target_link_libraries(ingine_obj_p1_cu_${_p1_cu} PRIVATE
+        ingine_kernels_prefill ingine_kernels_dense ingine_core ${INGINE_GPU_RUNTIME_TARGET} ${INGINE_GPU_BLAS_TARGETS} CUDA::cublas)
+      target_compile_definitions(ingine_obj_p1_cu_${_p1_cu} PRIVATE main=phase1_alpha_${_p1_cu}_cuda_main)
+    endforeach()
+    ingine_add_test(
+      NAME core_phase1_alpha_microkernels_cuda
+      SOURCES test_phase1_alpha_microkernels_cuda.cu
+              $<TARGET_OBJECTS:ingine_obj_p1_cu_p6v2>
+              $<TARGET_OBJECTS:ingine_obj_p1_cu_a1_a2>
+              $<TARGET_OBJECTS:ingine_obj_p1_cu_a3>
+              $<TARGET_OBJECTS:ingine_obj_p1_cu_a4>
+              $<TARGET_OBJECTS:ingine_obj_p1_cu_a5>
+      LIBS ingine_kernels_prefill ingine_kernels_dense ingine_core ${INGINE_GPU_RUNTIME_TARGET} ${INGINE_GPU_BLAS_TARGETS} CUDA::cublas
+      GPU)
+    if(INGINE_BUILD_LEGACY_EVALS)
+      ingine_add_test(NAME core_phase1_alpha_p6v2_cuda SOURCES test_phase1_alpha_p6v2_cuda.cu
+                      LIBS ingine_kernels_prefill ingine_kernels_dense ingine_core ${INGINE_GPU_RUNTIME_TARGET} ${INGINE_GPU_BLAS_TARGETS} CUDA::cublas
+                      GPU)
+      ingine_add_test(NAME core_phase1_alpha_a1_a2_cuda SOURCES test_phase1_alpha_a1_a2_cuda.cu
+                      LIBS ingine_kernels_dense ingine_core ${INGINE_GPU_RUNTIME_TARGET}
+                      GPU)
+      ingine_add_test(NAME core_phase1_alpha_a3_cuda SOURCES test_phase1_alpha_a3_cuda.cu
+                      LIBS ingine_kernels_prefill ingine_kernels_dense ingine_core ${INGINE_GPU_RUNTIME_TARGET} ${INGINE_GPU_BLAS_TARGETS} CUDA::cublas
+                      GPU)
+      ingine_add_test(NAME core_phase1_alpha_a4_cuda SOURCES test_phase1_alpha_a4_cuda.cu
+                      LIBS ingine_kernels_prefill ingine_kernels_dense ingine_core ${INGINE_GPU_RUNTIME_TARGET} ${INGINE_GPU_BLAS_TARGETS} CUDA::cublas
+                      GPU)
+      ingine_add_test(NAME core_phase1_alpha_a5_cuda SOURCES test_phase1_alpha_a5_cuda.cu
+                      LIBS ingine_kernels_prefill ingine_kernels_dense ingine_core ${INGINE_GPU_RUNTIME_TARGET} ${INGINE_GPU_BLAS_TARGETS} CUDA::cublas
+                      GPU)
+    endif()
   endif()
 else()
   ingine_add_test(NAME hal_embed_q4_parity SOURCES test_embed_q4_parity.cpp LIBS ingine_ops ingine_core ORACLE)

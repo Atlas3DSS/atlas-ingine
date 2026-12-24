@@ -272,11 +272,12 @@ std::uint64_t derive_retry_seed(std::optional<std::uint64_t> base_seed, std::spa
 
 Json prepare_sanitized_escalate_body(const Json& incoming_body, const LfgEndpoint& escalate_ep) {
   Json out = incoming_body;
+  // Preserve "persona" across escalation (INT-001 R3 MIN #7); strip only server-internal routing/debug keys.
   for (const char* internal_key :
        {"lfg_bestfit", "qsa_widen", "recall_mode", "recall_namespace", "policy", "atlas_policy",
         "ingine_return_first_logits_b64", "auto_scale_tier", "ledger_escalate", "bridge_mode",
         "verified_ledger_context", "thermal_heatmap_context", "lace_steering", "dual_polarity_state", "state_id",
-        "ngram_draft", "persona", "stream_options"}) {
+        "ngram_draft", "stream_options"}) {
     out.erase(internal_key);
   }
   if (!escalate_ep.model_override.empty()) {
@@ -373,6 +374,63 @@ std::optional<LfgBrinedNogoodMatch> match_lfg_brined_nogood_key(std::string_view
     return LfgBrinedNogoodMatch{
         "NOGOOD-LFG-07",
         "unkeyed failure memory and redundant 2x rule promotion are excluded by Brine Pool NOGOOD-LFG-07"};
+  }
+  // LFG-v2 permanent fail-closed popped nogoods (NG-POP-01..10 + W10-24D/25/26B + A3.1 DuoAttention).
+  if (k == "ng_pop_01" || k == "escape_0xfe_pre_bpe" || k == "pre_bpe_0xfe_escape") {
+    return LfgBrinedNogoodMatch{
+        "NG-POP-01", "0xFE escape pre-BPE injection is permanently banned by NG-POP-01"};
+  }
+  if (k == "ng_pop_02" || k == "high_lr_b1_online" || k == "hot_lr_duty_cycle") {
+    return LfgBrinedNogoodMatch{
+        "NG-POP-02", "high-LR (>=1.8e-4) B=1 online adaptation / hot-LR duty cycling is banned by NG-POP-02"};
+  }
+  if (k == "ng_pop_03" || k == "l2048_b1_compact_trunk") {
+    return LfgBrinedNogoodMatch{
+        "NG-POP-03", "L=2048 B=1 online sequence doubling on compact trunks is banned by NG-POP-03"};
+  }
+  if (k == "ng_pop_04" || k == "dense_trunk_32m_mdl") {
+    return LfgBrinedNogoodMatch{
+        "NG-POP-04", ">=32.5M dense trunk under 1x/2x MDL rent is banned by NG-POP-04"};
+  }
+  if (k == "ng_pop_05" || k == "dinov3_cls_future_anchor" || k == "phase_averaged_so2") {
+    return LfgBrinedNogoodMatch{
+        "NG-POP-05", "DINOv3 [CLS] future-locked anchors and phase-averaged SO(2) are banned by NG-POP-05"};
+  }
+  if (k == "ng_pop_06" || k == "naive_chamber_local_bounce" || k == "x0_neg_x0_bounce") {
+    return LfgBrinedNogoodMatch{
+        "NG-POP-06", "naive x[0]=-x[0] chamber-local Nomad bounce is banned by NG-POP-06"};
+  }
+  if (k == "ng_pop_07" || k == "surprise_gated_online_sgd" || k == "bit_sgd_dicke_lr_spike") {
+    return LfgBrinedNogoodMatch{
+        "NG-POP-07", "surprise-gated online SGD chunk selection and bit-SGD Dicke LR spikes are banned by NG-POP-07"};
+  }
+  if (k == "ng_pop_08" || k == "small_radius_12d_sphere" || k == "sphere_r020_nomad") {
+    return LfgBrinedNogoodMatch{
+        "NG-POP-08", "fixed small-radius (r<=0.20) Euclidean spheres in d>=12 are banned by NG-POP-08; use 12D slab cuts"};
+  }
+  if (k == "ng_pop_09" || k == "no_rope_pred_tower" || k == "constant_pause_sps") {
+    return LfgBrinedNogoodMatch{
+        "NG-POP-09", "no-RoPE constant-pause Prediction Tower in Sequential SPS is banned by NG-POP-09"};
+  }
+  if (k == "ng_pop_10" || k == "unpeeled_multi_leaf" || k == "multi_leaf_carry_gt1") {
+    return LfgBrinedNogoodMatch{
+        "NG-POP-10", "unpeeled simultaneous multi-leaf (k>1) 6-gon carry is banned by NG-POP-10; enforce k<=1 peel"};
+  }
+  if (k == "pokermask" || k == "poker_mask" || k == "dead_card_bitmap_header") {
+    return LfgBrinedNogoodMatch{
+        "NOGOOD-W10-POKERMASK", "PokerMask dead-card bitmap header is permanently banned (W10-24D)"};
+  }
+  if (k == "vol_lr" || k == "vollr" || k == "myopic_3bit_lr_picker") {
+    return LfgBrinedNogoodMatch{
+        "NOGOOD-W10-VOL-LR", "Vol-LR myopic 3-bit per-block LR picker is permanently banned (W10-25)"};
+  }
+  if (k == "op_roll_aux000" || k == "op_roll_pass1_aux0" || k == "op_roll_zero_aux") {
+    return LfgBrinedNogoodMatch{
+        "NOGOOD-W10-OP-ROLL-AUX000", "OP_ROLL under Aux000 (pass1_aux==0) is permanently banned (W10-26B)"};
+  }
+  if (k == "duo_attention" || k == "duo_attention_head_pruning" || k == "zero_shot_duo_attention") {
+    return LfgBrinedNogoodMatch{
+        "NOGOOD-A3-DUOATTENTION", "zero-shot DuoAttention head pruning on 3:1 hybrid architectures is banned (A3.1)"};
   }
   return std::nullopt;
 }
@@ -1172,7 +1230,7 @@ LfgCriticResult parse_lfg_critic_response(const Json& resp_json) {
   }
   const Json& c0 = (*cit)[0];
 
-  // Primary path: calibrated probability from 1-token top_logprobs (require >= 1e-3 recognized prob mass).
+  // Primary path: calibrated probability from 1-token top_logprobs (require >= 0.05 recognized prob mass).
   if (const auto lpit = c0.find("logprobs"); lpit != c0.end() && lpit->is_object()) {
     if (const auto cnt_it = lpit->find("content"); cnt_it != lpit->end() && cnt_it->is_array() && !cnt_it->empty() &&
                                                     (*cnt_it)[0].is_object()) {
@@ -1396,6 +1454,8 @@ Json lfg_bestfit_status_json(const LfgBestFitOptions& opts, const LfgBestFitAggr
                              bool overlay_slot_isolated) {
   Json excluded = Json::array();
   for (std::string_view id : kLfgExcludedNogoodIds) excluded.push_back(std::string(id));
+  Json excluded_v2 = Json::array();
+  for (std::string_view id : kLfgV2PoppedNogoodIds) excluded_v2.push_back(std::string(id));
   return Json{
       {"version", std::string(kLfgBestFitVersion)},
       {"lock_schema", std::string(kLfgBestFitLockSchema)},
@@ -1412,11 +1472,12 @@ Json lfg_bestfit_status_json(const LfgBestFitOptions& opts, const LfgBestFitAggr
       {"critic_threshold", opts.critic_threshold},
       {"escalate_configured", opts.escalate.configured()},
       {"allow_remote_urls", opts.allow_remote_urls},
-      {"separate_rmsnorm_slot_isolation", opts.require_separate_rmsnorm_slot},
+      {"separate_rmsnorm_slot_isolation", opts.require_separate_rmsnorm_slot && overlay_slot_isolated},
       {"base_ple_edits_zero", overlay_slot_isolated},
       {"verified_ledger_loaded", verified_ledger_loaded},
       {"verified_ledger_chain_verified", verified_ledger_chain_verified},
       {"excluded_nogood_ids", std::move(excluded)},
+      {"excluded_v2_nogood_ids", std::move(excluded_v2)},
       {"stats",
        {{"requests_total", stats.requests_total},
         {"toggle_off_bypasses_total", stats.toggle_off_bypasses_total},
@@ -1444,7 +1505,7 @@ Json lfg_bestfit_trace_json(const MonotonicCandidateSelector& selector, LfgVerif
                             double critic_threshold, bool escalation_attempted, bool escalation_committed,
                             const std::string& escalation_note, bool verified_ledger_loaded,
                             bool verified_ledger_chain_verified, int verified_ledger_hits,
-                            bool overlay_slot_isolated) {
+                            bool overlay_slot_isolated, bool separate_rmsnorm_slot_isolation) {
   Json attempts = Json::array();
   for (const LfgAttemptTraceEntry& e : selector.trace()) {
     Json row{{"attempt_index", e.attempt_index},
@@ -1465,6 +1526,8 @@ Json lfg_bestfit_trace_json(const MonotonicCandidateSelector& selector, LfgVerif
   }
   Json excluded = Json::array();
   for (std::string_view id : kLfgExcludedNogoodIds) excluded.push_back(std::string(id));
+  Json excluded_v2 = Json::array();
+  for (std::string_view id : kLfgV2PoppedNogoodIds) excluded_v2.push_back(std::string(id));
 
   Json critic_json{{"called", critic_called},
                    {"flagged", critic_flagged},
@@ -1495,7 +1558,7 @@ Json lfg_bestfit_trace_json(const MonotonicCandidateSelector& selector, LfgVerif
       {"r_to_w_prevented", selector.r_to_w_prevented()},
       {"w_to_r_commits", selector.w_to_r_commits()},
       {"snark_kills", selector.snark_kills()},
-      {"separate_rmsnorm_slot_isolation", true},
+      {"separate_rmsnorm_slot_isolation", separate_rmsnorm_slot_isolation},
       {"base_ple_edits_zero", overlay_slot_isolated},
       {"verified_ledger",
        {{"loaded", verified_ledger_loaded},
@@ -1507,6 +1570,7 @@ Json lfg_bestfit_trace_json(const MonotonicCandidateSelector& selector, LfgVerif
         {"committed", escalation_committed},
         {"note", escalation_note}}},
       {"excluded_nogood_ids", std::move(excluded)},
+      {"excluded_v2_nogood_ids", std::move(excluded_v2)},
       {"attempts", std::move(attempts)},
   };
 }

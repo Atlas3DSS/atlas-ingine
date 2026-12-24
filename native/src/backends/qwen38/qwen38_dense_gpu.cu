@@ -9,6 +9,7 @@
 #include "core/device.h"
 #include "core/hal.h"
 #include "engine/log.h"
+#include "ingine/atlas_lfg_brine_seam.h"
 #include "ingine/elastic_kv_policy.h"
 #include "ingine/phase1_alpha_stage_a3.h"
 #include "ingine/weyl_a2_container.h"
@@ -473,6 +474,7 @@ struct Qwen38DenseSession::StateImpl {
   // Compact on-device GDN/QSA verification snapshot for zero-copy KV rollback on n-gram draft verify.
   struct VerifySnap {
     bool valid = false;
+    std::uint32_t state_epoch_id = 0u;  // W11-02B monotonic GDN epoch fence
     std::size_t token_count = 0;
     std::vector<DevBuf<float>> conv_states;
     std::vector<DevBuf<float>> rec_states;
@@ -6510,17 +6512,30 @@ Qwen38DenseBackend::Qwen38DenseBackend(const Qwen38DenseLoadOptions& options)
   int stream_3bpw_eff_max_m = 0;
   if (stream_3bpw_requested) {
     ingine::phase1::validate_phase1_3bpw_ptq_eligibility("qwen3_5", /*has_qat_or_flea_weights=*/false);
-    if (!options.phase1_3bpw.mlp_only && c.hidden_size < 2048) {
-      stream_3bpw_mlp_only = true;
-    }
     cudaDeviceProp sprop{};
     int sm_major = 8;
+    int sm_minor = 6;
     if (cudaGetDeviceProperties(&sprop, options.device_id) == cudaSuccess) {
       sm_major = sprop.major;
+      sm_minor = sprop.minor;
+    }
+    AtlasDynamicKneeKey knee_key{};
+    knee_key.t_context_band = static_cast<uint32_t>(ATLAS_CTX_BAND_SHORT);
+    knee_key.l_layer_norm_q8 = 128u;
+    knee_key.p_hw_arch_id = static_cast<uint16_t>(
+        (sm_major >= 12) ? ATLAS_HW_CUDA_SM120
+                         : ((sm_major == 8 && sm_minor >= 9) ? ATLAS_HW_CUDA_SM89
+                                                             : ((sm_major >= 8) ? ATLAS_HW_CUDA_SM86 : ATLAS_HW_CUDA_SM70)));
+    knee_key.q_quant_regime = static_cast<uint16_t>(ATLAS_QUANT_3BPW_PTQ);
+    knee_key.model_family_id = static_cast<uint16_t>(ATLAS_FAMILY_HYBRID_GDN_3TO1);
+    knee_key.model_hidden_size = static_cast<uint32_t>(c.hidden_size > 0 ? c.hidden_size : 0);
+    const AtlasDynamicKneeEntry knee = atlas_dynamic_knee_lookup(&knee_key, nullptr);
+    if (!options.phase1_3bpw.mlp_only && knee.mlp_only_3bpw != 0u) {
+      stream_3bpw_mlp_only = true;
     }
     stream_3bpw_eff_max_m = (options.phase1_3bpw.fused_gemv_max_m > 0)
                                 ? std::clamp(options.phase1_3bpw.fused_gemv_max_m, 1, 8)
-                                : ((sm_major >= 12) ? 4 : 8);
+                                : std::clamp(static_cast<int>(knee.fused_gemv_max_m), 1, 8);
   }
   struct Stream3BpwTarget {
     DevProj* dst = nullptr;
