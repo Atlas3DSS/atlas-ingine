@@ -62,8 +62,8 @@ ARCHETYPES = [
         "temp": 0.60,
         "effort": 0.08,
         "focus": (
-            "SPECIALTY — 3D Physics & Gameplay Systems Engineer: Guarantee rock-solid 60fps simulation physics, ultra-responsive "
-            "keyboard controls, crisp collision detection & scoring, authentic state transitions, and accurate live window.__GAME_STATE__ telemetry."
+            "SPECIALTY: 3D Physics & Gameplay Systems Engineer: Maintain stable 60fps simulation physics, responsive "
+            "keyboard controls, accurate collision detection & scoring, authentic state transitions, and accurate live window.__GAME_STATE__ telemetry."
         ),
     },
     {
@@ -135,9 +135,9 @@ Strict technical & gameplay requirements:
 1. Pure WebGL2 (`canvas.getContext('webgl2')`, `#version 300 es`) with `gl.enable(gl.DEPTH_TEST)`, strictly column-major 4x4 matrices, warm golden-hour sunset lighting + crisp specular highlights + deep city silhouettes.
 2. Vibrant 3D Open City World:
    - Multi-block paved city road grid with dashed yellow/white lane markings, raised sidewalks, colorful stylized skyscrapers & glowing neon storefronts, skatepark quarter-pipes/ramps & grind rails right in the central plaza, palm trees & streetlamps, moving AI traffic cars cruising the avenues, AND multiple parked drivable 3D sports cars (including one bright glowing cyan/red hero sports coupe parked within 6–8 meters of player spawn so the player can effortlessly hop in!).
-3. Seamless Dual-Mode Skate <-> Car Sandbox (starts immediately playable in `'skate'` mode — `state: 'playing'`):
+3. Dual-Mode Skate <-> Car Sandbox (starts immediately playable in `'skate'` mode, `state: 'playing'`):
    - **Skate Mode (`mode: 'skate'`)**: Articulated 3D skater riding a skateboard! `W/S` or `ArrowUp/ArrowDown` push/carve forward/back, `A/D` or `ArrowLeft/ArrowRight` steer smoothly, `Space` launches a crisp **Ollie jump** with gravity/airtime, and `Q` / `Shift` executes animated **Kickflip / 360 Shuvit** board-spin tricks (incrementing `tricksCount` and awarding `+150`–`+500` combo `score` with floating trick toast & Web Audio pop!).
-   - **Car Mode (`mode: 'car'`)**: Pressing `F` (or `E`) enters the nearest drivable sports car within generous range (e.g. <= 22 units; if slightly further, snaps cleanly into the closest parked car so car entry never feels finicky!). In car mode, `W/S/Arrows` accelerate/reverse with responsive arcade car physics & glowing brake/headlights, `A/D` steer with drift, `Space` activates turbo/handbrake, and colliding with traffic/props raises the **Wanted Star Meter (1–5 stars)**! Pressing `F` (or `E`) exits the car seamlessly right back onto the skateboard!
+   - **Car Mode (`mode: 'car'`)**: Pressing `F` (or `E`) enters the nearest drivable sports car within generous range (e.g. <= 22 units; if slightly further, snaps cleanly into the closest parked car so car entry never feels finicky!). In car mode, `W/S/Arrows` accelerate/reverse with responsive arcade car physics & glowing brake/headlights, `A/D` steer with drift, `Space` activates turbo/handbrake, and colliding with traffic/props raises the **Wanted Star Meter (1–5 stars)**! Pressing `F` (or `E`) exits the car cleanly right back onto the skateboard!
 4. Authentic GTA-Style HUD:
    - Live corner **2D Radar Minimap** (city blocks, player heading arrow, nearby drivable cars, mission marker), mode badge (`SKATE` / `CAR`), speed (MPH), trick combo & `SCORE`, active Mission banner, and **Wanted Stars (`★☆☆☆☆`)**, plus synthesized Web Audio skateboard/engine SFX.
 5. Expose read-only `window.__GAME_STATE__` updated EVERY animation frame:
@@ -507,7 +507,7 @@ def run_game_tournament(
                     fresh_pivot = (not seed_html) or (rnd >= 2 and seed_score < 20.0 and arch["agent_id"] != "agent_polish") or (seed_score >= 20.0 and arch["agent_id"] == "agent_physics" and rnd >= 2)
                     prev_snip = "" if fresh_pivot else f"\n\nPREVIOUS CANDIDATE HTML (diagnose & fix all root causes, keep complete HTML concise <=19 KB):\n```html\n{seed_html[:19000]}\n```"
                     pivot_note = (
-                        "\n[VERIFIED_LEDGER PIVOT DIRECTIVE]: Build a clean, concise (<=18 KB), rock-solid from-scratch architecture avoiding the "
+                        "\n[VERIFIED_LEDGER PIVOT DIRECTIVE]: Build a clean, concise (<=18 KB), deterministic from-scratch architecture avoiding the "
                         f"failed pattern ({seed_report.get('error_signature')}). Prioritize passing EVERY WebGL2, physics, visual-QA, and playtest invariant cleanly!"
                         if fresh_pivot
                         else "\nFix the exact root cause diagnosed above (check every shader/uniform/lookAt/matrix/control) and upgrade visual & gameplay quality!"
