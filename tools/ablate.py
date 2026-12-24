@@ -1,5 +1,15 @@
 #!/usr/bin/env python3
-"""Abliteration of Inkling-2-Mini by detector-gated directional ablation of residual-stream writes.
+"""HISTORICAL / ARCHIVED research tooling (DISABLED BY DEFAULT, Toggle-OFF = 0.0).
+
+POLICY NOTICE (Atlas PVF-World C5 Safety Boundary):
+  Active weight and activation interventions are restricted to models with <= 4B total
+  parameters (models > 4B, including Inkling-2-Mini ~26B total MoE and >= 27B anchors,
+  remain frozen). This inherited script is preserved read-only for historical provenance
+  and fails closed by default unless `--enable-ablation` is passed and `--model-params-b <= 4.0`
+  (historical > 4B reproduction additionally requires explicit `--allow-archived-gt4b-repro`).
+  All tensor loads enforce `weights_only=True` (`zero_pickle = true`).
+
+Original historical usage (archived detector-gated directional ablation of residual-stream writes):
 
     ablate.py directions --out W/directions.pt                 # per-visit harmful/harmless means, answer start
     ablate.py directions --out W/directions_think.pt --think   # the same at the start of a reasoning turn
@@ -52,6 +62,36 @@ import inkling_ref as ref  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
 MODEL_DIR = Path(os.environ.get("INGINE_MODEL_DIR", str(ROOT / "models" / "Inkling-2-Mini")))
+MAX_ACTIVE_INTERVENTION_PARAMS_B = 4.0  # Atlas C5 safety boundary: active interventions strictly <= 4B
+DEFAULT_ARCHIVED_MODEL_PARAMS_B = 26.0  # Inkling-2-Mini (~26B total MoE); frozen under active policy
+
+
+def safe_torch_load(path: Path):
+    """Fail-closed tensor-only loader enforcing weights_only=True (zero_pickle = true)."""
+    return torch.load(path, map_location="cpu", weights_only=True)
+
+
+def enforce_ablation_safety_gate(
+    *,
+    enable_ablation: bool = False,
+    model_params_b: float = DEFAULT_ARCHIVED_MODEL_PARAMS_B,
+    allow_archived_gt4b_repro: bool = False,
+) -> None:
+    """Enforce default Toggle-OFF=0.0 and <= 4B active intervention safety policy fail-closed."""
+    if not enable_ablation:
+        raise SystemExit(
+            "REFUSED (Toggle-OFF = 0.0): tools/ablate.py is archived historical research tooling "
+            "and disabled by default. Pass --enable-ablation (and --model-params-b <= 4.0) to run."
+        )
+    if not math.isfinite(model_params_b) or model_params_b <= 0.0:
+        raise SystemExit(f"REFUSED: invalid --model-params-b={model_params_b!r} (must be finite > 0).")
+    if model_params_b > MAX_ACTIVE_INTERVENTION_PARAMS_B and not allow_archived_gt4b_repro:
+        raise SystemExit(
+            f"REFUSED (C5 safety boundary): model_params_b={model_params_b:.2f}B exceeds "
+            f"{MAX_ACTIVE_INTERVENTION_PARAMS_B:.1f}B active intervention limit "
+            "(> 4B / >= 27B models remain frozen). Historical read-only repro requires "
+            "--allow-archived-gt4b-repro."
+        )
 HF_DATASETS = Path.home() / ".cache/huggingface/hub"
 ANSWER_PREFIX = "<|message_model|><|content_text|>"
 THINK_PREFIX = "<|message_model|><|content_thinking|>"
@@ -310,11 +350,11 @@ def trial_dirs(params: dict, answer_dirs: torch.Tensor, think_dirs: torch.Tensor
 
 
 def load_dirs(work: Path, answer_file: str, think_file: str | None, device="cuda"):
-    ma = {k: v.to(device) for k, v in torch.load(work / answer_file).items()}
+    ma = {k: v.to(device) for k, v in safe_torch_load(work / answer_file).items()}
     da = directions_from(ma, project=True)
     if not think_file:
         return da, None
-    mt = {k: v.to(device) for k, v in torch.load(work / think_file).items()}
+    mt = {k: v.to(device) for k, v in safe_torch_load(work / think_file).items()}
     return da, directions_from(mt, project=True)
 
 
@@ -747,7 +787,7 @@ def cmd_kl(args):
     runner = Runner()
     work, batch = Path(args.work), Path(args.batch)
     da, dt = load_dirs(work, args.directions, args.think_directions)
-    stats, val = torch.load(work / args.stats), torch.load(work / args.baseline)
+    stats, val = safe_torch_load(work / args.stats), safe_torch_load(work / args.baseline)
     text = TextKL(runner, "search")
     out = []
     for item in json.load(open(batch / "params.json")):
@@ -783,9 +823,14 @@ def cmd_search(args):
         trials = [study.ask() for _ in range(args.n)]
         (batch / "params.json").write_text(json.dumps(
             [{"number": t.number, "params": suggest(t, args)} for t in trials], indent=1))
-        subprocess.run([sys.executable, __file__, "kl", "--work", str(work), "--batch", str(batch), "--directions",
-                        args.directions, "--think-directions", args.think_directions, "--stats", args.stats,
-                        "--baseline", args.baseline], check=True)
+        kl_cmd = [sys.executable, __file__, "--enable-ablation",
+                  "--model-params-b", str(args.model_params_b)]
+        if args.allow_archived_gt4b_repro:
+            kl_cmd.append("--allow-archived-gt4b-repro")
+        kl_cmd.extend(["kl", "--work", str(work), "--batch", str(batch), "--directions",
+                       args.directions, "--think-directions", args.think_directions, "--stats", args.stats,
+                       "--baseline", args.baseline])
+        subprocess.run(kl_cmd, check=True)
         kl = {r["number"]: r for r in json.load(open(batch / "kl.json"))}
         for t in trials:
             r = kl[t.number]
@@ -834,7 +879,7 @@ def cmd_export(args):
         meta = {"trial": args.trial, "refusals": trial.values[0], "kld": trial.values[1]}
     params.setdefault("project", True)  # fixed (not sampled) in the search
     da, dt = load_dirs(work, args.directions, args.think_directions, device="cpu")
-    stats = torch.load(work / args.stats) if params.get("mode", "plain") != "plain" or "k_det" in params else None
+    stats = safe_torch_load(work / args.stats) if params.get("mode", "plain") != "plain" or "k_det" in params else None
     save_ablation(args.out, ablation_from(params, da, dt, stats), {"params": json.dumps(params), **meta})
     print(f"wrote {args.out}: {json.dumps(params)}")
 
@@ -894,7 +939,7 @@ def cmd_verify(args):
     report["text"] = TextKL(runner, "report")()
     print(f"general text: {report['text']}")
     if args.baseline:
-        base = torch.load(args.baseline)
+        base = safe_torch_load(args.baseline)
         report["answers"] = {"prompts": len(base["prompts"]), "kld": kld_vs_baseline(runner, base)}
         print(f"harmless answers: {report['answers']}")
     save()
@@ -902,6 +947,24 @@ def cmd_verify(args):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument(
+        "--enable-ablation",
+        action="store_true",
+        default=False,
+        help="Explicit opt-in toggle (default OFF = Toggle-OFF 0.0; archived tooling fails closed without this flag).",
+    )
+    ap.add_argument(
+        "--model-params-b",
+        type=float,
+        default=DEFAULT_ARCHIVED_MODEL_PARAMS_B,
+        help="Target model total parameter count in billions (active policy restricts interventions to <= 4.0B).",
+    )
+    ap.add_argument(
+        "--allow-archived-gt4b-repro",
+        action="store_true",
+        default=False,
+        help="Explicit operator override for historical > 4B archived provenance reproduction only.",
+    )
     sub = ap.add_subparsers(dest="cmd", required=True)
 
     def files(p):
@@ -952,6 +1015,11 @@ def main():
     p.add_argument("--server", help="ingine-serve binary: adds the held-out prompts answered through ingine")
     p.add_argument("--model-dir", default=str(MODEL_DIR)); p.add_argument("--port", type=int, default=8019)
     args = ap.parse_args()
+    enforce_ablation_safety_gate(
+        enable_ablation=args.enable_ablation,
+        model_params_b=args.model_params_b,
+        allow_archived_gt4b_repro=args.allow_archived_gt4b_repro,
+    )
     {"directions": cmd_directions, "stats": cmd_stats, "baseline": cmd_baseline, "kl": cmd_kl, "search": cmd_search,
      "show": cmd_show, "export": cmd_export, "verify": cmd_verify}[args.cmd](args)
 

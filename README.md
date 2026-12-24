@@ -58,7 +58,7 @@ Standard KV caches grow with every token and fill a `24 GB` GPU well before `256
 ![Long Context Without Running Out of VRAM: 256K Leaderboards to 100M Tokens](docs/media/readme_long_context.png)
 
 - **Flat `19.44 GiB` VRAM out to `100M` tokens:** On `1x RTX 5090`, compressed KV grew to `899.1 GiB` on NVMe while GPU VRAM never moved (`0.00 MiB` drift). All `704/704` checksums passed, page lookup averaged `75 ms`, and the run answered `94/96` probes (`24/24` at `100M`). `Qwen4-35B` reached `26.2M` tokens on one `V100` (`11/12`, `0` hallucinations).
-- **Competitive on public benchmarks with one `RTX 4090`:** Running `Inkling-2-Mini` (`9B`) above `64K`, `atlas-ingine` scores `92.0%` on `NVIDIA RULER` (`4K` to `128K` mean; `82.6%` at `256K`) and `69.6%` on `BABILong 64K` (`52.0%` at `128K`, `41.6%` at `256K`).
+- **Competitive on public benchmarks with one `RTX 4090`:** Running `Inkling-2-Mini` (`26B` total MoE, `128` experts, `top-8` active per token, `9 GB` NVFP4 pack) above `64K`, `atlas-ingine` scores `92.0%` on `NVIDIA RULER` (`4K` to `128K` mean; `82.6%` at `256K`) and `69.6%` on `BABILong 64K` (`52.0%` at `128K`, `41.6%` at `256K`).
 
 **Where it stops:** The `100M` (`RTX 5090`) and `26.2M` (`V100`) proofs ran synthetic needle streams inside our evaluation binary; live HTTP `ingine-serve` caps requests at `2M` tokens. Public `RULER` and `BABILong` runs used smaller sample sizes than upstream tables, and top-page retrieval loses accuracy on global word counting (`45%` on RULER `cwe` at `128K`) and hard multi-hop QA. Receipts: [VERDICT_REPORT.md](docs/evidence/foveated/thermal_kv_100m_rtx5090/VERDICT_REPORT.md), [gold1_ruler13_babilong_qtail24/report.md](docs/evidence/foveated/gold1_ruler13_babilong_qtail24/report.md).
 
