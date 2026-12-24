@@ -299,9 +299,10 @@ struct AtlasThreeDrawerLeaf {
   std::uint32_t domain_id = 0u;            // 4B
   std::uint32_t quant_bits = 3u;           // 4B (6-gon 3.000 bpw)
   float drawer_scales[3] = {0.0f, 0.0f, 0.0f};  // 12B (3-Drawer collapse header)
-  std::uint8_t drawer_payload[592] = {};   // 592B compact 3-drawer descriptor
-  // Total = 620 bytes <= 625 bytes verified!
+  std::uint8_t drawer_payload[592] = {};   // 592B compact 3-drawer descriptor (+4B trailing align-8 pad -> 624B)
+  // Total = 624 bytes (alignof == 8, <= 625 bytes budget verified at compile time).
 };
+static_assert(sizeof(AtlasThreeDrawerLeaf) == 624u, "3-Drawer leaf descriptor exact ABI size is 624B");
 static_assert(sizeof(AtlasThreeDrawerLeaf) <= 625u, "3-Drawer leaf descriptor must fit within 625B budget");
 
 enum class AtlasSchmittAction : std::uint8_t {
