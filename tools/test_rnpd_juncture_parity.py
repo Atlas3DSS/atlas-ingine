@@ -35,7 +35,7 @@ IMMUTABLE_PRIOR_SCHEMAS = {
     "schemas/visual-diphthongs.schema.json": "8cd2f01dceef",
 }
 
-EXPECTED_HEADER_SHA12 = "0b52b0545f41"
+EXPECTED_HEADER_SHA12 = "8072a6958769"
 EXPECTED_SCHEMA_SHA12 = "eb9540b26628"
 
 
@@ -310,6 +310,29 @@ def test_ctypes_wire_and_m92_parity(lib: ctypes.CDLL) -> None:
     assert lib.shim_validate_pair_wire(f_leaf, d_leaf, 449, 1) == -206
     assert lib.shim_validate_pair_wire(f_leaf, d_leaf, 450, 1) == 0
 
+    # H4: BOTANICA_LEAF B=0, ndim=2, D!=3*B (B=14 w/ D=45, B=15 w/ D=3) -> desc -23 / pair -123
+    for d_bad in (
+        pack_desc(
+            domain=3, dtype=1, cov=1, bflags=(1 << 3), ndim=3, n_elem=10, dim=45, rank=18,
+            bands=0, n_barriers=1, wl_lo=0.0, wl_hi=0.0, vflags=(1 << 2) | (1 << 3), seam=0xDEADBEEFCAFEBABE,
+        ),
+        pack_desc(
+            domain=3, dtype=1, cov=1, bflags=(1 << 3), ndim=2, n_elem=10, dim=45, rank=18,
+            bands=15, n_barriers=1, wl_lo=400.0, wl_hi=2400.0, vflags=(1 << 2) | (1 << 3), seam=0xDEADBEEFCAFEBABE,
+        ),
+        pack_desc(
+            domain=3, dtype=1, cov=1, bflags=(1 << 3), ndim=3, n_elem=10, dim=45, rank=18,
+            bands=14, n_barriers=1, wl_lo=400.0, wl_hi=2400.0, vflags=(1 << 2) | (1 << 3), seam=0xDEADBEEFCAFEBABE,
+        ),
+    ):
+        assert lib.shim_validate_desc_wire(d_bad, ctypes.byref(req)) == -23
+        assert lib.shim_validate_pair_wire(f_leaf, d_bad, 450, 1) == -123
+    d_bad_d3 = pack_desc(
+        domain=3, dtype=1, cov=1, bflags=(1 << 3), ndim=3, n_elem=10, dim=3, rank=1,
+        bands=15, n_barriers=1, wl_lo=400.0, wl_hi=2400.0, vflags=(1 << 2) | (1 << 3),
+    )
+    assert lib.shim_validate_desc_wire(d_bad_d3, ctypes.byref(req)) == -23
+
     # Exhaustive 512/512 M92 parity vs Python reference oracle
     for mask in range(512):
         args = [(mask >> b) & 1 for b in range(9)]
@@ -385,7 +408,7 @@ def main() -> int:
     test_draft_2020_12_schema()
     print(
         "test_rnpd_juncture_parity: PASS "
-        "(11/11 prior schemas intact, 6 C99/C11/C++20 builds, LE64 ctypes, H1-H3, 512/512 M92, Draft 2020-12 schema)"
+        "(11/11 prior schemas intact, 6 C99/C11/C++20 builds, LE64 ctypes, H1-H4, 512/512 M92, Draft 2020-12 schema)"
     )
     return 0
 

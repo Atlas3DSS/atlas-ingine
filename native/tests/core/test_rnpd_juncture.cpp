@@ -206,7 +206,7 @@ void test_h3_and_domain_invariants() {
   CHECK(atlas_rnpd_validate_pair(&fe, &de_ok, 33u, 0) == -206);
   CHECK(atlas_rnpd_validate_pair(&fe, &de_ok, 34u, 0) == 0);
 
-  // Botanica Leaf [N,15,3] D=45 rank 18 (400..2400 nm)
+  // Botanica Leaf [N,15,3] D=45 rank 18 (400..2400 nm) + RNPD-H4 (-23 / -123)
   const auto fb =
       make_frame(1u, ATLAS_RNPD_M92_GREEDY_ONLY,
                  ATLAS_RNPD_FLAG_PASSIVITY_OK | ATLAS_RNPD_FLAG_RANGE_EXACT_OK | ATLAS_RNPD_FLAG_BARRIER_OK,
@@ -221,6 +221,29 @@ void test_h3_and_domain_invariants() {
   CHECK(atlas_rnpd_validate_pair(&fb, &db, 450u, 0) == -205);
   CHECK(atlas_rnpd_validate_pair(&fb, &db, 449u, 1) == -206);
   CHECK(atlas_rnpd_validate_pair(&fb, &db, 450u, 1) == 0);
+
+  // RNPD-H4: B=0, ndim=2, D!=3*B (B=14 w/ D=45, and B=15 w/ D=3) -> desc -23 / pair -123
+  auto db_b0 = db;
+  db_b0.spectral_bands = 0u;
+  db_b0.wl_min_nm = 0.0f;
+  db_b0.wl_max_nm = 0.0f;
+  CHECK(atlas_rnpd_validate_desc(&db_b0, nullptr) == -23);
+  CHECK(atlas_rnpd_validate_pair(&fb, &db_b0, 450u, 0) == -123);
+
+  auto db_ndim2 = db;
+  db_ndim2.ndim = 2u;
+  CHECK(atlas_rnpd_validate_desc(&db_ndim2, nullptr) == -23);
+  CHECK(atlas_rnpd_validate_pair(&fb, &db_ndim2, 450u, 1) == -123);
+
+  auto db_b14 = db;
+  db_b14.spectral_bands = 14u;
+  CHECK(atlas_rnpd_validate_desc(&db_b14, nullptr) == -23);
+  CHECK(atlas_rnpd_validate_pair(&fb, &db_b14, 450u, 1) == -123);
+
+  auto db_d3 = db;
+  db_d3.state_dim = 3u;
+  db_d3.range_rank = 1u;
+  CHECK(atlas_rnpd_validate_desc(&db_d3, nullptr) == -23);
 
   // NG-POP-08 legacy sphere permanently banned (-9)
   auto d_ng8 = d_bar_ok;

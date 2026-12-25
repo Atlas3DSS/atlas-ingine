@@ -436,6 +436,9 @@ static inline int atlas_rnpd_validate_desc(const AtlasRnpdCuboidDesc* d, uint64_
         return -18;
     }
     uint64_t req = n_minus_1 * stride + (uint64_t)d->state_dim;
+    if (d->domain_id == (uint8_t)ATLAS_RNPD_DOMAIN_BOTANICA_LEAF &&
+        (d->spectral_bands == 0u || d->ndim != 3u ||
+         d->state_dim != (uint32_t)d->spectral_bands * 3u)) return -23;
     if (d->spectral_bands == 0u) {
         if (d->wl_min_nm != 0.0f || d->wl_max_nm != 0.0f) return -19;
     } else {
@@ -454,7 +457,8 @@ static inline int atlas_rnpd_validate_desc(const AtlasRnpdCuboidDesc* d, uint64_
 /* Validates frame, desc, cross-header agreement, and buffer capacity.
  * The caller validates sidecars before asserting has_sidecar_binding. For
  * Persona f32[N,24], compare the contiguous f32[N] confidence copy bytewise
- * with column 23 in sparse vertex order, including the sign of zero. */
+ * with column 23 in sparse vertex order, including the sign of zero.
+ * For leaf [N,B,3] verify the actual extents, R/T/A order and B wavelengths. */
 static inline int atlas_rnpd_validate_pair(const AtlasRnpdJunctureFrame* f,
                                            const AtlasRnpdCuboidDesc* d,
                                            uint64_t buffer_scalars,
