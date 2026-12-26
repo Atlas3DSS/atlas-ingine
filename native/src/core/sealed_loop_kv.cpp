@@ -24,6 +24,7 @@ const char* quant_codebook_name(QuantCodebook cb) noexcept {
   switch (cb) {
     case QuantCodebook::LloydMaxRms: return "LLOYD_MAX_RMS";
     case QuantCodebook::UniformAmax: return "UNIFORM_AMAX";
+    case QuantCodebook::WhtLloydMaxRms: return "WHT_LLOYD_MAX_RMS";
   }
   return "UNKNOWN";
 }
@@ -325,12 +326,37 @@ inline std::uint32_t read_packed_code(const std::uint32_t* head_words, int d, in
   return code & 0x7u;
 }
 
+// Self-inverse orthonormal Walsh-Hadamard transform (Sylvester 1867 / Walsh 1923) for power-of-2 n.
+inline void fwht_orthonormal_inplace(float* v, int n) noexcept {
+  for (int len = 1; len < n; len <<= 1) {
+    for (int i = 0; i < n; i += (len << 1)) {
+      for (int j = 0; j < len; ++j) {
+        const float a = v[i + j];
+        const float b = v[i + j + len];
+        v[i + j] = a + b;
+        v[i + j + len] = a - b;
+      }
+    }
+  }
+  const float inv_sqrt_n = 1.0f / std::sqrt(static_cast<float>(n));
+  for (int i = 0; i < n; ++i) {
+    v[i] *= inv_sqrt_n;
+  }
+}
+
+inline bool is_power_of_two(int n) noexcept {
+  return n > 0 && (n & (n - 1)) == 0;
+}
+
 SealedKvBlock pack_with_stats_impl(std::span<const float> src_f32, int num_tokens, int num_kv_heads,
                                    int head_dim, int bits, QuantCodebook codebook,
                                    std::vector<std::uint16_t> mean_fp16,
                                    std::vector<std::uint16_t> std_fp16, int visit_id,
                                    int physical_layer, int loop_pass, int block_start_pos,
                                    std::uint64_t state_epoch_id) {
+  if (codebook == QuantCodebook::WhtLloydMaxRms && !is_power_of_two(head_dim)) {
+    throw std::invalid_argument("WhtLloydMaxRms requires power-of-2 head_dim");
+  }
   const std::size_t row_dim = static_cast<std::size_t>(num_kv_heads) * static_cast<std::size_t>(head_dim);
   const std::size_t wph = packed_words_per_head(head_dim, bits);
 
@@ -356,13 +382,21 @@ SealedKvBlock pack_with_stats_impl(std::span<const float> src_f32, int num_token
     const float* row = src_f32.data() + static_cast<std::size_t>(t) * row_dim;
     for (int h = 0; h < num_kv_heads; ++h) {
       const std::size_t h_off = static_cast<std::size_t>(h) * static_cast<std::size_t>(head_dim);
-      double sum_sq = 0.0;
-      float amax = 0.0f;
       for (int d = 0; d < head_dim; ++d) {
         const float mu = fp16_to_f32_ieee(blk.ch_mean_fp16[h_off + static_cast<std::size_t>(d)]);
         const float sd = std::max(fp16_to_f32_ieee(blk.ch_std_fp16[h_off + static_cast<std::size_t>(d)]), 1e-6f);
-        const float z = (row[h_off + static_cast<std::size_t>(d)] - mu) / sd;
-        z_buf[static_cast<std::size_t>(d)] = z;
+        z_buf[static_cast<std::size_t>(d)] = (row[h_off + static_cast<std::size_t>(d)] - mu) / sd;
+      }
+
+      if (codebook == QuantCodebook::WhtLloydMaxRms) {
+        // Orthonormal WHT disperses dynamic per-token heavy-tail spikes into N(0,1) before Lloyd-Max.
+        fwht_orthonormal_inplace(z_buf.data(), head_dim);
+      }
+
+      double sum_sq = 0.0;
+      float amax = 0.0f;
+      for (int d = 0; d < head_dim; ++d) {
+        const float z = z_buf[static_cast<std::size_t>(d)];
         sum_sq += static_cast<double>(z) * static_cast<double>(z);
         amax = std::max(amax, std::fabs(z));
       }
@@ -371,7 +405,7 @@ SealedKvBlock pack_with_stats_impl(std::span<const float> src_f32, int num_token
                                  static_cast<std::size_t>(h);
       std::uint32_t* head_words = blk.packed_words.data() + th_idx * wph;
 
-      if (codebook == QuantCodebook::LloydMaxRms) {
+      if (codebook == QuantCodebook::LloydMaxRms || codebook == QuantCodebook::WhtLloydMaxRms) {
         const float rms = static_cast<float>(std::sqrt(sum_sq / static_cast<double>(head_dim) + 1e-8));
         const std::uint16_t scale_h = f32_to_fp16_ieee(rms);
         blk.tok_scale_fp16[th_idx] = scale_h;
@@ -507,6 +541,7 @@ void unpack_kv_block_f32(const SealedKvBlock& blk, std::span<float> dst_f32) {
   }
 
   const std::size_t wph = packed_words_per_head(blk.head_dim, blk.bits);
+  std::vector<float> tmp_head(static_cast<std::size_t>(blk.head_dim), 0.0f);
   for (int t = 0; t < blk.num_tokens; ++t) {
     float* out_row = dst_f32.data() + static_cast<std::size_t>(t) * row_dim;
     for (int h = 0; h < blk.num_kv_heads; ++h) {
@@ -519,15 +554,21 @@ void unpack_kv_block_f32(const SealedKvBlock& blk, std::span<float> dst_f32) {
       for (int d = 0; d < blk.head_dim; ++d) {
         const std::uint32_t code = read_packed_code(head_words, d, blk.bits);
         float qval = 0.0f;
-        if (blk.codebook == QuantCodebook::LloydMaxRms) {
+        if (blk.codebook == QuantCodebook::LloydMaxRms || blk.codebook == QuantCodebook::WhtLloydMaxRms) {
           qval = (blk.bits == 2) ? kLloydMax2Centroids[code] : kLloydMax3Centroids[code];
         } else {
           qval = (blk.bits == 2) ? (static_cast<float>(code) - 1.5f)
                                  : (static_cast<float>(static_cast<int>(code) - 3));
         }
+        tmp_head[static_cast<std::size_t>(d)] = qval * scale;
+      }
+      if (blk.codebook == QuantCodebook::WhtLloydMaxRms) {
+        fwht_orthonormal_inplace(tmp_head.data(), blk.head_dim);
+      }
+      for (int d = 0; d < blk.head_dim; ++d) {
         const float mu = fp16_to_f32_ieee(blk.ch_mean_fp16[h_off + static_cast<std::size_t>(d)]);
         const float sd = fp16_to_f32_ieee(blk.ch_std_fp16[h_off + static_cast<std::size_t>(d)]);
-        out_row[h_off + static_cast<std::size_t>(d)] = (qval * scale) * sd + mu;
+        out_row[h_off + static_cast<std::size_t>(d)] = tmp_head[static_cast<std::size_t>(d)] * sd + mu;
       }
     }
   }

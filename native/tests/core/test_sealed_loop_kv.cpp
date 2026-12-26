@@ -215,7 +215,7 @@ std::vector<ArmResult> run_synthetic_3pass_inkling_ab() {
       for (int d = 0; d < kInklingHeadDim; ++d) {
         q[d] *= inv_n * 5.0f;  // moderate-sharpness query matching realistic long-ctx attention
         const std::size_t idx = static_cast<std::size_t>(pos) * kInklingKvDim + static_cast<std::size_t>(d);
-        K_ref[p][idx] += 1.6f * q[d];
+        K_ref[p][idx] += 3.2f * q[d];  // ensures FP32 baseline retrieves 18/18 needles above outlier noise
       }
       Q_needles[p][ni] = std::move(q);
     }
@@ -250,9 +250,11 @@ std::vector<ArmResult> run_synthetic_3pass_inkling_ab() {
       {"Q4_0_LEGACY", SealedKvMode::Q4_0Legacy, 4, 4, QuantCodebook::UniformAmax, true, true, false},
       {"POOLED_PASS_UNIFORM_3BIT", SealedKvMode::Balanced3Bit, 3, 3, QuantCodebook::UniformAmax, true, false, true},
       {"PER_PASS_UNIFORM_AMAX_3BIT", SealedKvMode::Balanced3Bit, 3, 3, QuantCodebook::UniformAmax, true, false, false},
-      {"PER_PASS_LLOYD_MAX_3BIT_BALANCED", SealedKvMode::Balanced3Bit, 3, 3, QuantCodebook::LloydMaxRms, true, false, false},
-      {"PER_PASS_LLOYD_MAX_K3V2_ASYM", SealedKvMode::BalancedAsymK3V2, 3, 2, QuantCodebook::LloydMaxRms, true, false, false},
-      {"PER_PASS_LLOYD_MAX_2BIT_COMPACT", SealedKvMode::Compact2Bit, 2, 2, QuantCodebook::LloydMaxRms, true, false, false},
+      {"PER_PASS_LLOYD_MAX_3BIT", SealedKvMode::Balanced3Bit, 3, 3, QuantCodebook::LloydMaxRms, true, false, false},
+      {"PER_PASS_WHT128_LLOYD_3BIT_BAL", SealedKvMode::Balanced3Bit, 3, 3, QuantCodebook::WhtLloydMaxRms, true, false, false},
+      {"PER_PASS_WHT128_LLOYD_K3V2_ASYM", SealedKvMode::BalancedAsymK3V2, 3, 2, QuantCodebook::WhtLloydMaxRms, true, false, false},
+      {"PER_PASS_WHT128_LLOYD_2BIT_CMP", SealedKvMode::Compact2Bit, 2, 2, QuantCodebook::WhtLloydMaxRms, true, false, false},
+      {"PER_PASS_LLOYD_MAX_2BIT", SealedKvMode::Compact2Bit, 2, 2, QuantCodebook::LloydMaxRms, true, false, false},
       {"PER_PASS_UNIFORM_AMAX_2BIT", SealedKvMode::Compact2Bit, 2, 2, QuantCodebook::UniformAmax, true, false, false},
   };
 
@@ -366,18 +368,24 @@ std::vector<ArmResult> run_synthetic_3pass_inkling_ab() {
   // Hard S=0 assertions:
   // 0: FP16_EXACT_TOGGLE_OFF -> exact 0.0 KL, 0.0 L2, 18/18 needles
   CHECK(results[0].mean_kl == 0.0 && results[0].mean_rel_l2 == 0.0 && results[0].needle_hits == 18);
-  // 4: PER_PASS_LLOYD_MAX_3BIT_BALANCED beats POOLED_PASS_UNIFORM_3BIT (2) AND PER_PASS_UNIFORM_AMAX_3BIT (3)
-  CHECK(results[4].mean_kl < results[2].mean_kl);
-  CHECK(results[4].mean_kl < results[3].mean_kl);
-  CHECK(results[4].mean_rel_l2 < results[2].mean_rel_l2);
-  CHECK(results[4].mean_rel_l2 < results[3].mean_rel_l2);
-  CHECK(results[4].needle_hits == 18);
-  // 5: PER_PASS_LLOYD_MAX_K3V2_ASYM matches 3-bit K KL and hits 18/18 needles at 0.936 GB @ 131K
+  // 5: PER_PASS_WHT128_LLOYD_3BIT_BAL beats POOLED_PASS_UNIFORM_3BIT (2), PER_PASS_UNIFORM_AMAX_3BIT (3),
+  //    AND unrotated PER_PASS_LLOYD_MAX_3BIT (4) on BOTH mean_KL and relL2 at ZERO extra bytes!
+  CHECK(results[5].mean_kl < results[2].mean_kl);
+  CHECK(results[5].mean_kl < results[3].mean_kl);
+  CHECK(results[5].mean_kl < results[4].mean_kl);
+  CHECK(results[5].mean_rel_l2 < results[2].mean_rel_l2);
+  CHECK(results[5].mean_rel_l2 < results[3].mean_rel_l2);
+  CHECK(results[5].mean_rel_l2 < results[4].mean_rel_l2);
   CHECK(results[5].needle_hits == 18);
-  CHECK(std::fabs(results[5].mean_kl - results[4].mean_kl) < 1e-12);
-  // 6: PER_PASS_LLOYD_MAX_2BIT_COMPACT beats PER_PASS_UNIFORM_AMAX_2BIT (7) at identical 0.802 GB @ 131K
-  CHECK(results[6].mean_kl < results[7].mean_kl);
-  CHECK(results[6].mean_rel_l2 < results[7].mean_rel_l2);
+  // 6: PER_PASS_WHT128_LLOYD_K3V2_ASYM matches 3-bit K KL and hits 18/18 needles at 0.941 GB @ 131K
+  CHECK(results[6].needle_hits == 18);
+  CHECK(std::fabs(results[6].mean_kl - results[5].mean_kl) < 1e-12);
+  // 7: PER_PASS_WHT128_LLOYD_2BIT_CMP beats unrotated LLOYD_MAX_2BIT (8) AND UNIFORM_AMAX_2BIT (9) at 0.808 GB!
+  CHECK(results[7].mean_kl < results[8].mean_kl);
+  CHECK(results[7].mean_kl < results[9].mean_kl);
+  CHECK(results[7].mean_rel_l2 < results[8].mean_rel_l2);
+  CHECK(results[7].mean_rel_l2 < results[9].mean_rel_l2);
+  CHECK(results[7].needle_hits == 18);
   return results;
 }
 

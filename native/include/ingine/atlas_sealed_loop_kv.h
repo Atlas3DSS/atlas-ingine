@@ -78,6 +78,7 @@ enum class SealedKvRequestMode : std::uint8_t {
 enum class QuantCodebook : std::uint8_t {
   LloydMaxRms = 0,       // Per-channel standardize + per-(tok, head) RMS + Lloyd-Max Gaussian levels
   UniformAmax = 1,       // Baseline comparator: per-channel standardize + per-(tok, head) amax uniform
+  WhtLloydMaxRms = 2,    // Per-channel standardize + orthonormal FWHT (Walsh-Hadamard) + RMS + Lloyd-Max (0 extra bytes!)
 };
 
 const char* sealed_kv_mode_name(SealedKvMode mode) noexcept;
