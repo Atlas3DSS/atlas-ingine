@@ -211,6 +211,7 @@ target_sources(ingine_core PRIVATE
   platonic_catalog.cpp
   platonic_ddb_pop.cpp
   plovl_store.cpp
+  polyphase_collar.cpp
   residual_lattice_gate.cpp
   robot_glass_gate.cpp
   stack_opt_runtime.cpp
