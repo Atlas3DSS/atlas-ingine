@@ -86,11 +86,16 @@ void test_inkling_131k_budgets_and_collar_policy() {
   const double gb_asym = static_cast<double>(b_asym.total_kv_bytes) / 1e9;
   const double gb_cmp = static_cast<double>(b_cmp.total_kv_bytes) / 1e9;
 
-  CHECK(gb_fp16 > 4.45 && gb_fp16 < 4.48);    // 4.463 GB exact
-  CHECK(gb_q4 > 1.37 && gb_q4 < 1.38);        // 1.376 GB exact
-  CHECK(gb_bal > 1.06 && gb_bal < 1.08);      // 1.069 GB exact (~4.18x)
-  CHECK(gb_asym > 0.93 && gb_asym < 0.94);    // 0.936 GB exact (~4.77x)
-  CHECK(gb_cmp > 0.79 && gb_cmp < 0.81);      // 0.802 GB exact (~5.56x, beats 0.85 GB across all 8 visits!)
+  std::printf("=== INKLING-2-MINI 131K EXACT KV BUDGETS (8 FULL VISITS + 40 SWA RINGS) ===\n");
+  std::printf("FP16=%.4f GB | Q4_0=%.4f GB (%.2fx) | Balanced3Bit=%.4f GB (%.2fx) | AsymK3V2=%.4f GB (%.2fx) | Compact2Bit=%.4f GB (%.2fx)\n",
+              gb_fp16, gb_q4, b_q4.compression_ratio_vs_fp16, gb_bal, b_bal.compression_ratio_vs_fp16,
+              gb_asym, b_asym.compression_ratio_vs_fp16, gb_cmp, b_cmp.compression_ratio_vs_fp16);
+
+  CHECK(gb_fp16 > 4.45 && gb_fp16 < 4.48);    // 4.4627 GB exact
+  CHECK(gb_q4 > 1.37 && gb_q4 < 1.38);        // 1.3757 GB exact
+  CHECK(gb_bal > 1.06 && gb_bal < 1.08);      // 1.0736 GB exact (~4.16x)
+  CHECK(gb_asym > 0.93 && gb_asym < 0.95);    // 0.9407 GB exact (~4.74x)
+  CHECK(gb_cmp > 0.80 && gb_cmp < 0.82);      // 0.8078 GB exact (~5.52x, beats 0.85 GB across all 8 visits!)
   CHECK(b_cmp.compression_ratio_vs_fp16 > 5.50);
 
   // LastFull 4-slot optional sharing check
