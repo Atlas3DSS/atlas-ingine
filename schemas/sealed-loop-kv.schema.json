@@ -1,0 +1,104 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://atlas3dss.github.io/atlas-ingine/schemas/sealed-loop-kv.schema.json",
+  "title": "Atlas Per-Pass Sealed-Block Loop KV Contract (atlas_sealed_loop_kv/v1)",
+  "description": "Additive Draft 2020-12 contract for calibration-free per-loop-pass sealed-block Lloyd-Max KVarN KV compression and looping-collar auto policy on Inkling-2-Mini and minimal viable looping collars. Zero mutations to locked schemas.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "certifies_zero_unknowns",
+    "external_api_calls",
+    "zero_pickle",
+    "toggle_enable",
+    "effective_mode",
+    "per_pass_stats_isolated",
+    "keep_sliding_rings_exact",
+    "kv_write_required",
+    "spec_draft_enabled",
+    "context_tokens",
+    "full_slots",
+    "sink_tokens",
+    "recent_tokens",
+    "block_tokens",
+    "projected_total_kv_bytes",
+    "fp16_baseline_total_bytes",
+    "compression_ratio_vs_fp16",
+    "toggle_off_max_abs_diff"
+  ],
+  "properties": {
+    "schema_version": { "const": "atlas_sealed_loop_kv/v1" },
+    "certifies_zero_unknowns": { "const": false },
+    "external_api_calls": { "const": 0 },
+    "zero_pickle": { "const": true },
+    "toggle_enable": { "type": "boolean" },
+    "effective_mode": {
+      "type": "string",
+      "enum": [
+        "FP16_EXACT",
+        "Q4_0_LEGACY",
+        "BALANCED_3BIT",
+        "BALANCED_ASYM_K3V2",
+        "COMPACT_2BIT"
+      ]
+    },
+    "per_pass_stats_isolated": { "type": "boolean" },
+    "keep_sliding_rings_exact": { "const": true },
+    "kv_write_required": { "const": true },
+    "spec_draft_enabled": { "type": "boolean" },
+    "context_tokens": { "type": "integer", "minimum": 1 },
+    "full_slots": { "type": "integer", "minimum": 1 },
+    "sink_tokens": { "type": "integer", "minimum": 0 },
+    "recent_tokens": { "type": "integer", "minimum": 0 },
+    "block_tokens": { "type": "integer", "minimum": 1 },
+    "projected_total_kv_bytes": { "type": "integer", "minimum": 0 },
+    "fp16_baseline_total_bytes": { "type": "integer", "minimum": 0 },
+    "compression_ratio_vs_fp16": { "type": "number", "minimum": 1.0 },
+    "toggle_off_max_abs_diff": { "type": "number", "minimum": 0.0 },
+    "synthetic_ab_summary": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["label", "arms"],
+      "properties": {
+        "label": { "const": "synthetic_inkling_geometry_cpu_falsifier" },
+        "arms": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "arm",
+              "bytes_per_global_token",
+              "total_kv_gb_at_131k",
+              "mean_attn_kl_nats",
+              "mean_out_rel_l2",
+              "needle_hits",
+              "needle_total"
+            ],
+            "properties": {
+              "arm": { "type": "string" },
+              "bytes_per_global_token": { "type": "number", "minimum": 0.0 },
+              "total_kv_gb_at_131k": { "type": "number", "minimum": 0.0 },
+              "mean_attn_kl_nats": { "type": "number", "minimum": 0.0 },
+              "mean_out_rel_l2": { "type": "number", "minimum": 0.0 },
+              "needle_hits": { "type": "integer", "minimum": 0 },
+              "needle_total": { "type": "integer", "minimum": 1 }
+            }
+          }
+        }
+      }
+    }
+  },
+  "allOf": [
+    {
+      "if": { "properties": { "toggle_enable": { "const": false } } },
+      "then": {
+        "properties": {
+          "effective_mode": { "const": "FP16_EXACT" },
+          "toggle_off_max_abs_diff": { "const": 0.0 }
+        }
+      }
+    }
+  ]
+}

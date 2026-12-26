@@ -214,6 +214,7 @@ target_sources(ingine_core PRIVATE
   residual_lattice_gate.cpp
   robot_glass_gate.cpp
   stack_opt_runtime.cpp
+  sealed_loop_kv.cpp
   thermal_kv_multi.cpp
   visual_diphthongs.cpp
   wave37_contracts.cpp

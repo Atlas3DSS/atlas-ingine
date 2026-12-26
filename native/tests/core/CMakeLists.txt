@@ -24,6 +24,7 @@ ingine_add_test(NAME core_atlas_learner SOURCES test_atlas_learner.cpp LIBS ingi
 ingine_add_test(NAME core_coprocessor_axiom0_seam SOURCES test_coprocessor_axiom0_seam.cpp LIBS ingine_core)
 ingine_add_test(NAME core_stack_opt_runtime SOURCES test_stack_opt_runtime.cpp LIBS ingine_core)
 ingine_add_test(NAME core_rnpd_juncture SOURCES test_rnpd_juncture.cpp LIBS ingine_core)
+ingine_add_test(NAME core_sealed_loop_kv SOURCES test_sealed_loop_kv.cpp LIBS ingine_core)
 
 # Consolidated Phase 1 Alpha CPU suite (D2: a0 + a1_a2 + a3 + a4 -> 1 target, 0 lost assertions).
 foreach(_p1_stage a0 a1_a2 a3 a4)
