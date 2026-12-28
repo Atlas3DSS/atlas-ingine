@@ -1,24 +1,27 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="1300" height="720" viewBox="0 0 1300 720" role="img">
   <rect x="0" y="0" width="1300" height="720" fill="#FFFFFF"/>
   <text x="36.0" y="42.4" font-family="DejaVu Sans, Arial, sans-serif" font-size="24" font-weight="700" fill="#0F172A" text-anchor="start">10-Year NVIDIA Silicon 5M-Token Ladder (atlas.public_publish_element.v1)</text>
-  <text x="36.0" y="65.0" font-family="DejaVu Sans, Arial, sans-serif" font-size="13" font-weight="400" fill="#475569" text-anchor="start">Verified multi-scale retention &amp; VRAM/RAM bounds across NVIDIA generations (showing 1/1 cards).</text>
+  <text x="36.0" y="65.0" font-family="DejaVu Sans, Arial, sans-serif" font-size="13" font-weight="400" fill="#475569" text-anchor="start">Verified multi-scale retention &amp; VRAM/RAM bounds across NVIDIA generations (showing 2/2 cards).</text>
   <text x="36.0" y="701.4" font-family="DejaVu Sans, Arial, sans-serif" font-size="11" font-weight="400" fill="#64748B" text-anchor="start">Every card carries pinned pack/stream/scorer SHA-256 digests and runtime_owner attribution (certifies_zero_unknowns = false).</text>
   <rect x="36.0" y="92.0" width="640.0" height="580.0" rx="10.0" ry="10.0" fill="#F8FAFC" stroke="#CBD5E1" stroke-width="1.2"/>
   <text x="56.0" y="123.6" font-family="DejaVu Sans, Arial, sans-serif" font-size="16" font-weight="700" fill="#0F172A" text-anchor="start">1. Retention Score &amp; Highest Clean Scale</text>
   <text x="56.0" y="143.3" font-family="DejaVu Sans, Arial, sans-serif" font-size="11" font-weight="400" fill="#475569" text-anchor="start">Chronological NVIDIA GPU generations (bar = % of total_of probes passed)</text>
-  <line x1="266.0" y1="168.0" x2="266.0" y2="218.0" stroke="#E2E8F0" stroke-width="1.0"/>
-  <text x="266.0" y="234.5" font-family="DejaVu Sans, Arial, sans-serif" font-size="10" font-weight="400" fill="#475569" text-anchor="middle">0%</text>
-  <line x1="328.0" y1="168.0" x2="328.0" y2="218.0" stroke="#E2E8F0" stroke-width="1.0"/>
-  <text x="328.0" y="234.5" font-family="DejaVu Sans, Arial, sans-serif" font-size="10" font-weight="400" fill="#475569" text-anchor="middle">25%</text>
-  <line x1="390.0" y1="168.0" x2="390.0" y2="218.0" stroke="#E2E8F0" stroke-width="1.0"/>
-  <text x="390.0" y="234.5" font-family="DejaVu Sans, Arial, sans-serif" font-size="10" font-weight="400" fill="#475569" text-anchor="middle">50%</text>
-  <line x1="452.0" y1="168.0" x2="452.0" y2="218.0" stroke="#E2E8F0" stroke-width="1.0"/>
-  <text x="452.0" y="234.5" font-family="DejaVu Sans, Arial, sans-serif" font-size="10" font-weight="400" fill="#475569" text-anchor="middle">75%</text>
-  <line x1="514.0" y1="168.0" x2="514.0" y2="218.0" stroke="#E2E8F0" stroke-width="1.0"/>
-  <text x="514.0" y="234.5" font-family="DejaVu Sans, Arial, sans-serif" font-size="10" font-weight="400" fill="#475569" text-anchor="middle">100%</text>
+  <line x1="266.0" y1="168.0" x2="266.0" y2="264.0" stroke="#E2E8F0" stroke-width="1.0"/>
+  <text x="266.0" y="280.5" font-family="DejaVu Sans, Arial, sans-serif" font-size="10" font-weight="400" fill="#475569" text-anchor="middle">0%</text>
+  <line x1="328.0" y1="168.0" x2="328.0" y2="264.0" stroke="#E2E8F0" stroke-width="1.0"/>
+  <text x="328.0" y="280.5" font-family="DejaVu Sans, Arial, sans-serif" font-size="10" font-weight="400" fill="#475569" text-anchor="middle">25%</text>
+  <line x1="390.0" y1="168.0" x2="390.0" y2="264.0" stroke="#E2E8F0" stroke-width="1.0"/>
+  <text x="390.0" y="280.5" font-family="DejaVu Sans, Arial, sans-serif" font-size="10" font-weight="400" fill="#475569" text-anchor="middle">50%</text>
+  <line x1="452.0" y1="168.0" x2="452.0" y2="264.0" stroke="#E2E8F0" stroke-width="1.0"/>
+  <text x="452.0" y="280.5" font-family="DejaVu Sans, Arial, sans-serif" font-size="10" font-weight="400" fill="#475569" text-anchor="middle">75%</text>
+  <line x1="514.0" y1="168.0" x2="514.0" y2="264.0" stroke="#E2E8F0" stroke-width="1.0"/>
+  <text x="514.0" y="280.5" font-family="DejaVu Sans, Arial, sans-serif" font-size="10" font-weight="400" fill="#475569" text-anchor="middle">100%</text>
   <text x="256.0" y="187.5" font-family="DejaVu Sans, Arial, sans-serif" font-size="10" font-weight="700" fill="#0F172A" text-anchor="end">2020 NVIDIA GeForce RTX 3090 (s...</text>
   <rect x="266.0" y="176.0" width="237.7" height="22.0" rx="3.0" ry="3.0" fill="#059669"/>
   <text x="511.7" y="187.5" font-family="DejaVu Sans, Arial, sans-serif" font-size="10" font-weight="700" fill="#065F46" text-anchor="start">138/144 (2M)</text>
+  <text x="256.0" y="233.5" font-family="DejaVu Sans, Arial, sans-serif" font-size="10" font-weight="700" fill="#0F172A" text-anchor="end">2022 NVIDIA GeForce RTX 4090 (s...</text>
+  <rect x="266.0" y="222.0" width="239.4" height="22.0" rx="3.0" ry="3.0" fill="#059669"/>
+  <text x="513.4" y="233.5" font-family="DejaVu Sans, Arial, sans-serif" font-size="10" font-weight="700" fill="#065F46" text-anchor="start">139/144 (2M)</text>
   <rect x="696.0" y="92.0" width="568.0" height="580.0" rx="10.0" ry="10.0" fill="#F8FAFC" stroke="#CBD5E1" stroke-width="1.2"/>
   <text x="716.0" y="123.6" font-family="DejaVu Sans, Arial, sans-serif" font-size="16" font-weight="700" fill="#0F172A" text-anchor="start">2. Active GPU VRAM vs Parked RAM &amp; Speed</text>
   <text x="716.0" y="143.3" font-family="DejaVu Sans, Arial, sans-serif" font-size="11" font-weight="400" fill="#475569" text-anchor="start">Green = Active VRAM (GiB) | Blue = Parked Host RAM (GiB)</text>
@@ -28,4 +31,10 @@
   <rect x="846.0" y="189.0" width="253.9" height="11.0" rx="2.0" ry="2.0" fill="#2563EB"/>
   <text x="963.2" y="180.7" font-family="DejaVu Sans, Arial, sans-serif" font-size="9" font-weight="700" fill="#065F46" text-anchor="start">18.9G</text>
   <text x="1105.9" y="195.7" font-family="DejaVu Sans, Arial, sans-serif" font-size="9" font-weight="400" fill="#2563EB" text-anchor="start">43.2G</text>
+  <text x="836.0" y="228.5" font-family="DejaVu Sans, Arial, sans-serif" font-size="10" font-weight="700" fill="#0F172A" text-anchor="end">rtx4090_sm89</text>
+  <text x="836.0" y="243.7" font-family="DejaVu Sans, Arial, sans-serif" font-size="9" font-weight="400" fill="#475569" text-anchor="end">132.3 tok/s</text>
+  <rect x="846.0" y="220.0" width="111.9" height="11.0" rx="2.0" ry="2.0" fill="#059669"/>
+  <rect x="846.0" y="235.0" width="253.9" height="11.0" rx="2.0" ry="2.0" fill="#2563EB"/>
+  <text x="963.9" y="226.7" font-family="DejaVu Sans, Arial, sans-serif" font-size="9" font-weight="700" fill="#065F46" text-anchor="start">19.0G</text>
+  <text x="1105.9" y="241.7" font-family="DejaVu Sans, Arial, sans-serif" font-size="9" font-weight="400" fill="#2563EB" text-anchor="start">43.2G</text>
 </svg>

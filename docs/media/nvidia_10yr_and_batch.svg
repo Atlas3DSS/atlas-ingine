@@ -1,15 +1,19 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="1300" height="720" viewBox="0 0 1300 720" role="img">
   <rect x="0" y="0" width="1300" height="720" fill="#FFFFFF"/>
   <text x="36.0" y="42.4" font-family="DejaVu Sans, Arial, sans-serif" font-size="24" font-weight="700" fill="#0F172A" text-anchor="start">10-Year NVIDIA Throughput Ladder &amp; Per-Arch Clean Kernel Speedups</text>
-  <text x="36.0" y="65.0" font-family="DejaVu Sans, Arial, sans-serif" font-size="13" font-weight="400" fill="#475569" text-anchor="start">Left: 5M-context decode speed (1/1 cards). Right: per-SM clean kernels (1/1 arches, err &lt;= 0.06).</text>
+  <text x="36.0" y="65.0" font-family="DejaVu Sans, Arial, sans-serif" font-size="13" font-weight="400" fill="#475569" text-anchor="start">Left: 5M-context decode speed (2/2 cards). Right: per-SM clean kernels (1/1 arches, err &lt;= 0.06).</text>
   <text x="36.0" y="701.4" font-family="DejaVu Sans, Arial, sans-serif" font-size="11" font-weight="400" fill="#64748B" text-anchor="start">Confounded microbench hints excluded by default; unmeasured SM arches fail closed (certifies_zero_unknowns = false).</text>
   <rect x="36.0" y="92.0" width="604.0" height="580.0" rx="10.0" ry="10.0" fill="#F8FAFC" stroke="#CBD5E1" stroke-width="1.2"/>
   <text x="56.0" y="123.6" font-family="DejaVu Sans, Arial, sans-serif" font-size="16" font-weight="700" fill="#0F172A" text-anchor="start">1. Verified Decode Throughput (tok/s)</text>
   <text x="56.0" y="143.3" font-family="DejaVu Sans, Arial, sans-serif" font-size="11" font-weight="400" fill="#475569" text-anchor="start">Median decode bar with exact [min, max] range indicator</text>
   <text x="218.0" y="188.5" font-family="DejaVu Sans, Arial, sans-serif" font-size="10" font-weight="700" fill="#0F172A" text-anchor="end">NVIDIA GeForce RTX 3090 (...</text>
-  <rect x="228.0" y="179.0" width="227.7" height="20.0" rx="3.0" ry="3.0" fill="#059669"/>
-  <line x1="450.7" y1="189.0" x2="462.4" y2="189.0" stroke="#0F172A" stroke-width="1.6"/>
-  <text x="470.4" y="189.5" font-family="DejaVu Sans, Arial, sans-serif" font-size="10" font-weight="700" fill="#065F46" text-anchor="start">82.6 tok/s</text>
+  <rect x="228.0" y="179.0" width="142.7" height="20.0" rx="3.0" ry="3.0" fill="#059669"/>
+  <line x1="367.6" y1="189.0" x2="374.9" y2="189.0" stroke="#0F172A" stroke-width="1.6"/>
+  <text x="382.9" y="189.5" font-family="DejaVu Sans, Arial, sans-serif" font-size="10" font-weight="700" fill="#065F46" text-anchor="start">82.6 tok/s</text>
+  <text x="218.0" y="234.5" font-family="DejaVu Sans, Arial, sans-serif" font-size="10" font-weight="700" fill="#0F172A" text-anchor="end">NVIDIA GeForce RTX 4090 (...</text>
+  <rect x="228.0" y="225.0" width="228.8" height="20.0" rx="3.0" ry="3.0" fill="#059669"/>
+  <line x1="453.4" y1="235.0" x2="462.4" y2="235.0" stroke="#0F172A" stroke-width="1.6"/>
+  <text x="470.4" y="235.5" font-family="DejaVu Sans, Arial, sans-serif" font-size="10" font-weight="700" fill="#065F46" text-anchor="start">132.3 tok/s</text>
   <rect x="660.0" y="92.0" width="604.0" height="580.0" rx="10.0" ry="10.0" fill="#F8FAFC" stroke="#CBD5E1" stroke-width="1.2"/>
   <text x="680.0" y="123.6" font-family="DejaVu Sans, Arial, sans-serif" font-size="16" font-weight="700" fill="#0F172A" text-anchor="start">2. Per-Arch Clean Kernel Geomean Speedup</text>
   <text x="680.0" y="143.3" font-family="DejaVu Sans, Arial, sans-serif" font-size="11" font-weight="400" fill="#475569" text-anchor="start">Strict gate: max_abs_err &lt;= 0.06, speedup &gt;= 1.0x, fail_closed_arch = true</text>
