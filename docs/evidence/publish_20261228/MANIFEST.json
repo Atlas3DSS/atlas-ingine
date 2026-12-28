@@ -1,0 +1,116 @@
+{
+  "all_fail_closed_gates_passed": true,
+  "allowed_model_families": [
+    "DeepSeekV4",
+    "Diffusers",
+    "Ears",
+    "EmbeddingGemma2",
+    "GlmFlash",
+    "Inkling2",
+    "Qwen3_5",
+    "Qwen4Exp",
+    "Transformers"
+  ],
+  "certifies_zero_unknowns": false,
+  "chart_layout": {
+    "docs/media/kld_vs_weight_size_991": {
+      "geometry_flaws": 0,
+      "height": 720,
+      "shown_left": 0,
+      "shown_right": 0,
+      "total_rows": 0,
+      "width": 1300
+    },
+    "docs/media/nvidia_10yr_and_batch": {
+      "geometry_flaws": 0,
+      "height": 720,
+      "shown_kernels": 1,
+      "shown_silicon": 1,
+      "total_kernels": 1,
+      "total_silicon": 1,
+      "width": 1300
+    },
+    "docs/media/qwen38_27b_and_177b_packs_and_speed": {
+      "geometry_flaws": 0,
+      "height": 720,
+      "shown_rows": 0,
+      "total_rows": 0,
+      "width": 1300
+    },
+    "docs/media/silicon_5m_ladder_1033": {
+      "geometry_flaws": 0,
+      "height": 720,
+      "shown_left": 1,
+      "shown_right": 1,
+      "total_rows": 1,
+      "width": 1300
+    }
+  },
+  "checksum_base": "out_dir",
+  "contract_sha256sums": "09652b97be32cf009d2f7dac7699b4d0735566dff5e4f6c9e03df1d893616b4d",
+  "contract_snapshot": "snap-021d3823a08006b3a78579dc",
+  "counts_by_kind": {
+    "model_family_eval": 0,
+    "per_arch_kernels": 1,
+    "quant_pareto": 0,
+    "silicon_5m_ladder": 1
+  },
+  "deferred_families_excluded": true,
+  "element_schema": "atlas.public_publish_element.v1",
+  "inputs": [
+    {
+      "element_id": "sm86",
+      "filename": "kernels_rtx3090_sm86.json",
+      "kind": "per_arch_kernels",
+      "model_family": null,
+      "sha256": "ab41ace10bf834dce1caa4b8a7d9517b57fdaa9b2dfe3a730faf3c239cbd5f80"
+    },
+    {
+      "element_id": "rtx3090_sm86",
+      "filename": "silicon_5m_rtx3090_sm86.json",
+      "kind": "silicon_5m_ladder",
+      "model_family": "Inkling2",
+      "sha256": "8e3e7d547e30fcf58cd51116823a2cba39d49f593f3b6e768637ad6dd247230a"
+    }
+  ],
+  "outputs": {
+    "docs/evidence/publish_20261228/tables.md": {
+      "bytes": 1560,
+      "sha256": "719b80a264b4f96dabe64bc47377e78285ab7211807d2895de50af0afc0afe14"
+    },
+    "docs/media/kld_vs_weight_size_991.png": {
+      "bytes": 76298,
+      "sha256": "1a077a15ad51fe5b9a8d7cc30ba290186a7cf90e193eb44c470306000ea0cb54"
+    },
+    "docs/media/kld_vs_weight_size_991.svg": {
+      "bytes": 2014,
+      "sha256": "e1ba915f44ff7f074b2f48e156caec62978d3f4dcd9c530efd8d0ece0b3efb49"
+    },
+    "docs/media/nvidia_10yr_and_batch.png": {
+      "bytes": 95791,
+      "sha256": "b35821ea58830b78090e2b649bd2b825001e35b007658bb3d89d8705ee06fbd7"
+    },
+    "docs/media/nvidia_10yr_and_batch.svg": {
+      "bytes": 3342,
+      "sha256": "76f5435423d85055188853b901ff02a135c7e3f2bb35d5c5f9dc70e6ec8231bd"
+    },
+    "docs/media/qwen38_27b_and_177b_packs_and_speed.png": {
+      "bytes": 78831,
+      "sha256": "c5e3ee7af968276b4599cf817fcd115a8db24a217754da7cd51799586297abec"
+    },
+    "docs/media/qwen38_27b_and_177b_packs_and_speed.svg": {
+      "bytes": 2022,
+      "sha256": "1c98daa65814f7ccc6349092390623d6bdf14d60657e43b0921245a570ee6ad9"
+    },
+    "docs/media/silicon_5m_ladder_1033.png": {
+      "bytes": 99208,
+      "sha256": "1678cd3323013812c875887a16914b46e772464892a8ad98df3b441c270970c0"
+    },
+    "docs/media/silicon_5m_ladder_1033.svg": {
+      "bytes": 4428,
+      "sha256": "ee482cdcdd0e574503aeff78cf841d6cd8d243b4da4bffcba627c555d82e79fd"
+    }
+  },
+  "schema": "atlas.public_publish_bundle.v1",
+  "total_elements": 2
+}
