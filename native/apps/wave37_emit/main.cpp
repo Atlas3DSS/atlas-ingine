@@ -18,11 +18,13 @@
 
 #include <nlohmann/json.hpp>
 
+#include "ingine/atlas_learner.h"
 #include "ingine/belief_isa.h"
 #include "ingine/graph_peel.h"
 #include "ingine/platonic_catalog.h"
 #include "ingine/residual_lattice_gate.h"
 #include "ingine/robot_glass_gate.h"
+#include "ingine/stack_opt_runtime.h"
 #include "ingine/visual_diphthongs.h"
 #include "ingine/wave37_contracts.h"
 #include "ingine/weyl_a2_container.h"
@@ -514,6 +516,72 @@ int main(int argc, char** argv) {
           {"nyquist_corner_z", r.nyquist_corner_z},
           {"pass_gate", r.pass_gate},
           {"toggle_off_exact_diff", r.toggle_off_exact_diff},
+      }.dump(2) << '\n';
+      return 0;
+    }
+    if (cmd == "--atlas-learner-fixtures") {
+      const auto fixtures = ingine::wave37::canonical_learner_fixtures();
+      nlohmann::json arr = nlohmann::json::array();
+      for (const auto& cell : fixtures) {
+        arr.push_back(ingine::wave37::emit_learner_cell_json(cell));
+      }
+      std::cout << arr.dump(2) << '\n';
+      return 0;
+    }
+    if (cmd == "--atlas-learner-decode-stdin") {
+      const std::string raw((std::istreambuf_iterator<char>(std::cin)), std::istreambuf_iterator<char>());
+      const auto cell = ingine::wave37::decode_learner_cell_json(raw);
+      std::cout << ingine::wave37::emit_learner_cell_json(cell).dump(2) << '\n';
+      return 0;
+    }
+    if (cmd == "--atlas-learner-ephemeral-probe") {
+      std::string cname = "ingine";
+      bool enabled = false;
+      for (int i = 2; i < argc; ++i) {
+        const std::string_view arg = argv[i];
+        if (arg == "--consumer" && i + 1 < argc) cname = argv[++i];
+        else if (arg == "--enabled" && i + 1 < argc) {
+          const std::string_view v = argv[++i];
+          enabled = (v == "1" || v == "true");
+        }
+      }
+      const auto c = ingine::wave37::parse_learner_consumer(cname);
+      std::cout << ingine::wave37::run_learner_ephemeral_probe(c, enabled).dump(2) << '\n';
+      return 0;
+    }
+    if (cmd == "--stack-opt-probe") {
+      std::string arch = "sm89";
+      bool enabled = false;
+      for (int i = 2; i < argc; ++i) {
+        const std::string_view arg = argv[i];
+        if (arg == "--arch" && i + 1 < argc) {
+          arch = argv[++i];
+        } else if (arg == "--enabled" && i + 1 < argc) {
+          const std::string_view v = argv[++i];
+          if (v == "1" || v == "true") enabled = true;
+          else if (v == "0" || v == "false") enabled = false;
+          else throw std::invalid_argument("--enabled must be 0|1|false|true");
+        } else {
+          std::cerr << "Unknown --stack-opt-probe option: " << arg << '\n';
+          return 2;
+        }
+      }
+      std::cout << ingine::wave37::run_stack_opt_runtime_probe(arch, enabled).dump(2) << '\n';
+      return 0;
+    }
+    if (cmd == "--budget-select") {
+      if (argc < 9) {
+        std::cerr << "--budget-select requires <profile.json> <task> <model> <objective> <max_diffused> <lookup_cost> <full_cost>\n";
+        return 2;
+      }
+      const auto prof = ingine::wave37::load_verified_speech_budget_profile(argv[2]);
+      const auto route = ingine::wave37::select_monotonic_budget_route(
+          prof, argv[3], argv[4], argv[5], std::stoi(argv[6]), std::stoll(argv[7]), std::stoll(argv[8]));
+      std::cout << nlohmann::json{
+          {"selected", route.has_value() ? nlohmann::json(*route) : nlohmann::json(nullptr)},
+          {"profile_sha256_pin", std::string(ingine::wave37::kSpeechBudgetProfilePin)},
+          {"monotonic_all_cheaper_checked", true},
+          {"certifies_zero_unknowns", false},
       }.dump(2) << '\n';
       return 0;
     }
