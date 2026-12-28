@@ -201,6 +201,7 @@ endif()
 target_sources(ingine_core PRIVATE
   atlas_learner.cpp
   belief_isa.cpp
+  coprocessor_axiom0_seam.cpp
   direct_range_coder.cpp
   graph_peel.cpp
   phase1_alpha_gate.cpp
