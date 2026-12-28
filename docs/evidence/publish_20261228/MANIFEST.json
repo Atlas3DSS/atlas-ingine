@@ -25,9 +25,9 @@
       "geometry_flaws": 0,
       "height": 720,
       "shown_kernels": 1,
-      "shown_silicon": 2,
+      "shown_silicon": 4,
       "total_kernels": 1,
-      "total_silicon": 2,
+      "total_silicon": 4,
       "width": 1300
     },
     "docs/media/qwen38_27b_and_177b_packs_and_speed": {
@@ -40,9 +40,9 @@
     "docs/media/silicon_5m_ladder_1033": {
       "geometry_flaws": 0,
       "height": 720,
-      "shown_left": 2,
-      "shown_right": 2,
-      "total_rows": 2,
+      "shown_left": 4,
+      "shown_right": 4,
+      "total_rows": 4,
       "width": 1300
     }
   },
@@ -53,7 +53,7 @@
     "model_family_eval": 0,
     "per_arch_kernels": 1,
     "quant_pareto": 0,
-    "silicon_5m_ladder": 2
+    "silicon_5m_ladder": 4
   },
   "deferred_families_excluded": true,
   "element_schema": "atlas.public_publish_element.v1",
@@ -64,6 +64,13 @@
       "kind": "per_arch_kernels",
       "model_family": null,
       "sha256": "ab41ace10bf834dce1caa4b8a7d9517b57fdaa9b2dfe3a730faf3c239cbd5f80"
+    },
+    {
+      "element_id": "h100_sm90a",
+      "filename": "silicon_5m_h100_sm90a.json",
+      "kind": "silicon_5m_ladder",
+      "model_family": "Inkling2",
+      "sha256": "6b6657719686bf1634d038b121ed6622c9dc6d6231da2808207ac46c67d9279a"
     },
     {
       "element_id": "rtx3090_sm86",
@@ -78,12 +85,19 @@
       "kind": "silicon_5m_ladder",
       "model_family": "Inkling2",
       "sha256": "61dacdb496c20f52dabfe8fd9782ee8e762b9cd2c4828709089fb0d6c3d1b199"
+    },
+    {
+      "element_id": "v100_sm70",
+      "filename": "silicon_5m_v100_sm70.json",
+      "kind": "silicon_5m_ladder",
+      "model_family": "Inkling2",
+      "sha256": "5e76a50a6326525b5dcc6bde1180705ab3a4f5b3af4819555696a548b0d5aaeb"
     }
   ],
   "outputs": {
     "docs/evidence/publish_20261228/tables.md": {
-      "bytes": 1727,
-      "sha256": "75946c5601f7b95cef394c0ef11f98cb944a4a8de9d00e206082c762dd3615a8"
+      "bytes": 2051,
+      "sha256": "2ac701b06c45b0457727fc5f9013193822d004afd98404da40d068904e2759c1"
     },
     "docs/media/kld_vs_weight_size_991.png": {
       "bytes": 76298,
@@ -94,12 +108,12 @@
       "sha256": "e1ba915f44ff7f074b2f48e156caec62978d3f4dcd9c530efd8d0ece0b3efb49"
     },
     "docs/media/nvidia_10yr_and_batch.png": {
-      "bytes": 103120,
-      "sha256": "a68d35340847d32b10d3852d88a4ccc85a5c769f1e31fcf499afabd7a3345384"
+      "bytes": 117286,
+      "sha256": "94896cd5e0866711dcf403983af49c8d2d5cfca00aa4dfd3faa3574eb336e72c"
     },
     "docs/media/nvidia_10yr_and_batch.svg": {
-      "bytes": 3858,
-      "sha256": "f792bd796d0faa8e7d192af43a534aecf5026a9da5890961cad76f4343837966"
+      "bytes": 4883,
+      "sha256": "e35174150c009284b2975d1b02409339188e864f6580229400147bd62f174fd0"
     },
     "docs/media/qwen38_27b_and_177b_packs_and_speed.png": {
       "bytes": 78831,
@@ -110,14 +124,14 @@
       "sha256": "1c98daa65814f7ccc6349092390623d6bdf14d60657e43b0921245a570ee6ad9"
     },
     "docs/media/silicon_5m_ladder_1033.png": {
-      "bytes": 115869,
-      "sha256": "198121b986488858e2997ca8d11d1d1bb3936151ed405a64544c76e23a0ad451"
+      "bytes": 142486,
+      "sha256": "80aa131c8915e181f0c4a7074541d11de88e1a29fb7f8e85cfbdc78a6f413fb9"
     },
     "docs/media/silicon_5m_ladder_1033.svg": {
-      "bytes": 5666,
-      "sha256": "bb20012105b0af2165fc390f6f6b576510855079c2e0dd0a87410351a7f9c45c"
+      "bytes": 8131,
+      "sha256": "55fd84f7b870689b95a4285410f1e5b6a8dd4899f3c6815ccd887678e6a478d3"
     }
   },
   "schema": "atlas.public_publish_bundle.v1",
-  "total_elements": 3
+  "total_elements": 5
 }
