@@ -24,9 +24,9 @@
     "docs/media/nvidia_10yr_and_batch": {
       "geometry_flaws": 0,
       "height": 720,
-      "shown_kernels": 2,
+      "shown_kernels": 3,
       "shown_silicon": 4,
-      "total_kernels": 2,
+      "total_kernels": 3,
       "total_silicon": 4,
       "width": 1300
     },
@@ -51,7 +51,7 @@
   "contract_snapshot": "snap-021d3823a08006b3a78579dc",
   "counts_by_kind": {
     "model_family_eval": 0,
-    "per_arch_kernels": 2,
+    "per_arch_kernels": 3,
     "quant_pareto": 0,
     "silicon_5m_ladder": 4
   },
@@ -71,6 +71,13 @@
       "kind": "per_arch_kernels",
       "model_family": null,
       "sha256": "6e80d6e38b1c2e87b0006066b13f7fd12cf0f526ef081019f5daa640894a22da"
+    },
+    {
+      "element_id": "sm120a",
+      "filename": "kernels_rtxpro6000_sm120a.json",
+      "kind": "per_arch_kernels",
+      "model_family": null,
+      "sha256": "d984f027c7952b22d6c84831cfde15826f9098c4cce1b23d97be06841d5f36ac"
     },
     {
       "element_id": "h100_sm90a",
@@ -103,8 +110,8 @@
   ],
   "outputs": {
     "docs/evidence/publish_20261228/tables.md": {
-      "bytes": 2143,
-      "sha256": "5ad3d0aed83c6670e8c5b0696f6a390e7b3785db1f08edb40ef281305d63b9d0"
+      "bytes": 2263,
+      "sha256": "2da9828b09ac14148b7eb67551a4596abc9557b3353316fa525dce65816370fc"
     },
     "docs/media/kld_vs_weight_size_991.png": {
       "bytes": 76298,
@@ -115,12 +122,12 @@
       "sha256": "e1ba915f44ff7f074b2f48e156caec62978d3f4dcd9c530efd8d0ece0b3efb49"
     },
     "docs/media/nvidia_10yr_and_batch.png": {
-      "bytes": 125888,
-      "sha256": "f24c8c054103963124a49348c1270cf36838ce8a5819a936ada85a6fc58a1a85"
+      "bytes": 132419,
+      "sha256": "cde2f89ed7bd03beb791895f9440e0629650e3e2e41a1763072fbf585b36932a"
     },
     "docs/media/nvidia_10yr_and_batch.svg": {
-      "bytes": 5475,
-      "sha256": "d92ebaaee7d9fd9b12683c307b171d6073f0e8181a073f1be64fa181274d9281"
+      "bytes": 6066,
+      "sha256": "9926ff099d781fad07a7e71afcede203aac9cd128086c2ee4cffdf5bef83a139"
     },
     "docs/media/qwen38_27b_and_177b_packs_and_speed.png": {
       "bytes": 78831,
@@ -140,5 +147,5 @@
     }
   },
   "schema": "atlas.public_publish_bundle.v1",
-  "total_elements": 6
+  "total_elements": 7
 }

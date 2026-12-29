@@ -22,6 +22,7 @@ _Pending verified `quant_pareto` element landing._
 |---|---|---:|---:|---:|---:|---|---|
 | `sm_86` | NVIDIA GeForce RTX 3090 | 7 | 0.031250 | 2.181x | 0 | `true` | `1d67df4a3641` |
 | `sm_89` | NVIDIA GeForce RTX 4090 | 7 | 0.031250 | 2.034x | 0 | `true` | `6e80d6e38b1c` |
+| `sm_120a` | NVIDIA RTX PRO 6000 Blackwell Workstation Edition | 7 | 0.031250 | 2.170x | 0 | `true` | `d984f027c795` |
 
 ### 4. Catalog Model Family Evaluations (`model_family_eval`)
 

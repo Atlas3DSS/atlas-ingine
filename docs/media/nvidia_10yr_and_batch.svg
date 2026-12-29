@@ -1,7 +1,7 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="1300" height="720" viewBox="0 0 1300 720" role="img">
   <rect x="0" y="0" width="1300" height="720" fill="#FFFFFF"/>
   <text x="36.0" y="42.4" font-family="DejaVu Sans, Arial, sans-serif" font-size="24" font-weight="700" fill="#0F172A" text-anchor="start">10-Year NVIDIA Throughput Ladder &amp; Per-Arch Clean Kernel Speedups</text>
-  <text x="36.0" y="65.0" font-family="DejaVu Sans, Arial, sans-serif" font-size="13" font-weight="400" fill="#475569" text-anchor="start">Left: 5M-context decode speed (4/4 cards). Right: per-SM clean kernels (2/2 arches, err &lt;= 0.06).</text>
+  <text x="36.0" y="65.0" font-family="DejaVu Sans, Arial, sans-serif" font-size="13" font-weight="400" fill="#475569" text-anchor="start">Left: 5M-context decode speed (4/4 cards). Right: per-SM clean kernels (3/3 arches, err &lt;= 0.06).</text>
   <text x="36.0" y="701.4" font-family="DejaVu Sans, Arial, sans-serif" font-size="11" font-weight="400" fill="#64748B" text-anchor="start">Confounded microbench hints excluded by default; unmeasured SM arches fail closed (certifies_zero_unknowns = false).</text>
   <rect x="36.0" y="92.0" width="604.0" height="580.0" rx="10.0" ry="10.0" fill="#F8FAFC" stroke="#CBD5E1" stroke-width="1.2"/>
   <text x="56.0" y="123.6" font-family="DejaVu Sans, Arial, sans-serif" font-size="16" font-weight="700" fill="#0F172A" text-anchor="start">1. Verified Decode Throughput (tok/s)</text>
@@ -25,8 +25,8 @@
   <rect x="660.0" y="92.0" width="604.0" height="580.0" rx="10.0" ry="10.0" fill="#F8FAFC" stroke="#CBD5E1" stroke-width="1.2"/>
   <text x="680.0" y="123.6" font-family="DejaVu Sans, Arial, sans-serif" font-size="16" font-weight="700" fill="#0F172A" text-anchor="start">2. Per-Arch Clean Kernel Geomean Speedup</text>
   <text x="680.0" y="143.3" font-family="DejaVu Sans, Arial, sans-serif" font-size="11" font-weight="400" fill="#475569" text-anchor="start">Strict gate: max_abs_err &lt;= 0.06, speedup &gt;= 1.0x, fail_closed_arch = true</text>
-  <line x1="941.8" y1="168.0" x2="941.8" y2="270.0" stroke="#DC2626" stroke-width="1.2" stroke-dasharray="6,4"/>
-  <text x="941.8" y="284.5" font-family="DejaVu Sans, Arial, sans-serif" font-size="10" font-weight="400" fill="#DC2626" text-anchor="middle">1.0x parity</text>
+  <line x1="941.8" y1="168.0" x2="941.8" y2="318.0" stroke="#DC2626" stroke-width="1.2" stroke-dasharray="6,4"/>
+  <text x="941.8" y="332.5" font-family="DejaVu Sans, Arial, sans-serif" font-size="10" font-weight="400" fill="#DC2626" text-anchor="middle">1.0x parity</text>
   <text x="832.0" y="184.5" font-family="DejaVu Sans, Arial, sans-serif" font-size="10" font-weight="700" fill="#0F172A" text-anchor="end">sm_86 NVIDIA GeForce RT...</text>
   <text x="832.0" y="199.7" font-family="DejaVu Sans, Arial, sans-serif" font-size="9" font-weight="400" fill="#475569" text-anchor="end">7 ops | err 0.0312</text>
   <rect x="842.0" y="179.0" width="217.6" height="20.0" rx="3.0" ry="3.0" fill="#2563EB"/>
@@ -35,4 +35,8 @@
   <text x="832.0" y="247.7" font-family="DejaVu Sans, Arial, sans-serif" font-size="9" font-weight="400" fill="#475569" text-anchor="end">7 ops | err 0.0312</text>
   <rect x="842.0" y="227.0" width="202.9" height="20.0" rx="3.0" ry="3.0" fill="#2563EB"/>
   <text x="1052.9" y="237.5" font-family="DejaVu Sans, Arial, sans-serif" font-size="10" font-weight="700" fill="#0F172A" text-anchor="start">2.03x (excl 0)</text>
+  <text x="832.0" y="280.5" font-family="DejaVu Sans, Arial, sans-serif" font-size="10" font-weight="700" fill="#0F172A" text-anchor="end">sm_120a NVIDIA RTX PRO...</text>
+  <text x="832.0" y="295.6" font-family="DejaVu Sans, Arial, sans-serif" font-size="9" font-weight="400" fill="#475569" text-anchor="end">7 ops | err 0.0312</text>
+  <rect x="842.0" y="275.0" width="216.5" height="20.0" rx="3.0" ry="3.0" fill="#2563EB"/>
+  <text x="1066.5" y="285.5" font-family="DejaVu Sans, Arial, sans-serif" font-size="10" font-weight="700" fill="#0F172A" text-anchor="start">2.17x (excl 0)</text>
 </svg>
