@@ -188,7 +188,8 @@ void test_03_strict_causality_prefill_bolt_molt() {
 }
 
 void test_04_collapsed_headless_tools_blender_and_godot(const std::string& emit_dir) {
-  auto make_tool_req = [&](cp::ToolDomain dom, const std::string& tid, const std::string& path) {
+  auto make_tool_req = [&](cp::ToolDomain dom, const std::string& tid, const std::string& path,
+                           double delta_val, const std::string& unit) {
     cp::ZeroChromeIntentRequest r;
     r.enabled = true;
     r.session_id = "sess_zero_chrome_01";
@@ -196,7 +197,7 @@ void test_04_collapsed_headless_tools_blender_and_godot(const std::string& emit_
     r.chrome_controls_exposed = 0;
     r.template_id = tid;
     r.structural_prior_sha256 = cp::sha256_hex_string("prior." + tid);
-    r.intent_deltas = {{"node_root", path, 0.25, true, "", "m", true}};
+    r.intent_deltas = {{"op_01", path, delta_val, true, "", unit, true}};
     r.latency_budget_ms = 12;
     r.no_side_preflight_results = {
         {"NF_ZERO_VRAM", "PASS", "gpu_vram_bytes==0 verified"},
@@ -207,8 +208,9 @@ void test_04_collapsed_headless_tools_blender_and_godot(const std::string& emit_
     return r;
   };
 
-  auto blender = make_tool_req(cp::ToolDomain::kBlenderMesh, "blender_bevel_v1", "mesh.bevel.width");
-  auto godot = make_tool_req(cp::ToolDomain::kGodotScene, "godot_navmesh_v1", "scene.physics.gravity_scale");
+  // Strict 2-segment <entity>.<param_key> paths matching certified UX omni_coprocessor_adapters (axc-e5d2bf13).
+  auto blender = make_tool_req(cp::ToolDomain::kBlenderMesh, "blender_bevel_v1", "archway_mesh.bevel_radius", 1.5, "mm");
+  auto godot = make_tool_req(cp::ToolDomain::kGodotScene, "godot_navmesh_v1", "main_camera.node_translate_z", 6.5, "m");
   REQUIRE(cp::preflight_collapsed_tool_intent(blender).accepted, "Blender Zero-Chrome intent accepted");
   REQUIRE(cp::preflight_collapsed_tool_intent(godot).accepted, "Godot Zero-Chrome intent accepted");
 
