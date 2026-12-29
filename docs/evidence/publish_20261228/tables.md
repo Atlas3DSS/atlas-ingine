@@ -20,7 +20,7 @@ _Pending verified `quant_pareto` element landing._
 
 | SM Arch | GPU | Verified Clean Ops | Worst Max Abs Err | Geomean Speedup | Confounded Excluded | Fail-Closed Arch | Receipt SHA-256 |
 |---|---|---:|---:|---:|---:|---|---|
-| `sm_86` | NVIDIA GeForce RTX 3090 | 3 | 0.001953 | 2.531x | 0 | `true` | `ab41ace10bf8` |
+| `sm_86` | NVIDIA GeForce RTX 3090 | 7 | 0.031250 | 2.181x | 0 | `true` | `1d67df4a3641` |
 | `sm_89` | NVIDIA GeForce RTX 4090 | 7 | 0.031250 | 2.034x | 0 | `true` | `6e80d6e38b1c` |
 
 ### 4. Catalog Model Family Evaluations (`model_family_eval`)
