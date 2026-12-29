@@ -20,6 +20,7 @@ _Pending verified `quant_pareto` element landing._
 
 | SM Arch | GPU | Verified Clean Ops | Worst Max Abs Err | Geomean Speedup | Confounded Excluded | Fail-Closed Arch | Receipt SHA-256 |
 |---|---|---:|---:|---:|---:|---|---|
+| `sm_70` | Tesla V100-PCIE-32GB | 5 | 0.003906 | 2.240x | 0 | `true` | `e5f586cf250e` |
 | `sm_86` | NVIDIA GeForce RTX 3090 | 7 | 0.031250 | 2.181x | 0 | `true` | `1d67df4a3641` |
 | `sm_89` | NVIDIA GeForce RTX 4090 | 7 | 0.031250 | 2.034x | 0 | `true` | `6e80d6e38b1c` |
 | `sm_120a` | NVIDIA RTX PRO 6000 Blackwell Workstation Edition | 7 | 0.031250 | 2.170x | 0 | `true` | `d984f027c795` |
