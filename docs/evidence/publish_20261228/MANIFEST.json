@@ -70,7 +70,7 @@
       "filename": "kernels_rtx4090_sm89.json",
       "kind": "per_arch_kernels",
       "model_family": null,
-      "sha256": "0e52fb04d4297905b8b9324a6b513e73b2de7cf4a29a35f793288ed8ed9f4488"
+      "sha256": "6e80d6e38b1c2e87b0006066b13f7fd12cf0f526ef081019f5daa640894a22da"
     },
     {
       "element_id": "h100_sm90a",
@@ -104,7 +104,7 @@
   "outputs": {
     "docs/evidence/publish_20261228/tables.md": {
       "bytes": 2143,
-      "sha256": "413cf965aa1bbadfa8d5c81652ba020661ad4bc1e7f9a119824b9ab13c5037a9"
+      "sha256": "85dddfc09d7002fedc293411d50ca41a0e73ee5eb4e323025ac6a04faac2795e"
     },
     "docs/media/kld_vs_weight_size_991.png": {
       "bytes": 76298,
@@ -115,12 +115,12 @@
       "sha256": "e1ba915f44ff7f074b2f48e156caec62978d3f4dcd9c530efd8d0ece0b3efb49"
     },
     "docs/media/nvidia_10yr_and_batch.png": {
-      "bytes": 125292,
-      "sha256": "cc4f43115356fa97ec41ee79b2d2bb406ca2abf4061db85438e3d78ed98a9996"
+      "bytes": 125680,
+      "sha256": "6b732d14cda5a0a1c150ebee394bbd8bc5f7c84c88700fc4db224174125e9be1"
     },
     "docs/media/nvidia_10yr_and_batch.svg": {
       "bytes": 5475,
-      "sha256": "c185a92a5626fe394c86f435bebc0f1c47991577327ea8543304663ef90cde59"
+      "sha256": "b0161cc60d90a115d863439030d0be1c67f5eebf0ec333405d07c1876f3980a7"
     },
     "docs/media/qwen38_27b_and_177b_packs_and_speed.png": {
       "bytes": 78831,
