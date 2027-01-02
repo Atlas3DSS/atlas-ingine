@@ -217,6 +217,7 @@ target_sources(ingine_core PRIVATE
   stack_opt_runtime.cpp
   sealed_loop_kv.cpp
   speculative_cascade.cpp
+  tenet_vm.cpp
   thermal_kv_multi.cpp
   visual_diphthongs.cpp
   wave37_contracts.cpp

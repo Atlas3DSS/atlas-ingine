@@ -26,6 +26,7 @@
 #include "ingine/robot_glass_gate.h"
 #include "ingine/speculative_cascade.h"
 #include "ingine/stack_opt_runtime.h"
+#include "ingine/tenet_vm.h"
 #include "ingine/visual_diphthongs.h"
 #include "ingine/wave37_contracts.h"
 #include "ingine/weyl_a2_container.h"
@@ -548,6 +549,34 @@ int main(int argc, char** argv) {
       }
       const auto p = ingine::wave37::run_speculative_cascade_preset(q);
       std::cout << ingine::wave37::emit_speculative_cascade_json(p).dump(2) << '\n';
+      return 0;
+    }
+    if (cmd == "--tenet-vm") {
+      ingine::wave37::TenetVmQuery q;
+      bool seen_enabled = false;
+      for (int i = 2; i < argc; ++i) {
+        const std::string_view arg = argv[i];
+        if (arg == "--scenario" && i + 1 < argc) q.scenario = argv[++i];
+        else if (arg == "--enabled" && i + 1 < argc) {
+          if (seen_enabled) throw std::invalid_argument("duplicate --enabled");
+          seen_enabled = true;
+          const std::string_view v = argv[++i];
+          if (v == "1" || v == "true") q.enabled = true;
+          else if (v == "0" || v == "false") q.enabled = false;
+          else throw std::invalid_argument("enabled must be 0|1|false|true");
+        } else if (arg == "--seam-decay-shift" && i + 1 < argc) {
+          q.seam_decay_shift = std::stoi(argv[++i]);
+        } else if (arg == "--ticks-phase-a" && i + 1 < argc) {
+          q.ticks_phase_a = std::stoi(argv[++i]);
+        } else if (arg == "--ticks-phase-b" && i + 1 < argc) {
+          q.ticks_phase_b = std::stoi(argv[++i]);
+        } else {
+          std::cerr << "Unknown --tenet-vm option: " << arg << '\n';
+          return 2;
+        }
+      }
+      const auto p = ingine::wave37::run_tenet_vm_preset(q);
+      std::cout << ingine::wave37::emit_tenet_vm_json(p).dump(2) << '\n';
       return 0;
     }
     if (cmd == "--atlas-learner-fixtures") {
