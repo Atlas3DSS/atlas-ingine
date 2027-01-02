@@ -36,6 +36,7 @@ LOCKED_PRIOR_SCHEMAS = {
     "visual-diphthongs.schema.json": "8cd2f01dceef",
 }
 
+EXPECTED_SNAPSHOT_SHA256 = "1a915cf4fa71028ec32830252ec7b8fcc1361096d91c408c8bc6363a35f5b34d"
 EXPECTED_REF_SHA256 = {
     "README.md": "a49450fa5b150390dcd3ba2b52b4847edace3d400f6ad0dc37b1eaa55f80e26f",
     "atlas_learner.py": "6f6206d1a40f2bb441cd975f2a2a0ba859255e4159102b466c08f541709927b2",
@@ -52,25 +53,31 @@ def verify_prior_schemas_untouched() -> None:
     schemas_dir = REPO_ROOT / "schemas"
     for name, expected_prefix in LOCKED_PRIOR_SCHEMAS.items():
         p = schemas_dir / name
-        assert p.is_file(), f"Missing prior locked schema: {name}"
+        if not (p.is_file()):
+            raise AssertionError(f"Missing prior locked schema: {name}")
         got = sha256_file(p)
-        assert got.startswith(expected_prefix), f"Locked schema mutated: {name} got={got[:12]} exp={expected_prefix}"
+        if not (got.startswith(expected_prefix)):
+            raise AssertionError(f"Locked schema mutated: {name} got={got[:12]} exp={expected_prefix}")
 
 
 def verify_verbatim_chemistry_reference() -> None:
     for name, exp_sha in EXPECTED_REF_SHA256.items():
         p = REF_DIR / name
-        assert p.is_file(), f"Missing verbatim chemistry reference: {name}"
+        if not (p.is_file()):
+            raise AssertionError(f"Missing verbatim chemistry reference: {name}")
         got = sha256_file(p)
-        assert got == exp_sha, f"Reference mismatch on {name}: got={got} exp={exp_sha}"
+        if got != exp_sha:
+            raise AssertionError(f"Reference mismatch on {name}: got={got} exp={exp_sha}")
     proc = subprocess.run(
         [sys.executable, "-B", "-W", "error", "-m", "unittest", "discover", "-s", str(REF_DIR), "-p", "test_*.py"],
         capture_output=True,
         text=True,
         check=False,
     )
-    assert proc.returncode == 0, f"Upstream test_learner.py failed: {proc.stderr}"
-    assert "Ran 10 tests" in proc.stderr and "OK" in proc.stderr
+    if proc.returncode != 0:
+        raise AssertionError(f"Upstream test_learner.py failed: {proc.stderr}")
+    if not ("Ran 10 tests" in proc.stderr and "OK" in proc.stderr):
+        raise AssertionError
 
 
 def run_cli(emitter: pathlib.Path, args: list[str], stdin_data: str | None = None, expect_ok: bool = True) -> str:
@@ -82,9 +89,11 @@ def run_cli(emitter: pathlib.Path, args: list[str], stdin_data: str | None = Non
         check=False,
     )
     if expect_ok:
-        assert proc.returncode == 0, f"CLI failed ({args}): rc={proc.returncode} stderr={proc.stderr}"
+        if proc.returncode != 0:
+            raise AssertionError(f"CLI failed ({args}): rc={proc.returncode} stderr={proc.stderr}")
         return proc.stdout
-    assert proc.returncode != 0, f"Expected CLI failure for {args}, got rc=0 stdout={proc.stdout[:200]}"
+    if proc.returncode == 0:
+        raise AssertionError(f"Expected CLI failure for {args}, got rc=0 stdout={proc.stdout[:200]}")
     return proc.stderr
 
 
@@ -103,31 +112,38 @@ def main() -> int:
     validator = jsonschema.Draft202012Validator(schema)
 
     ref_fixtures = json.loads((REF_DIR / "fixtures.json").read_text(encoding="utf-8"))
-    assert len(ref_fixtures) == 6
+    if len(ref_fixtures) != 6:
+        raise AssertionError
 
     # 1. C++20 CLI --atlas-learner-fixtures MUST match chemistry fixtures.json identically.
     cpp_fixtures_raw = run_cli(emitter, ["--atlas-learner-fixtures"], expect_ok=True)
     cpp_fixtures = json.loads(cpp_fixtures_raw)
-    assert cpp_fixtures == ref_fixtures, "C++ fixtures diverge from the pinned reference"
+    if cpp_fixtures != ref_fixtures:
+        raise AssertionError("C++ fixtures diverge from the pinned reference")
 
     for idx, fix in enumerate(cpp_fixtures):
         validator.validate(fix)
         # Strict literal bool check (preflight compatibility catch)
         for bk in ("support", "opposition", "all_positive", "certifies_zero_unknowns"):
-            assert type(fix[bk]) is bool, f"Fixture {idx} field {bk} is not literal bool"
+            if type(fix[bk]) is not bool:
+                raise AssertionError(f"Fixture {idx} field {bk} is not literal bool")
         # Python decode() parity
-        assert atlas_learner.decode(json.dumps(fix)) == fix
+        if atlas_learner.decode(json.dumps(fix)) != fix:
+            raise AssertionError
         # C++ decode-stdin parity
         cpp_dec = json.loads(run_cli(emitter, ["--atlas-learner-decode-stdin"], stdin_data=json.dumps(fix)))
-        assert cpp_dec == fix
+        if cpp_dec != fix:
+            raise AssertionError
         # C++ cell-stdin parity from raw {scope, samples}
         raw_in = {
             "scope": fix["scope"],
             "samples": [{"seed": r["seed"], "x": r["x"], "y": r["y"]} for r in fix["samples"]],
         }
         cpp_built = json.loads(run_cli(emitter, ["--atlas-learner-cell-stdin"], stdin_data=json.dumps(raw_in)))
-        assert cpp_built == fix
-        assert atlas_learner.cell(raw_in) == fix
+        if cpp_built != fix:
+            raise AssertionError
+        if atlas_learner.cell(raw_in) != fix:
+            raise AssertionError
 
     # 2. Pivot-vs-straight multi-step path_delta parity (no 45-degree slope cutoff).
     scope0 = ref_fixtures[0]["scope"]
@@ -141,9 +157,11 @@ def main() -> int:
                 stdin_data=json.dumps({"scope": scope0, "seed": 1, "steps": steps}),
             )
         )
-        assert cpp_res == py_res
+        if cpp_res != py_res:
+            raise AssertionError
         validator.validate(cpp_res)
-        assert atlas_learner.decode(json.dumps(cpp_res)) == cpp_res
+        if atlas_learner.decode(json.dumps(cpp_res)) != cpp_res:
+            raise AssertionError
 
     # Overflow path_delta rejected by both Python and C++.
     run_cli(
@@ -161,26 +179,42 @@ def main() -> int:
                 ["--atlas-learner-ephemeral-probe", "--consumer", consumer, "--enabled", enabled_flag],
             )
             probe = json.loads(probe_raw)
-            assert probe["wire_schema"] == "atlas.learner.v1"
-            assert isinstance(probe["upstream_snapshot"], str) and probe["upstream_snapshot"]
-            assert probe["default_enabled"] is False
-            assert probe["live_traffic_activation"] is False
-            assert probe["persistence"] == "none"
-            assert probe["certifies_zero_unknowns"] is False
-            assert probe["gpu_count"] == 0
-            assert probe["external_api_calls"] == 0
+            if probe["wire_schema"] != "atlas.learner.v1":
+                raise AssertionError
+            if hashlib.sha256(probe["upstream_snapshot"].encode()).hexdigest() != EXPECTED_SNAPSHOT_SHA256:
+                raise AssertionError("Learner provenance differs from the pinned reference")
+            if probe["default_enabled"] is not False:
+                raise AssertionError
+            if probe["live_traffic_activation"] is not False:
+                raise AssertionError
+            if probe["persistence"] != "none":
+                raise AssertionError
+            if probe["certifies_zero_unknowns"] is not False:
+                raise AssertionError
+            if probe["gpu_count"] != 0:
+                raise AssertionError
+            if probe["external_api_calls"] != 0:
+                raise AssertionError
             for cell_key in ("step1_pivot_cell", "full_pivot_cell"):
                 validator.validate(probe[cell_key])
-                assert atlas_learner.decode(json.dumps(probe[cell_key])) == probe[cell_key]
+                if atlas_learner.decode(json.dumps(probe[cell_key])) != probe[cell_key]:
+                    raise AssertionError
             if enabled_flag == "0":
-                assert probe["trace"]["tick0_observed"] is False
-                assert probe["trace"]["retained_signs_at_tick2"] == 0
+                if probe["trace"]["tick0_observed"] is not False:
+                    raise AssertionError
+                if probe["trace"]["retained_signs_at_tick2"] != 0:
+                    raise AssertionError
             else:
-                assert probe["trace"]["tick0_observed"] is True
-                assert probe["trace"]["tick1_observed"] is True
-                assert probe["trace"]["retained_signs_at_tick2"] == 2
-                assert probe["trace"]["post_disconnect_enabled"] is False
-                assert probe["trace"]["post_disconnect_retained_signs"] == 0
+                if probe["trace"]["tick0_observed"] is not True:
+                    raise AssertionError
+                if probe["trace"]["tick1_observed"] is not True:
+                    raise AssertionError
+                if probe["trace"]["retained_signs_at_tick2"] != 2:
+                    raise AssertionError
+                if probe["trace"]["post_disconnect_enabled"] is not False:
+                    raise AssertionError
+                if probe["trace"]["post_disconnect_retained_signs"] != 0:
+                    raise AssertionError
             if out_dir is not None:
                 out_dir.mkdir(parents=True, exist_ok=True)
                 (out_dir / f"atlas_learner_probe_{consumer}_en{enabled_flag}.json").write_text(
@@ -215,7 +249,8 @@ def main() -> int:
         bad = copy.deepcopy(valid_s0)
         mutator(bad)
         errs = list(validator.iter_errors(bad))
-        assert errs, f"Negative schema vector unexpectedly PASSED: {label}"
+        if not (errs):
+            raise AssertionError(f"Negative schema vector unexpectedly PASSED: {label}")
         # C++ decode-stdin MUST also reject every single one!
         run_cli(emitter, ["--atlas-learner-decode-stdin"], stdin_data=json.dumps(bad), expect_ok=False)
 

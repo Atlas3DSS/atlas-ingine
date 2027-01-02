@@ -236,14 +236,21 @@ def _self_test() -> None:
         ],
     )
     rep = TwinGymReport("self_test", "verify M83 schema", [cat]).build()
-    assert rep["certifies_zero_unknowns"] is False
-    assert rep["summary"]["categories_with_useful_bounds"] == 1
-    assert rep["summary"]["total_brined_nogoods"] == 1
+    if rep["certifies_zero_unknowns"] is not False:
+        raise AssertionError
+    if rep["summary"]["categories_with_useful_bounds"] != 1:
+        raise AssertionError
+    if rep["summary"]["total_brined_nogoods"] != 1:
+        raise AssertionError
     env = rep["categories"][0]["envelope"]
-    assert env["best_plausible"] == -420.0
-    assert env["worst_plausible"] == -80.0
-    assert env["mp_favorable"] == -200.0
-    assert env["mp_conservative"] == -80.0
+    if env["best_plausible"] != -420.0:
+        raise AssertionError
+    if env["worst_plausible"] != -80.0:
+        raise AssertionError
+    if env["mp_favorable"] != -200.0:
+        raise AssertionError
+    if env["mp_conservative"] != -80.0:
+        raise AssertionError
     print("ATLAS_FLEA_TWIN_GYM_SELF_TEST_OK")
 
 

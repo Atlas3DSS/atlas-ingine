@@ -35,7 +35,8 @@ def sha12(p: Path) -> str:
 def main(argv: list[str]) -> int:
     for rel, expected in IMMUTABLE_PRIOR_SCHEMAS.items():
         got = sha12(REPO_ROOT / rel)
-        assert got == expected, f"Prior schema mutated: {rel} got={got} expected={expected}"
+        if got != expected:
+            raise AssertionError(f"Prior schema mutated: {rel} got={got} expected={expected}")
 
     schema = json.loads(SCHEMA_PATH.read_text(encoding="utf-8"))
     jsonschema.Draft202012Validator.check_schema(schema)
@@ -62,7 +63,8 @@ def main(argv: list[str]) -> int:
         "compression_ratio_vs_fp16": 1.0,
         "toggle_off_max_abs_diff": 0.0,
     }
-    assert list(val.iter_errors(off_vec)) == []
+    if list(val.iter_errors(off_vec)) != []:
+        raise AssertionError
 
     # Must reject Toggle-OFF with non-FP16 mode, Toggle-OFF with nonzero diff, certifies=True, extra prop
     for bad in (
@@ -72,12 +74,14 @@ def main(argv: list[str]) -> int:
         dict(off_vec, kv_write_required=False),
         dict(off_vec, unexpected_key=1),
     ):
-        assert list(val.iter_errors(bad)), f"Expected schema rejection for {bad}"
+        if not (list(val.iter_errors(bad))):
+            raise AssertionError(f"Expected schema rejection for {bad}")
 
     if len(argv) >= 2:
         receipt = json.loads(Path(argv[1]).read_text(encoding="utf-8"))
         errs = list(val.iter_errors(receipt))
-        assert not errs, f"Receipt failed schema validation: {errs}"
+        if errs:
+            raise AssertionError(f"Receipt failed schema validation: {errs}")
 
     print("test_sealed_loop_kv_schema: PASS (11/11 prior schemas intact, Draft 2020-12 schema PASS)")
     return 0

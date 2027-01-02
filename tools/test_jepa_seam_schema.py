@@ -113,46 +113,67 @@ def main() -> int:
     if cli is not None:
         # Default OFF probe
         r_off = _run_cli(cli, ["--jepa-seam-probe"])
-        assert r_off.returncode == 0, r_off.stderr
+        if r_off.returncode != 0:
+            raise AssertionError(r_off.stderr)
         p_off = json.loads(r_off.stdout)
-        assert p_off["default_off"] is True and p_off["toggle_off_exact_diff"] == 0.0
-        assert p_off["private_eval_enabled"] is False
-        assert p_off["live_activation"] is False
-        assert p_off["default_off_identity_preserved"] is True
-        assert p_off["predictor_invoked"] is False
-        assert p_off["prediction"] is None
-        assert p_off["raw_tensors_on_telemetry"] is False
+        if not (p_off["default_off"] is True and p_off["toggle_off_exact_diff"] == 0.0):
+            raise AssertionError
+        if p_off["private_eval_enabled"] is not False:
+            raise AssertionError
+        if p_off["live_activation"] is not False:
+            raise AssertionError
+        if p_off["default_off_identity_preserved"] is not True:
+            raise AssertionError
+        if p_off["predictor_invoked"] is not False:
+            raise AssertionError
+        if p_off["prediction"] is not None:
+            raise AssertionError
+        if p_off["raw_tensors_on_telemetry"] is not False:
+            raise AssertionError
         for item in p_off["decisions"]:
             validator.validate(item["wire_decision"])
-            assert item["effective_selected"] == item["wire_decision"]["reference"]
-            assert item["used_challenger"] is False
+            if item["effective_selected"] != item["wire_decision"]["reference"]:
+                raise AssertionError
+            if item["used_challenger"] is not False:
+                raise AssertionError
+
+        for flags in (["--enabled", "maybe"], ["--enabled", "1", "--enabled", "0"]):
+            if _run_cli(cli, ["--jepa-seam-probe", *flags]).returncode == 0:
+                raise AssertionError(f"Ambiguous activation accepted: {flags}")
 
         # Opt-in eval probe + exact byte-for-byte LE float32 SHA-256 cross-parity
         r_on = _run_cli(cli, ["--jepa-seam-probe", "--enabled", "1"])
-        assert r_on.returncode == 0, r_on.stderr
+        if r_on.returncode != 0:
+            raise AssertionError(r_on.stderr)
         p_on = json.loads(r_on.stdout)
-        assert p_on["private_eval_enabled"] is True
-        assert p_on["live_activation"] is False
-        assert p_on["predictor_invoked"] is True
+        if p_on["private_eval_enabled"] is not True:
+            raise AssertionError
+        if p_on["live_activation"] is not False:
+            raise AssertionError
+        if p_on["predictor_invoked"] is not True:
+            raise AssertionError
         validator.validate(p_on["prediction"])
-        assert p_on["prediction"]["context_sha256"] == ctx_sha, (
-            f"context_sha256 mismatch: cpp={p_on['prediction']['context_sha256']} py={ctx_sha}"
-        )
-        assert p_on["prediction"]["prediction_sha256"] == pred_sha, (
-            f"prediction_sha256 mismatch: cpp={p_on['prediction']['prediction_sha256']} py={pred_sha}"
-        )
+        if p_on["prediction"]["context_sha256"] != ctx_sha:
+            raise AssertionError(f"context_sha256 mismatch: cpp={p_on['prediction']['context_sha256']} py={ctx_sha}")
+        if p_on["prediction"]["prediction_sha256"] != pred_sha:
+            raise AssertionError(f"prediction_sha256 mismatch: cpp={p_on['prediction']['prediction_sha256']} py={pred_sha}")
 
         # Decode stdin roundtrip + negative rejection
         r_dec = _run_cli(cli, ["--jepa-decision-decode-stdin"], json.dumps(valid_decision))
-        assert r_dec.returncode == 0, r_dec.stderr
-        assert json.loads(r_dec.stdout) == valid_decision
+        if r_dec.returncode != 0:
+            raise AssertionError(r_dec.stderr)
+        if json.loads(r_dec.stdout) != valid_decision:
+            raise AssertionError
 
         r_bad = _run_cli(cli, ["--jepa-decision-decode-stdin"], json.dumps(bad_live))
-        assert r_bad.returncode != 0, "C++20 CLI must reject live_activation=True"
+        if r_bad.returncode == 0:
+            raise AssertionError("C++20 CLI must reject live_activation=True")
 
         r_ctx = _run_cli(cli, ["--jepa-context-decode-stdin"], json.dumps(valid_context))
-        assert r_ctx.returncode == 0, r_ctx.stderr
-        assert json.loads(r_ctx.stdout) == valid_context
+        if r_ctx.returncode != 0:
+            raise AssertionError(r_ctx.stderr)
+        if json.loads(r_ctx.stdout) != valid_context:
+            raise AssertionError
 
         # Hash raw LE float32 binary files via CLI and verify exact match
         with tempfile.TemporaryDirectory() as td:
@@ -163,13 +184,15 @@ def main() -> int:
             r_hash = _run_cli(
                 cli, ["--jepa-hash-f32-buffers", model_sha, str(c_path), str(p_path)]
             )
-            assert r_hash.returncode == 0, r_hash.stderr
+            if r_hash.returncode != 0:
+                raise AssertionError(r_hash.stderr)
             out_pred = json.loads(r_hash.stdout)
             validator.validate(out_pred)
-            assert out_pred == valid_prediction
+            if out_pred != valid_prediction:
+                raise AssertionError
 
         # 4. Optional cross-parity against official immutable atlas-jepa/jepa-gym snapshot
-        if jepa_gym_snap is not None and jepa_gym_snap.exists():
+        if jepa_gym_snap is not None:
             import os
 
             decisions = json.loads((jepa_gym_snap / "decisions.json").read_text(encoding="utf-8"))
@@ -179,27 +202,33 @@ def main() -> int:
             cost_cells = json.loads((jepa_gym_snap / "cost_cells.json").read_text(encoding="utf-8"))
 
             pinned_model = "fa41da08820ea01a19d9dcdd1a0699d22e75b6fb7dfe0df3c61bc9bdf3fadbda"
-            assert len(decisions) == 4 and len(parity["decision_pins"]) == 4
-            assert len(contexts) == 4 and len(predictions) == 4 and len(cost_cells) == 4
+            if not (len(decisions) == 4 and len(parity["decision_pins"]) == 4):
+                raise AssertionError
+            if not (len(contexts) == 4 and len(predictions) == 4 and len(cost_cells) == 4):
+                raise AssertionError
 
             for dec, pin in zip(decisions, parity["decision_pins"]):
                 validator.validate(dec)
                 canon = json.dumps(dec, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()
-                assert hashlib.sha256(canon).hexdigest() == pin
+                if hashlib.sha256(canon).hexdigest() != pin:
+                    raise AssertionError
                 r = _run_cli(
                     cli,
                     ["--jepa-decision-decode-stdin", "--pin-model", pinned_model, "--pin-decision", pin],
                     json.dumps(dec),
                 )
-                assert r.returncode == 0, f"decision pin check failed: {r.stderr}"
-                assert json.loads(r.stdout) == dec
+                if r.returncode != 0:
+                    raise AssertionError(f"decision pin check failed: {r.stderr}")
+                if json.loads(r.stdout) != dec:
+                    raise AssertionError
                 # Wrong decision pin MUST fail closed
                 r_bad_pin = _run_cli(
                     cli,
                     ["--jepa-decision-decode-stdin", "--pin-model", pinned_model, "--pin-decision", "0" * 64],
                     json.dumps(dec),
                 )
-                assert r_bad_pin.returncode != 0, "wrong decision pin must fail closed"
+                if r_bad_pin.returncode == 0:
+                    raise AssertionError("wrong decision pin must fail closed")
 
             env = dict(os.environ)
             env["OPENBLAS_NUM_THREADS"] = "1"
@@ -208,8 +237,10 @@ def main() -> int:
                 validator.validate(ctx)
                 validator.validate(exp_pred)
                 rc = _run_cli(cli, ["--jepa-context-decode-stdin", "--pin-model", pinned_model], json.dumps(ctx))
-                assert rc.returncode == 0, f"context {idx} C++ decode failed: {rc.stderr}"
-                assert json.loads(rc.stdout) == ctx
+                if rc.returncode != 0:
+                    raise AssertionError(f"context {idx} C++ decode failed: {rc.stderr}")
+                if json.loads(rc.stdout) != ctx:
+                    raise AssertionError
 
                 # Pipe context through pinned CPU jepa_gym.py stdin -> validate with C++20 prediction decoder!
                 rg = subprocess.run(
@@ -220,13 +251,17 @@ def main() -> int:
                     env=env,
                     check=False,
                 )
-                assert rg.returncode == 0, f"jepa_gym.py row {idx} failed: {rg.stderr}"
+                if rg.returncode != 0:
+                    raise AssertionError(f"jepa_gym.py row {idx} failed: {rg.stderr}")
                 got_pred = json.loads(rg.stdout)
-                assert got_pred == exp_pred, f"row {idx} prediction mismatch"
+                if got_pred != exp_pred:
+                    raise AssertionError(f"row {idx} prediction mismatch")
 
                 rp = _run_cli(cli, ["--jepa-prediction-decode-stdin", "--pin-model", pinned_model], rg.stdout)
-                assert rp.returncode == 0, f"prediction {idx} C++ decode failed: {rp.stderr}"
-                assert json.loads(rp.stdout) == exp_pred
+                if rp.returncode != 0:
+                    raise AssertionError(f"prediction {idx} C++ decode failed: {rp.stderr}")
+                if json.loads(rp.stdout) != exp_pred:
+                    raise AssertionError
 
             # Cross-validate cost_cells.json against locked atlas.learner.v1 schema if present in sibling worktree
             learner_schema = REPO_ROOT.parent / "atlas-learner-v1" / "schemas" / "atlas-learner.schema.json"
@@ -234,12 +269,14 @@ def main() -> int:
                 lv = jsonschema.Draft202012Validator(json.loads(learner_schema.read_text(encoding="utf-8")))
                 for cell in cost_cells:
                     lv.validate(cell)
-                    assert cell["scope"]["unit"] == "microseconds"
-                    assert cell["certifies_zero_unknowns"] is False
+                    if cell["scope"]["unit"] != "microseconds":
+                        raise AssertionError
+                    if cell["certifies_zero_unknowns"] is not False:
+                        raise AssertionError
 
             # 5. Live C-ABI ctypes callback verification using yan's REAL Predictor().tensors()!
             lib_path = pathlib.Path(sys.argv[3]) if len(sys.argv) > 3 else None
-            if lib_path is not None and lib_path.exists():
+            if lib_path is not None:
                 import ctypes
                 import importlib.util
                 import numpy as np
@@ -309,17 +346,18 @@ def main() -> int:
                     rc_off = lib.ingine_jepa_execute_cpu_seam_c(
                         raw_ctx, len(raw_ctx), pin_bytes, 0, real_cb, None, out_buf, len(out_buf)
                     )
-                    assert rc_off == 0 and out_buf.value == b"null" and calls["n"] == before, (
-                        f"row {idx} OFF must not invoke real callback"
-                    )
+                    if not (rc_off == 0 and out_buf.value == b"null" and calls["n"] == before):
+                        raise AssertionError(f"row {idx} OFF must not invoke real callback")
 
                     rc_on = lib.ingine_jepa_execute_cpu_seam_c(
                         raw_ctx, len(raw_ctx), pin_bytes, 1, real_cb, None, out_buf, len(out_buf)
                     )
-                    assert rc_on == 0 and calls["n"] == before + 1, f"row {idx} ON failed rc={rc_on}"
+                    if not (rc_on == 0 and calls["n"] == before + 1):
+                        raise AssertionError(f"row {idx} ON failed rc={rc_on}")
                     got = json.loads(out_buf.value.decode("utf-8"))
                     validator.validate(got)
-                    assert got == exp_pred, f"row {idx} C-ABI real callback hash mismatch: {got} != {exp_pred}"
+                    if got != exp_pred:
+                        raise AssertionError(f"row {idx} C-ABI real callback hash mismatch: {got} != {exp_pred}")
 
                 # Verify C-ABI outer decision resolver (OFF always reference; ON matches 4/4 T/F/B/U; wrong pin fails)
                 sel_buf = ctypes.create_string_buffer(128)
@@ -328,15 +366,18 @@ def main() -> int:
                     rc_off = lib.ingine_jepa_resolve_decision_c(
                         raw_dec, len(raw_dec), pin_bytes, pin.encode("ascii"), 0, sel_buf, len(sel_buf)
                     )
-                    assert rc_off == 0 and sel_buf.value.decode("utf-8") == dec["reference"]
+                    if not (rc_off == 0 and sel_buf.value.decode("utf-8") == dec["reference"]):
+                        raise AssertionError
                     rc_on = lib.ingine_jepa_resolve_decision_c(
                         raw_dec, len(raw_dec), pin_bytes, pin.encode("ascii"), 1, sel_buf, len(sel_buf)
                     )
-                    assert rc_on == 0 and sel_buf.value.decode("utf-8") == dec["selected"]
+                    if not (rc_on == 0 and sel_buf.value.decode("utf-8") == dec["selected"]):
+                        raise AssertionError
                     rc_bad = lib.ingine_jepa_resolve_decision_c(
                         raw_dec, len(raw_dec), pin_bytes, (b"0" * 64), 1, sel_buf, len(sel_buf)
                     )
-                    assert rc_bad != 0, "wrong decision pin must fail in C ABI"
+                    if rc_bad == 0:
+                        raise AssertionError("wrong decision pin must fail in C ABI")
 
                 print(f"JEPA_C_ABI_REAL_PREDICTOR_PARITY_OK calls={calls['n']} rows=4/4 off_invocations=0")
 

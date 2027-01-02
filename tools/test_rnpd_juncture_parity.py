@@ -54,11 +54,14 @@ def sha256_prefix12(path: Path) -> str:
 
 
 def test_immutable_hashes() -> None:
-    assert sha256_prefix12(HEADER_RNPD) == EXPECTED_HEADER_SHA12, sha256_prefix12(HEADER_RNPD)
-    assert sha256_prefix12(SCHEMA_RNPD) == EXPECTED_SCHEMA_SHA12, sha256_prefix12(SCHEMA_RNPD)
+    if sha256_prefix12(HEADER_RNPD) != EXPECTED_HEADER_SHA12:
+        raise AssertionError(sha256_prefix12(HEADER_RNPD))
+    if sha256_prefix12(SCHEMA_RNPD) != EXPECTED_SCHEMA_SHA12:
+        raise AssertionError(sha256_prefix12(SCHEMA_RNPD))
     for rel, expected in IMMUTABLE_PRIOR_SCHEMAS.items():
         got = sha256_prefix12(REPO_ROOT / rel)
-        assert got == expected, f"Immutable schema drifted: {rel} got={got} expected={expected}"
+        if got != expected:
+            raise AssertionError(f"Immutable schema drifted: {rel} got={got} expected={expected}")
 
 
 def test_c99_c11_cpp20_compile_both_orders(tmp: Path) -> None:
@@ -204,7 +207,8 @@ def pack_frame(
         epoch, step_i, step_n, dim, rank, bounces, rejects,
         drift, viol, lt, off_diff, seam,
     )
-    assert len(raw) == 64
+    if len(raw) != 64:
+        raise AssertionError
     return raw
 
 
@@ -236,7 +240,8 @@ def pack_desc(
         cell, n_elem, dim, rank, stride, bands, n_barriers,
         wl_lo, wl_hi, p_lo, p_hi, vflags, seam,
     )
-    assert len(raw) == 64
+    if len(raw) != 64:
+        raise AssertionError
     return raw
 
 
@@ -261,33 +266,45 @@ def test_ctypes_wire_and_m92_parity(lib: ctypes.CDLL) -> None:
     # H1: 0, 61, 62 scalars -> -206, -206, 0 with has_sidecar=0
     f_off = pack_frame(toggle=0, m92=0, domain=0, dim=31, rank=6)
     d_off = pack_desc(domain=0, dtype=1, cov=0, n_elem=2, dim=31, rank=6)
-    assert lib.shim_validate_pair_wire(f_off, d_off, 0, 0) == -206
-    assert lib.shim_validate_pair_wire(f_off, d_off, 61, 0) == -206
-    assert lib.shim_validate_pair_wire(f_off, d_off, 62, 0) == 0
+    if lib.shim_validate_pair_wire(f_off, d_off, 0, 0) != -206:
+        raise AssertionError
+    if lib.shim_validate_pair_wire(f_off, d_off, 61, 0) != -206:
+        raise AssertionError
+    if lib.shim_validate_pair_wire(f_off, d_off, 62, 0) != 0:
+        raise AssertionError
 
     # H2: Persona f32[N,24] bit 1 enforcement
     f_p = pack_frame(toggle=0, m92=0, domain=1, dim=24, rank=0)
     d_p_bad = pack_desc(domain=1, dtype=0, cov=0, n_elem=4, dim=24, rank=0, vflags=0)
     d_p_ok = pack_desc(domain=1, dtype=0, cov=0, n_elem=4, dim=24, rank=0, vflags=(1 << 1))
     req = ctypes.c_uint64(0)
-    assert lib.shim_validate_desc_wire(d_p_bad, ctypes.byref(req)) == -22
-    assert lib.shim_validate_pair_wire(f_p, d_p_bad, 96, 1) == -122
-    assert lib.shim_validate_pair_wire(f_p, d_p_ok, 96, 0) == -205
-    assert lib.shim_validate_pair_wire(f_p, d_p_ok, 96, 1) == 0
+    if lib.shim_validate_desc_wire(d_p_bad, ctypes.byref(req)) != -22:
+        raise AssertionError
+    if lib.shim_validate_pair_wire(f_p, d_p_bad, 96, 1) != -122:
+        raise AssertionError
+    if lib.shim_validate_pair_wire(f_p, d_p_ok, 96, 0) != -205:
+        raise AssertionError
+    if lib.shim_validate_pair_wire(f_p, d_p_ok, 96, 1) != 0:
+        raise AssertionError
 
     # H3: BOTH without bubble (-18), active ISOTROPIC_OFF (-207), active barrier mismatch (-208)
-    assert lib.shim_validate_frame_wire(pack_frame(toggle=1, m92=3, flags=0)) == -18
-    assert lib.shim_validate_frame_wire(pack_frame(toggle=1, m92=3, flags=1)) == 0
+    if lib.shim_validate_frame_wire(pack_frame(toggle=1, m92=3, flags=0)) != -18:
+        raise AssertionError
+    if lib.shim_validate_frame_wire(pack_frame(toggle=1, m92=3, flags=1)) != 0:
+        raise AssertionError
     f_on = pack_frame(toggle=1, m92=2, flags=0, domain=0, dim=31, rank=6)
-    assert lib.shim_validate_pair_wire(
+    if not (lib.shim_validate_pair_wire(
         f_on, pack_desc(domain=0, dtype=1, cov=0, bflags=1, n_barriers=1, n_elem=2, dim=31, rank=6), 62, 0
-    ) == -207
-    assert lib.shim_validate_pair_wire(
+    ) == -207):
+        raise AssertionError
+    if not (lib.shim_validate_pair_wire(
         f_on, pack_desc(domain=0, dtype=1, cov=1, bflags=1, n_barriers=0, n_elem=2, dim=31, rank=6), 62, 0
-    ) == -208
-    assert lib.shim_validate_pair_wire(
+    ) == -208):
+        raise AssertionError
+    if not (lib.shim_validate_pair_wire(
         f_on, pack_desc(domain=0, dtype=1, cov=1, bflags=1, n_barriers=1, n_elem=2, dim=31, rank=6), 62, 0
-    ) == 0
+    ) == 0):
+        raise AssertionError
 
     # Bit-exact LE64 roundtrip through C11 structs
     f_leaf = pack_frame(
@@ -304,11 +321,16 @@ def test_ctypes_wire_and_m92_parity(lib: ctypes.CDLL) -> None:
     out_d = ctypes.create_string_buffer(64)
     lib.shim_roundtrip_frame(f_leaf, out_f)
     lib.shim_roundtrip_desc(d_leaf, out_d)
-    assert out_f.raw == f_leaf
-    assert out_d.raw == d_leaf
-    assert lib.shim_validate_pair_wire(f_leaf, d_leaf, 450, 0) == -205
-    assert lib.shim_validate_pair_wire(f_leaf, d_leaf, 449, 1) == -206
-    assert lib.shim_validate_pair_wire(f_leaf, d_leaf, 450, 1) == 0
+    if out_f.raw != f_leaf:
+        raise AssertionError
+    if out_d.raw != d_leaf:
+        raise AssertionError
+    if lib.shim_validate_pair_wire(f_leaf, d_leaf, 450, 0) != -205:
+        raise AssertionError
+    if lib.shim_validate_pair_wire(f_leaf, d_leaf, 449, 1) != -206:
+        raise AssertionError
+    if lib.shim_validate_pair_wire(f_leaf, d_leaf, 450, 1) != 0:
+        raise AssertionError
 
     # H4: BOTANICA_LEAF B=0, ndim=2, D!=3*B (B=14 w/ D=45, B=15 w/ D=3) -> desc -23 / pair -123
     for d_bad in (
@@ -325,13 +347,16 @@ def test_ctypes_wire_and_m92_parity(lib: ctypes.CDLL) -> None:
             bands=14, n_barriers=1, wl_lo=400.0, wl_hi=2400.0, vflags=(1 << 2) | (1 << 3), seam=0xDEADBEEFCAFEBABE,
         ),
     ):
-        assert lib.shim_validate_desc_wire(d_bad, ctypes.byref(req)) == -23
-        assert lib.shim_validate_pair_wire(f_leaf, d_bad, 450, 1) == -123
+        if lib.shim_validate_desc_wire(d_bad, ctypes.byref(req)) != -23:
+            raise AssertionError
+        if lib.shim_validate_pair_wire(f_leaf, d_bad, 450, 1) != -123:
+            raise AssertionError
     d_bad_d3 = pack_desc(
         domain=3, dtype=1, cov=1, bflags=(1 << 3), ndim=3, n_elem=10, dim=3, rank=1,
         bands=15, n_barriers=1, wl_lo=400.0, wl_hi=2400.0, vflags=(1 << 2) | (1 << 3),
     )
-    assert lib.shim_validate_desc_wire(d_bad_d3, ctypes.byref(req)) == -23
+    if lib.shim_validate_desc_wire(d_bad_d3, ctypes.byref(req)) != -23:
+        raise AssertionError
 
     # Exhaustive 512/512 M92 parity vs Python reference oracle
     for mask in range(512):
@@ -343,7 +368,8 @@ def test_ctypes_wire_and_m92_parity(lib: ctypes.CDLL) -> None:
         exp = py_m92_ref(
             args[0], args[1], args[2], args[3], args[4], args[5], prev_ep, args[6], args[7], args[8]
         )
-        assert (got.m92_mode, got.in_m08_bubble, got.allow_base_commit, got.next_state_epoch_id) == exp
+        if (got.m92_mode, got.in_m08_bubble, got.allow_base_commit, got.next_state_epoch_id) != exp:
+            raise AssertionError
 
 
 def test_draft_2020_12_schema() -> None:
@@ -379,13 +405,16 @@ def test_draft_2020_12_schema() -> None:
         "toggle_off_max_diff": 0.0,
         "seam_break_mask_hex": "0000000000000000",
     }
-    assert list(val.iter_errors(base)) == []
+    if list(val.iter_errors(base)) != []:
+        raise AssertionError
 
     # Valid active GREEDY_ONLY commit & BOTH bubble
     greedy = dict(base, toggle_enable=True, m92_mode="GREEDY_ONLY", allow_base_commit=True, domain_id="BOTANICA_LEAF", state_dim=45, range_rank=18, null_dim=27)
     both_ok = dict(base, toggle_enable=True, m92_mode="BOTH", in_m08_bubble=True)
-    assert list(val.iter_errors(greedy)) == []
-    assert list(val.iter_errors(both_ok)) == []
+    if list(val.iter_errors(greedy)) != []:
+        raise AssertionError
+    if list(val.iter_errors(both_ok)) != []:
+        raise AssertionError
 
     # Must fail: BOTH without in_m08_bubble, OFF with nonzero diff, commit inside bubble, extra prop, certifies=True
     for bad in (
@@ -395,7 +424,8 @@ def test_draft_2020_12_schema() -> None:
         dict(base, certifies_zero_unknowns=True),
         dict(base, unexpected_extra_key=1),
     ):
-        assert list(val.iter_errors(bad)), f"Expected schema error for {bad}"
+        if not (list(val.iter_errors(bad))):
+            raise AssertionError(f"Expected schema error for {bad}")
 
 
 def main() -> int:

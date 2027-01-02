@@ -200,13 +200,20 @@ def test_cpp_vs_reference_parity(lib: ctypes.CDLL) -> None:
         ptr(out_lp0), ptr(out_lp2), ptr(out_lpK), ptr(out_lpl),
         ctypes.byref(g_out), ctypes.byref(blks), ctypes.byref(decs), ctypes.byref(skipped),
     )
-    assert rc == 0
-    assert blks.value == K and decs.value == K + 1 and skipped.value == 0
-    assert abs(g_out.value - g_ref) < 1e-5
-    assert float(np.max(np.abs(out_lp0 - lp0_ref))) < 1e-5
-    assert float(np.max(np.abs(out_lp2 - lp2_ref))) < 1e-5
-    assert float(np.max(np.abs(out_lpK - lpK_ref))) < 1e-5
-    assert float(np.max(np.abs(out_lpl - lpl_ref))) < 1e-5
+    if rc != 0:
+        raise AssertionError
+    if not (blks.value == K and decs.value == K + 1 and skipped.value == 0):
+        raise AssertionError
+    if not (abs(g_out.value - g_ref) < 1e-5):
+        raise AssertionError
+    if not (float(np.max(np.abs(out_lp0 - lp0_ref))) < 1e-5):
+        raise AssertionError
+    if not (float(np.max(np.abs(out_lp2 - lp2_ref))) < 1e-5):
+        raise AssertionError
+    if not (float(np.max(np.abs(out_lpK - lpK_ref))) < 1e-5):
+        raise AssertionError
+    if not (float(np.max(np.abs(out_lpl - lpl_ref))) < 1e-5):
+        raise AssertionError
 
     # Run C++20 shim (Toggle-OFF == 0.0)
     rc_off = lib.run_parallel_linear_shim(
@@ -215,15 +222,19 @@ def test_cpp_vs_reference_parity(lib: ctypes.CDLL) -> None:
         ptr(out_lp0), ptr(out_lp2), ptr(out_lpK), ptr(out_lpl),
         ctypes.byref(g_out), ctypes.byref(blks), ctypes.byref(decs), ctypes.byref(skipped),
     )
-    assert rc_off == 0
-    assert blks.value == 0 and decs.value == 1 and g_out.value == 0.0
-    assert np.array_equal(out_lp0, out_lpK)
+    if rc_off != 0:
+        raise AssertionError
+    if not (blks.value == 0 and decs.value == 1 and g_out.value == 0.0):
+        raise AssertionError
+    if not (np.array_equal(out_lp0, out_lpK)):
+        raise AssertionError
 
 
 def test_schema_and_prior_schemas(receipt_path: Path | None) -> None:
     for rel, expected in IMMUTABLE_PRIOR_SCHEMAS.items():
         got = sha12(REPO_ROOT / rel)
-        assert got == expected, f"Prior schema mutated: {rel} got={got} expected={expected}"
+        if got != expected:
+            raise AssertionError(f"Prior schema mutated: {rel} got={got} expected={expected}")
 
     schema = json.loads(SCHEMA_PATH.read_text(encoding="utf-8"))
     jsonschema.Draft202012Validator.check_schema(schema)
@@ -247,9 +258,11 @@ def test_schema_and_prior_schemas(receipt_path: Path | None) -> None:
         "decode_calls_executed": 1,
         "toggle_off_max_abs_diff": 0.0,
     }
-    assert list(val.iter_errors(base)) == []
+    if list(val.iter_errors(base)) != []:
+        raise AssertionError
     active = dict(base, toggle_enable=True, effective_mode="SEQUENTIAL_LIMIT_CYCLE", k_phases=3, gate_prob=0.82, phase_blocks_executed=3, decode_calls_executed=3)
-    assert list(val.iter_errors(active)) == []
+    if list(val.iter_errors(active)) != []:
+        raise AssertionError
 
     for bad in (
         dict(base, effective_mode="PARALLEL_MIXTURE"),
@@ -260,12 +273,14 @@ def test_schema_and_prior_schemas(receipt_path: Path | None) -> None:
         dict(base, kv_write_required=False),
         dict(base, unexpected_extra=1),
     ):
-        assert list(val.iter_errors(bad)), f"Expected schema rejection for {bad}"
+        if not (list(val.iter_errors(bad))):
+            raise AssertionError(f"Expected schema rejection for {bad}")
 
     if receipt_path is not None:
         doc = json.loads(receipt_path.read_text(encoding="utf-8"))
         errs = list(val.iter_errors(doc))
-        assert not errs, f"Receipt failed schema validation: {errs}"
+        if errs:
+            raise AssertionError(f"Receipt failed schema validation: {errs}")
 
 
 def main(argv: list[str]) -> int:

@@ -41,64 +41,93 @@ def verify_prior_schemas_untouched() -> None:
     schemas_dir = REPO_ROOT / "schemas"
     for name, expected_prefix in LOCKED_PRIOR_SCHEMAS.items():
         p = schemas_dir / name
-        assert p.is_file(), f"Missing prior locked schema: {name}"
+        if not (p.is_file()):
+            raise AssertionError(f"Missing prior locked schema: {name}")
         got = sha256_file(p)
-        assert got.startswith(expected_prefix), f"Locked schema mutated: {name} got={got[:12]} expected={expected_prefix}"
+        if not (got.startswith(expected_prefix)):
+            raise AssertionError(f"Locked schema mutated: {name} got={got[:12]} expected={expected_prefix}")
 
 
 def check_cross_field_invariants(doc: dict) -> None:
-    assert doc["schema_version"] == "speculative_cascade/v1"
-    assert doc["certifies_zero_unknowns"] is False
-    assert doc["external_api_calls"] == 0
-    assert doc["zero_pickle"] is True
-    assert doc["gpu_count"] == 0
-    assert doc["default_off"] is True
-    assert doc["toggle_off_exact_diff"] == 0.0
+    if doc["schema_version"] != "speculative_cascade/v1":
+        raise AssertionError
+    if doc["certifies_zero_unknowns"] is not False:
+        raise AssertionError
+    if doc["external_api_calls"] != 0:
+        raise AssertionError
+    if doc["zero_pickle"] is not True:
+        raise AssertionError
+    if doc["gpu_count"] != 0:
+        raise AssertionError
+    if doc["default_off"] is not True:
+        raise AssertionError
+    if doc["toggle_off_exact_diff"] != 0.0:
+        raise AssertionError
 
     sc = doc["speculative_cascade"]
-    assert sc["cpu_tree_t8_accepted"] + sc["c_bar_escalated"] == sc["tokens_total"]
-    assert sc["exact_parity_verified"] == (sc["r_to_w_violations"] == 0)
-    assert sc["r_to_w_violations"] == 0
+    if sc["cpu_tree_t8_accepted"] + sc["c_bar_escalated"] != sc["tokens_total"]:
+        raise AssertionError
+    if not (sc["exact_parity_verified"] == (sc["r_to_w_violations"] == 0)):
+        raise AssertionError
+    if sc["r_to_w_violations"] != 0:
+        raise AssertionError
     if sc["m92_state"] == "ABSTAIN_OOD" or not doc["enabled"]:
-        assert sc["final_alpha"] == 0.0
-        assert sc["cpu_tree_t8_accepted"] == 0
-        assert sc["delta_bits"] == 0.0
-        assert sc["delta_bpt"] == 0.0
-        assert sc["r_to_w_violations"] == 0
+        if sc["final_alpha"] != 0.0:
+            raise AssertionError
+        if sc["cpu_tree_t8_accepted"] != 0:
+            raise AssertionError
+        if sc["delta_bits"] != 0.0:
+            raise AssertionError
+        if sc["delta_bpt"] != 0.0:
+            raise AssertionError
+        if sc["r_to_w_violations"] != 0:
+            raise AssertionError
 
     for row in sc["benchmark_matrix"]:
-        assert row["cpu_tree_t8_accepted"] + row["c_bar_escalated"] == row["tokens_total"]
-        assert row["exact_parity_verified"] == (row["r_to_w_violations"] == 0)
-        assert row["r_to_w_violations"] == 0
+        if row["cpu_tree_t8_accepted"] + row["c_bar_escalated"] != row["tokens_total"]:
+            raise AssertionError
+        if not (row["exact_parity_verified"] == (row["r_to_w_violations"] == 0)):
+            raise AssertionError
+        if row["r_to_w_violations"] != 0:
+            raise AssertionError
 
     bdi = doc["brine_domain_index"]
-    assert bdi["version_space_fences"]["all_type2_still_blocked"] is True
+    if bdi["version_space_fences"]["all_type2_still_blocked"] is not True:
+        raise AssertionError
     slot_ids = {s["slot_id"] for s in bdi["s0_unverified_slots"]}
     for req_id in (
         "SLOT_META_XR_GLASS_SPATIAL",
         "SLOT_BIOACOUSTIC_SPEECH_DIPHTHONG",
         "SLOT_CBAR_POST_SPRINT_GPU_DRAFTER",
     ):
-        assert req_id in slot_ids, f"Missing locked S0_UNVERIFIED_SLOT: {req_id}"
+        if req_id not in slot_ids:
+            raise AssertionError(f"Missing locked S0_UNVERIFIED_SLOT: {req_id}")
     for t8 in bdi["smash_t8_slots"]:
-        assert 0 <= t8["rent_bytes"] <= 256
+        if not (0 <= t8["rent_bytes"] <= 256):
+            raise AssertionError
         if t8["template_id"] == "REJECTED_NO_SIMPLE_TEMPLATE":
-            assert t8["admitted"] is False and t8["rent_bytes"] == 0
+            if not (t8["admitted"] is False and t8["rent_bytes"] == 0):
+                raise AssertionError
 
     dvm = doc["dominator_vm_and_knees"]
-    assert len(dvm["nodes"]) <= 64
-    assert dvm["cost_saved_pct"] >= 74.0
+    if not (len(dvm["nodes"]) <= 64):
+        raise AssertionError
+    if not (dvm["cost_saved_pct"] >= 74.0):
+        raise AssertionError
     for nd in dvm["nodes"]:
         if nd["is_proven_law"] or not nd["has_m08_verifier"]:
-            assert nd["hunt_score"] == 0.0
+            if nd["hunt_score"] != 0.0:
+                raise AssertionError
 
 
 def run_cli(emitter: pathlib.Path, args: list[str], expect_ok: bool = True) -> dict | None:
     proc = subprocess.run([str(emitter), "--speculative-cascade", *args], capture_output=True, text=True, check=False)
     if expect_ok:
-        assert proc.returncode == 0, f"CLI failed ({args}): rc={proc.returncode} stderr={proc.stderr}"
+        if proc.returncode != 0:
+            raise AssertionError(f"CLI failed ({args}): rc={proc.returncode} stderr={proc.stderr}")
         return json.loads(proc.stdout)
-    assert proc.returncode != 0, f"Expected CLI failure for {args}, got rc=0"
+    if proc.returncode == 0:
+        raise AssertionError(f"Expected CLI failure for {args}, got rc=0")
     return None
 
 
@@ -145,22 +174,31 @@ def main() -> int:
         if name not in ("default_off", "toggle_off_code"):
             cli_args = ["--enabled", "1", *cli_args]
         doc = run_cli(emitter, cli_args, expect_ok=True)
-        assert doc is not None
+        if doc is None:
+            raise AssertionError
         validator.validate(doc)
-        assert doc["enabled"] is (name not in ("default_off", "toggle_off_code"))
+        if not (doc["enabled"] is (name not in ("default_off", "toggle_off_code"))):
+            raise AssertionError
         check_cross_field_invariants(doc)
         if name == "code_enabled":
             valid_sample = doc
-            assert doc["speculative_cascade"]["m92_state"] == "IN_DOMAIN"
+            if doc["speculative_cascade"]["m92_state"] != "IN_DOMAIN":
+                raise AssertionError
         elif name in ("default_off", "ood_white_noise", "ood_stealth_scrambled", "toggle_off_code"):
-            assert doc["speculative_cascade"]["m92_state"] == "ABSTAIN_OOD"
+            if doc["speculative_cascade"]["m92_state"] != "ABSTAIN_OOD":
+                raise AssertionError
         elif name == "custom_knees":
             kd = doc["dominator_vm_and_knees"]["knee_dials"]
-            assert kd["warm_rel_bpt_thresh"] == 0.05
-            assert kd["recal_lr"] == 0.0
-            assert kd["type4_min_mi_bits"] == 3.9
-            assert doc["speculative_cascade"]["final_alpha"] == 0.5
-            assert doc["brine_domain_index"]["brine_bins"]["type4_diphthong_seam"][0]["status"] == "BRINED_FAKE_SEAM"
+            if kd["warm_rel_bpt_thresh"] != 0.05:
+                raise AssertionError
+            if kd["recal_lr"] != 0.0:
+                raise AssertionError
+            if kd["type4_min_mi_bits"] != 3.9:
+                raise AssertionError
+            if doc["speculative_cascade"]["final_alpha"] != 0.5:
+                raise AssertionError
+            if doc["brine_domain_index"]["brine_bins"]["type4_diphthong_seam"][0]["status"] != "BRINED_FAKE_SEAM":
+                raise AssertionError
         if out_dir is not None:
             out_dir.mkdir(parents=True, exist_ok=True)
             (out_dir / f"speculative_cascade_{name}.json").write_text(json.dumps(doc, indent=2) + "\n", encoding="utf-8")
@@ -175,7 +213,8 @@ def main() -> int:
     run_cli(emitter, ["--max-draft-k", "64"], expect_ok=False)
 
     # Mutations must be rejected by the schema itself.
-    assert valid_sample is not None
+    if valid_sample is None:
+        raise AssertionError
     neg_cases: list[tuple[str, callable]] = [
         ("default_on", lambda d: d.__setitem__("default_off", False)),
         ("r_to_w_1_with_exact_true", lambda d: d["speculative_cascade"].__setitem__("r_to_w_violations", 1)),
@@ -218,7 +257,8 @@ def main() -> int:
         bad = copy.deepcopy(valid_sample)
         mutator(bad)
         errs = list(validator.iter_errors(bad))
-        assert errs, f"Negative schema vector unexpectedly PASSED: {label}"
+        if not (errs):
+            raise AssertionError(f"Negative schema vector unexpectedly PASSED: {label}")
 
     print(
         f"PASS: speculative_cascade/v1 schema ({len(scenarios)}/{len(scenarios)} live CLI scenarios, "
