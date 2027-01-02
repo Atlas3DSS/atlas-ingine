@@ -356,8 +356,18 @@ void test_root_prefix_tokens_safety(const std::filesystem::path& qwen_dir) {
     CHECK(prefix.find("Be concise.") != std::string::npos);
     CHECK((prefix.find("Ping target") != std::string::npos) == !declarations.is_null());
   }
-  const auto user_only = qfmt.render(Json::array({msgs.at(1)}), Json(), opts);
-  CHECK(user_only.root_prefix_tokens == 0 && !user_only.ids.empty());
+  // The pinned Qwen template supplies a system block for xhigh, but none for medium.
+  const auto only_user = Json::array({msgs.at(1)});
+  const auto generated = qfmt.render(only_user, Json(), opts);
+  CHECK(generated.root_prefix_tokens > 0);
+  const auto n = static_cast<std::size_t>(generated.root_prefix_tokens);
+  CHECK(n < generated.ids.size());
+  CHECK(qfmt.tokenizer().decode_lossy(std::span<const std::int32_t>(generated.ids.data(), n)) ==
+        generated.text.substr(0, generated.text.find("<|im_start|>user\n")));
+  ChatOptions medium = opts;
+  medium.reasoning_effort = "medium";
+  const auto user_only = qfmt.render(only_user, Json(), medium);
+  CHECK(user_only.text.starts_with("<|im_start|>user\n") && user_only.root_prefix_tokens == 0);
 
   const std::filesystem::path ink_dir = resolve_inkling_model_dir();
   if (std::filesystem::is_regular_file(ink_dir / "tokenizer.json") &&
