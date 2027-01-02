@@ -193,3 +193,24 @@ Modifications by Atlas3DSS:
     satellitedown/inkling-2-mini-abliterated-ingine (commit 88ef6959,
     https://github.com/satellitedown/inkling-2-mini-abliterated-ingine,
     Apache License 2.0, Copyright 2026 satellitedown).
+- Kernel and runtime optimizations adapted and modified by Atlas3DSS from
+  satellitedown/qwengine (commit 40c0f48d412d5ba582bab9be8947e54bb14d8a61,
+  https://github.com/satellitedown/qwengine, Apache License 2.0,
+  Copyright 2026 satellitedown and contributors @monsterlag, @saddestmartian
+  (Michael Enochian), @SSHdotCodes, and @patp; upstream NOTICE carries through
+  its fngine / ingine (including https://github.com/satellitedown/ingine-batch)
+  / cinference (including commit 383e5db) / NInfer Apache-2.0 lineage):
+  * Threshold-bounded warp shfl_up top-20 fast sampler with exact kth-boundary
+    tie and NaN fallback matching dist_kernel<0> for selections up to FP32
+    softmax summation order and FMA contraction near top_p / Gumbel boundaries
+    (`native/src/kernels/head/head.cu`).
+  * Single-warp top-8-before-softmax MoE router, fused 12+10+10-bit
+    __match_any_sync QSA radix selector with O(1)-barrier per-warp emission, and
+    L2-striped BF16 Tensor Core m16n8k16 WY GDN prefill
+    (`native/src/backends/qwen4exp/qwen4exp_cuda_ops.cu`).
+  * Async stream-ordered off-TTFT recurrent snapshot D2D copies
+    (`native/src/backends/qwen4exp/qwen4exp_gpu.cu`).
+  * Standalone reusable demand-paged single-slab CUDA VMM buffer primitive
+    (zero -lcuda link dependency, mandatory zero-initialization, and
+    post-eviction OS reclaim; ready for KV-pool integration, not yet wired into
+    backend KV caches: `native/src/core/vmm_buffer.{h,cu}`).

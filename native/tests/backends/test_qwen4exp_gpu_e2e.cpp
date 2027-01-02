@@ -11,6 +11,7 @@
 // Skips cleanly with exit code 77 when no CUDA device is visible.
 #include "backends/qwen4exp/qwen4exp_config.h"
 #include "backends/qwen4exp/qwen4exp_cpu_ops.h"
+#include "backends/qwen4exp/qwen4exp_cuda_ops.h"
 #include "backends/qwen4exp/qwen4exp_gguf.h"
 #include "backends/qwen4exp/qwen4exp_gpu.h"
 #include "ingine/generator.h"
@@ -124,8 +125,11 @@ struct GgufWriter {
 
 void write_random_synthetic_qwen4exp_shards(const std::filesystem::path& dir, int n_layers = 2,
                                             int loop_start_layer = 0, int loop_end_layer = 0, int loop_passes = 1,
-                                            int ple_layer = 0) {
+                                            int ple_layer = 0, int ssm_head_dim = 8) {
   CHECK(n_layers >= 2 && (n_layers % 2) == 0);
+  const std::uint64_t ssm_hd = static_cast<std::uint64_t>(ssm_head_dim);
+  const std::uint64_t ssm_v_dim = 4ull * ssm_hd;
+  const std::uint64_t ssm_conv_dim = 8ull * ssm_hd;
   std::mt19937 rng(20261126u);
   struct TensorSpec {
     std::string name;
@@ -164,15 +168,15 @@ void write_random_synthetic_qwen4exp_shards(const std::filesystem::path& dir, in
     dst.push_back(make_rand_f32(p + "hc_ffn_up.weight", {8, 64}, 0.15f));
     dst.push_back(make_rand_f32(p + "hc_ffn_inject.weight", {64, 2}, 0.15f));
     if (linear) {
-      dst.push_back(make_rand_f32(p + "attn_qkv.weight", {32, 64}, 0.15f));
-      dst.push_back(make_rand_f32(p + "attn_gate.weight", {32, 32}, 0.15f));
-      dst.push_back(make_rand_f32(p + "ssm_conv1d.weight", {4, 64}, 0.2f));
+      dst.push_back(make_rand_f32(p + "attn_qkv.weight", {32, ssm_conv_dim}, 0.15f));
+      dst.push_back(make_rand_f32(p + "attn_gate.weight", {32, ssm_v_dim}, 0.15f));
+      dst.push_back(make_rand_f32(p + "ssm_conv1d.weight", {4, ssm_conv_dim}, 0.2f));
       dst.push_back(make_rand_f32(p + "ssm_dt.bias", {4}, 0.1f));
       dst.push_back(make_rand_f32(p + "ssm_a", {4}, 0.05f, -0.5f));
       dst.push_back(make_rand_f32(p + "ssm_beta.weight", {32, 4}, 0.15f));
       dst.push_back(make_rand_f32(p + "ssm_alpha.weight", {32, 4}, 0.15f));
-      dst.push_back(make_rand_f32(p + "ssm_norm.weight", {8}, 0.05f, 1.0f));
-      dst.push_back(make_rand_f32(p + "ssm_out.weight", {32, 32}, 0.15f));
+      dst.push_back(make_rand_f32(p + "ssm_norm.weight", {ssm_hd}, 0.05f, 1.0f));
+      dst.push_back(make_rand_f32(p + "ssm_out.weight", {ssm_v_dim, 32}, 0.15f));
     } else {
       dst.push_back(make_rand_f32(p + "attn_q.weight", {32, 128}, 0.15f));
       dst.push_back(make_rand_f32(p + "attn_k.weight", {32, 32}, 0.15f));
@@ -238,10 +242,10 @@ void write_random_synthetic_qwen4exp_shards(const std::filesystem::path& dir, in
       w.kv_u32("qwen4exp.attention.indexer.top_k", 8);
       w.kv_u32_arr("qwen4exp.attention.compress_ratios", comp_ratios);
       w.kv_u32("qwen4exp.ssm.conv_kernel", 4);
-      w.kv_u32("qwen4exp.ssm.state_size", 8);
+      w.kv_u32("qwen4exp.ssm.state_size", static_cast<std::uint32_t>(ssm_hd));
       w.kv_u32("qwen4exp.ssm.group_count", 2);
       w.kv_u32("qwen4exp.ssm.time_step_rank", 4);
-      w.kv_u32("qwen4exp.ssm.inner_size", 32);
+      w.kv_u32("qwen4exp.ssm.inner_size", static_cast<std::uint32_t>(ssm_v_dim));
       w.kv_u32("qwen4exp.expert_count", 6);
       w.kv_u32("qwen4exp.expert_used_count", 2);
       w.kv_u32("qwen4exp.expert_feed_forward_length", 32);
@@ -2576,6 +2580,116 @@ void test_hf_qwen4_moe_fp8_ple_qsa_widen_e2e() {
       max_ab, static_cast<unsigned long long>(snap_bytes_short), static_cast<unsigned long long>(kv_bytes_long));
 }
 
+void test_gdn_tc_prefill_and_session_lifetime_e2e() {
+  TempDir td("gdn_tc_e2e");
+  write_random_synthetic_qwen4exp_shards(td.path, /*n_layers=*/2, 0, 0, 1, /*ple_layer=*/0, /*ssm_head_dim=*/128);
+
+  Qwen4ExpGpuLoadOptions opts;
+  opts.model_dir = td.path;
+  opts.max_ctx = 128;
+  opts.prefill_chunk = 128;
+  opts.kv_bf16 = false;
+
+  std::vector<std::int32_t> prompt(80);
+  for (std::size_t i = 0; i < prompt.size(); ++i) prompt[i] = static_cast<std::int32_t>((i * 5 + 1) % 24);
+
+  std::vector<float> logits_tc_on, logits_tc_off, logits_step;
+  {
+    Qwen4ExpGpuBackend gpu(opts);
+    auto s1 = gpu.create_session();
+    auto s2 = gpu.create_session();
+    auto s3 = gpu.create_session();
+    auto* g1 = dynamic_cast<Qwen4ExpGpuSession*>(s1.get());
+    auto* g2 = dynamic_cast<Qwen4ExpGpuSession*>(s2.get());
+    auto* g3 = dynamic_cast<Qwen4ExpGpuSession*>(s3.get());
+    CHECK(g1 != nullptr && g2 != nullptr && g3 != nullptr);
+
+    const bool tc_supported = gdn_tc_prefill_supported_cuda();
+
+    std::uint64_t tc_on_launches = 0, tc_off_launches = 0;
+    {
+      ScopedEnv env_on("INGINE_QWEN4EXP_GDN_TC", "1");
+      const std::uint64_t b0 = gdn_tc_prefill_launch_count_cuda();
+      gpu.forward_chunk_gpu(*g1, std::span<const std::int32_t>(prompt).subspan(0, prompt.size() - 1), false, nullptr);
+      tc_on_launches = gdn_tc_prefill_launch_count_cuda() - b0;
+      logits_tc_on = gpu.forward_token_logits_gpu(*g1, prompt.back(), true);
+    }
+    {
+      ScopedEnv env_off("INGINE_QWEN4EXP_GDN_TC", "0");
+      const std::uint64_t b0 = gdn_tc_prefill_launch_count_cuda();
+      gpu.forward_chunk_gpu(*g2, std::span<const std::int32_t>(prompt).subspan(0, prompt.size() - 1), false, nullptr);
+      tc_off_launches = gdn_tc_prefill_launch_count_cuda() - b0;
+      logits_tc_off = gpu.forward_token_logits_gpu(*g2, prompt.back(), true);
+    }
+    for (std::size_t i = 0; i + 1 < prompt.size(); ++i) {
+      (void)gpu.forward_token_logits_gpu(*g3, prompt[i], false);
+    }
+    logits_step = gpu.forward_token_logits_gpu(*g3, prompt.back(), true);
+
+    const float diff_off = max_abs_checked(logits_step, logits_tc_off, 24u);
+    const float diff_on = max_abs_checked(logits_step, logits_tc_on, 24u);
+    std::printf("  GDN TC E2E (hd=128, m=80, tc_on=%llu, tc_off=%llu): tc_off_vs_step=%.3e tc_on_vs_step=%.3e\n",
+                static_cast<unsigned long long>(tc_on_launches), static_cast<unsigned long long>(tc_off_launches),
+                diff_off, diff_on);
+    CHECK(tc_off_launches == 0u);
+    if (tc_supported) {
+      CHECK(tc_on_launches > 0u);
+    } else {
+      CHECK(tc_on_launches == 0u);
+    }
+    CHECK(diff_off < 1e-3f);
+    CHECK(diff_on < 5e-2f);
+  }
+
+  // Verify (1) live-backend session teardown drains an in-flight async snapshot via ~Qwen4ExpGpuSession()'s
+  // per-stage event before member DevBufs are destroyed, (2) taking >= 5 snapshots exercises ring eviction
+  // (kMaxRecurrentSnaps == 4) and exact truncate-and-restore parity, and (3) destroying a session AFTER its
+  // backend is destroyed does not UAF.
+  {
+    Qwen4ExpGpuBackend gpu_snap(opts);
+    // (1) Live-backend immediate teardown right after async snapshot enqueue.
+    {
+      auto live_sess = gpu_snap.create_session();
+      auto* gl = dynamic_cast<Qwen4ExpGpuSession*>(live_sess.get());
+      CHECK(gl != nullptr);
+      gpu_snap.forward_chunk_gpu(*gl, std::span<const std::int32_t>(prompt).subspan(0, 16), false, nullptr);
+      gl->save_recurrent_snapshot();
+    }
+
+    // (2) 5 snapshots at distinct token counts (4, 8, 12, 16, 20) -> evicts oldest (4), then truncate to 12.
+    auto ring_sess = gpu_snap.create_session();
+    auto ref_sess = gpu_snap.create_session();
+    auto* gr = dynamic_cast<Qwen4ExpGpuSession*>(ring_sess.get());
+    auto* gref = dynamic_cast<Qwen4ExpGpuSession*>(ref_sess.get());
+    CHECK(gr != nullptr && gref != nullptr);
+    for (std::size_t step = 0; step < 5; ++step) {
+      gpu_snap.forward_chunk_gpu(*gr, std::span<const std::int32_t>(prompt).subspan(step * 4, 4), false, nullptr);
+      gr->save_recurrent_snapshot();
+    }
+    gr->truncate(12);
+    const auto logits_restored = gpu_snap.forward_token_logits_gpu(*gr, prompt[12], true);
+    gpu_snap.forward_chunk_gpu(*gref, std::span<const std::int32_t>(prompt).subspan(0, 12), false, nullptr);
+    const auto logits_ref = gpu_snap.forward_token_logits_gpu(*gref, prompt[12], true);
+    const float snap_diff = max_abs_checked(logits_ref, logits_restored, 24u);
+    std::printf("  Async snapshot eviction + truncate(12) parity: max_diff=%.3e\n", snap_diff);
+    CHECK(snap_diff < 1e-4f);
+  }
+  {
+    // (3) Outliving session teardown after backend destruction (no owner_ UAF).
+    std::unique_ptr<ingine::model::BackendSession> outliving_sess;
+    {
+      Qwen4ExpGpuBackend gpu_tmp(opts);
+      outliving_sess = gpu_tmp.create_session();
+      auto* gs = dynamic_cast<Qwen4ExpGpuSession*>(outliving_sess.get());
+      CHECK(gs != nullptr);
+      gpu_tmp.forward_chunk_gpu(*gs, std::span<const std::int32_t>(prompt).subspan(0, 16), false, nullptr);
+      gs->save_recurrent_snapshot();
+    }
+    outliving_sess.reset();
+  }
+  std::printf("PASS test_gdn_tc_prefill_and_session_lifetime_e2e\n");
+}
+
 }  // namespace
 
 int main() {
@@ -2596,6 +2710,7 @@ int main() {
     test_qwen4exp_fused_rings_and_pooled_qsa_e2e_parity();
     test_qwen4exp_kv_q4_and_state_accounting_e2e();
     test_hf_qwen4_moe_fp8_ple_qsa_widen_e2e();
+    test_gdn_tc_prefill_and_session_lifetime_e2e();
   }
   test_real_gguf_if_configured();
   std::printf("qwen4exp_gpu_e2e: PASS\n");

@@ -12,10 +12,13 @@
 // every launcher that draws randomness uses rng.counter and then increments it.
 //
 // No workspace, no host synchronisation; all outputs are device memory on `stream`. Up to 8 rows, every entry
-// point splits each row over 256 blocks (a few microseconds at V = 200058; top-k / top-p select their threshold
-// key digit by digit, one launch per 8-bit digit, ~25 us of GPU time per row) and combines the slices through
-// per-entry-point state in static device memory: calls of the same entry point must not run concurrently (one
-// stream, as the Generator uses). Their draws equal the one-CTA kernels' (more than 8 rows) token for token.
+// point splits each row over multiple blocks (a few microseconds at V = 200058): on CUDA, `sample()` with
+// `1 <= top_k <= 20` uses a 2-launch threshold-bounded warp shfl_up top-(k+1) fast path (with exact in-CTA
+// fallback on kth-boundary ties and NaN rows), while larger top-k / top-p-only / sampling_probs select their
+// threshold key digit by digit (~25 us of GPU time per row). State lives in static device memory, so calls of
+// the same entry point on the same device must not run concurrently (one stream, as the Generator uses). Their
+// draws match the one-CTA kernels' (more than 8 rows) for selections up to FP32 softmax summation order and FMA
+// contraction near `top_p` / Gumbel boundaries.
 #pragma once
 
 #include "core/gpu_compat.h"
