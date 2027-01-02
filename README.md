@@ -45,9 +45,49 @@ Most local AI servers chew through host RAM, need datacenter hardware, or refuse
 
 - **Matches SGLang on 27B, beats vLLM by `3.6x`:** On identical `Qwen3.8-27B` weights (`1x RTX PRO 6000`), `atlas-ingine` matches `SGLang` output speed (`67.9` vs `69.8 tok/s`). It also delivers `1.42x` tighter `p99` tail latency, `1.74x` faster warmup, and `2.7x` less host RAM (`6.0` vs `16.0 GiB`).
 - **Scales down to normal GPUs:** `Inkling-2-Mini` runs from `484.6 tok/s` on `RTX 5090` and `142.9 tok/s` median on live Claude Code tool loops on a 2017 `V100` down to `9.4 tok/s` on a `6 GB` `RTX 3050`.
-- **Smaller footprints without quality cliffs:** Repaired `Qwen4-35B` packs ([`Atlas3D/Qwen4-35B-A3B-GGUF`](https://huggingface.co/Atlas3D/Qwen4-35B-A3B-GGUF)) drop VRAM from `55.2` to `22.6 GiB` on `24 GB` cards (or `9.4 GiB` with CPU offload). New opt-in `3-bit` hexagonal weights cut `Qwen3.5-4B` from `8.22` to `3.00 GiB` while speeding up `2K` decode `1.66x` on Blackwell (`1.38x` on `RTX 3090`), with bit-exact `0.0` drift when switched off.
+- **Smaller footprints without quality cliffs:** Repaired `Qwen4-35B` packs ([`Atlas3D/Qwen4-35B-A3B-GGUF`](https://huggingface.co/Atlas3D/Qwen4-35B-A3B-GGUF)) drop VRAM from `55.2` to `22.6 GiB` on `24 GB` cards (or `9.4 GiB` with CPU offload). Opt-in `3-bit` hexagonal weights cut `Qwen3.5-4B` from `8.22` to `3.00 GiB` while speeding up `2K` decode `1.66x` on Blackwell (`1.38x` on `RTX 3090`), with bit-exact `0.0` drift when switched off.
+- **Fail-closed per-SM kernels & monotonic catalog requant:** [tools/atlas_kernel_registry_v1_1.py](tools/atlas_kernel_registry_v1_1.py) pins verified kernel winners per SM (`sm_61` Pascal through `sm_120a` Blackwell) with zero silent cross-arch fallback; [tools/quantize_monotonic_catalog.py](tools/quantize_monotonic_catalog.py) enforces strict monotonic non-degrading requants (with `Ergo`/`Kimi` explicitly deferred); six `qwengine v2.1` CUDA kernels and the VMM slab primitive (`native/src/core/vmm_buffer.cu`) are verified on `sm_70`, `sm_89`, and ROCm HIP `gfx1151`.
 
-**Where it stops:** Live serving benchmarks cover Linux `x86_64` NVIDIA GPUs. Native Windows MSVC (`sm_89`), ROCm HIP, and multi-GPU currently have build and unit checks only. Turn speculative drafting off at `64K` context on `8 GB` cards, where plain decode is faster. Receipts: [SCOREBOARD_27B_3WAY_SUMMARY.md](docs/evidence/v4_agentx_economics/SCOREBOARD_27B_3WAY_SUMMARY.md), [consumer_gpu_911_benchmarks.md](docs/consumer_gpu_911_benchmarks.md).
+![10-Year NVIDIA Silicon Clean Kernels & Batch Speedup](docs/media/nvidia_10yr_and_batch.png)
+
+![10-Year NVIDIA Silicon 5M-Token Ladder (V100 to H100)](docs/media/silicon_5m_ladder_1033.png)
+
+<!-- ATLAS_BENCH_START -->
+## Verified Atlas Benchmarks (`time == now`, Deterministic Publish Bundle)
+
+> Every table row below is generated deterministically from Host-verified `atlas.public_publish_element.v1` receipts (`certifies_zero_unknowns = false`). Pending categories show zero fabricated numbers until their verified receipt lands.
+
+### 1. Monotonic Requant Pareto (`quant_pareto`, >= 2 Labeled External Baselines)
+
+_Pending verified `quant_pareto` element landing._
+
+### 2. 10-Year NVIDIA Silicon 5M-Token Ladder (`silicon_5m_ladder`)
+
+| Year | GPU | SM Arch | Score | Highest Clean Scale | Active VRAM (GiB) | Parked RAM (GiB) | Decode tok/s (Min / Med / Max) | Runtime Owner | Receipt SHA-256 |
+|---:|---|---|---:|---|---:|---:|---:|---|---|
+| 2017 | NVIDIA Tesla V100-SXM2-32GB (`v100_sm70`) | `sm_70` | 140/144 | `2M` | 18.96 | 43.21 | 75.4 / **77.7** / 81.4 | `atlas_ingine_core_cuda` | `5e76a50a6326` |
+| 2020 | NVIDIA GeForce RTX 3090 (`rtx3090_sm86`) | `sm_86` | 138/144 | `2M` | 18.92 | 43.21 | 80.8 / **82.6** / 85.0 | `atlas_ingine_core_cuda` | `8e3e7d547e30` |
+| 2022 | NVIDIA GeForce RTX 4090 (`rtx4090_sm89`) | `sm_89` | 139/144 | `2M` | 19.05 | 43.21 | 130.4 / **132.3** / 135.6 | `atlas_ingine_core_cuda` | `61dacdb496c2` |
+| 2023 | NVIDIA H100 PCIe (`h100_sm90a`) | `sm_90a` | 140/144 | `2M` | 19.10 | 43.21 | 143.9 / **150.3** / 154.6 | `atlas_ingine_core_cuda` | `6b6657719686` |
+
+### 3. Per-Arch Verified Clean Kernels (`per_arch_kernels`, strict `err <= 0.06` & fail-closed)
+
+| SM Arch | GPU | Verified Clean Ops | Worst Max Abs Err | Geomean Speedup | Confounded Excluded | Fail-Closed Arch | Receipt SHA-256 |
+|---|---|---:|---:|---:|---:|---|---|
+| `sm_70` | Tesla V100-PCIE-32GB | 5 | 0.003906 | 2.240x | 0 | `true` | `e5f586cf250e` |
+| `sm_86` | NVIDIA GeForce RTX 3090 | 7 | 0.031250 | 2.181x | 0 | `true` | `1d67df4a3641` |
+| `sm_89` | NVIDIA GeForce RTX 4090 | 7 | 0.031250 | 2.034x | 0 | `true` | `6e80d6e38b1c` |
+| `sm_120a` | NVIDIA RTX PRO 6000 Blackwell Workstation Edition | 7 | 0.031250 | 2.170x | 0 | `true` | `d984f027c795` |
+
+### 4. Catalog Model Family Evaluations (`model_family_eval`)
+
+_Pending verified `model_family_eval` element landing._
+
+---
+_Schema: `atlas.public_publish_element.v1` | Contract pin: `snap-021d3823a08006b3a78579dc` | `certifies_zero_unknowns = false`_
+<!-- ATLAS_BENCH_END -->
+
+**Where it stops:** Live serving benchmarks cover Linux `x86_64` NVIDIA GPUs. Native Windows MSVC (`sm_89`), ROCm HIP (`kernels_head` verified on `gfx1151`), and multi-GPU currently have build and unit checks only. Turn speculative drafting off at `64K` context on `8 GB` cards, where plain decode is faster. Receipts: [SCOREBOARD_27B_3WAY_SUMMARY.md](docs/evidence/v4_agentx_economics/SCOREBOARD_27B_3WAY_SUMMARY.md), [consumer_gpu_911_benchmarks.md](docs/consumer_gpu_911_benchmarks.md), [docs/evidence/publish_20261228/tables.md](docs/evidence/publish_20261228/tables.md).
 
 ---
 
@@ -102,6 +142,38 @@ Image and video generators normally force you to load a second `25 GB` to `45 GB
 - **Clear read vs. write boundary:** Linear keys work well for `FLUX.2-dev` (`99.7%`), `MiniMax-H3` (`97.5%`), cross-family concept reading (`13/13` architectures), and speech style (`8 KB`/neuron, `r = 0.85`). They fail cleanly on `SDXL`, direct 1-hop text-to-speech alignment, dense OCR, and zero-backprop weight writes.
 
 **Where it stops:** Image quality used alignment metrics rather than human scoring, the `MiniMax-H3` image run paired Plato's Key with an `INT8` image model vs stock `BF16`, and nonlinear speech pullbacks are Python research code rather than native C++. Walkthrough: [START_HERE.md](START_HERE.md), [platos-key-swiglu-pullback](https://github.com/Atlas3DSS/platos-key-swiglu-pullback).
+
+---
+
+## 6. Opt-In C++20/C99 Runtime Contracts & Axiom-0 Default-OFF Seams
+
+Every coprocessor and experimental runtime seam in `atlas-ingine` defaults to `enabled=false` with strict `toggle_off_exact_diff = 0.0` and zero callbacks when switched off:
+
+| Contract / Module | Native Header / Source | Draft 2020-12 Schema / Reference | Scope |
+|---|---|---|---|
+| **Axiom-0 Coprocessor Seams** | [coprocessor_axiom0_seam.h](native/src/core/coprocessor_axiom0_seam.h) | [test_coprocessor_axiom0_seam.cpp](native/tests/core/test_coprocessor_axiom0_seam.cpp) | Fail-closed Off-GPU Cartographer, Bolt/Molt, and Zero-Chrome Blender/Godot seams |
+| **Tenet VM (`tenet_vm/v1`)** | [atlas_tenet_vm.h](native/include/ingine/atlas_tenet_vm.h) · [tenet_vm.h](native/include/ingine/tenet_vm.h) | [tenet-vm.schema.json](schemas/tenet-vm.schema.json) · [atlas_flea_twin_gym.py](tools/atlas_flea_twin_gym.py) | Zero-float fixed-point decision VM, Twin-Gym verifier, CLI/HTTP opt-in (`--enabled 1`) |
+| **LFG Brine Seam & RNPD Juncture ABI** | [atlas_lfg_brine_seam.h](native/include/ingine/atlas_lfg_brine_seam.h) · [atlas_rnpd_juncture.h](native/include/ingine/atlas_rnpd_juncture.h) | [rnpd-juncture.schema.json](schemas/rnpd-juncture.schema.json) | 624B Three-Drawer Leaf + 64B RNPD juncture ABI (`ports 9..11`, fail-closed bounds) |
+| **Sealed-Loop KV & Polyphase Collar** | [atlas_sealed_loop_kv.h](native/include/ingine/atlas_sealed_loop_kv.h) · [atlas_polyphase_collar.h](native/include/ingine/atlas_polyphase_collar.h) | [sealed-loop-kv.schema.json](schemas/sealed-loop-kv.schema.json) · [polyphase-collar.schema.json](schemas/polyphase-collar.schema.json) | Per-pass Lloyd-Max `KVarN` + zero-byte WHT128 pre-rotation; probability-space loop collar |
+| **Speculative Cascade (`speculative_cascade/v1`)** | [speculative_cascade.h](native/include/ingine/speculative_cascade.h) | [speculative-cascade.schema.json](schemas/speculative-cascade.schema.json) | CPU speculative front-end, `C_bar` interface, Dominator VM & 4-Type Brine SDI |
+| **Atlas Learner & Stack-Opt Runtime** | [atlas_learner.h](native/include/ingine/atlas_learner.h) · [stack_opt_runtime.h](native/include/ingine/stack_opt_runtime.h) | [atlas-learner.schema.json](schemas/atlas-learner.schema.json) · [tools/atlas_learner_ref](tools/atlas_learner_ref/README.md) | Monotonic `learner_budget`, dormant page reclaim, YaRN SWA guardrails, SpeechPolicy |
+| **JEPA Native Seam (`jepa_seam/v1`)** | [jepa_seam.h](native/include/ingine/jepa_seam.h) | [jepa-seam.schema.json](schemas/jepa-seam.schema.json) | Isolated opt-in C++20/C-ABI seam pairing with [`Atlas3DSS/atlas-jepa`](https://github.com/Atlas3DSS/atlas-jepa) |
+
+---
+
+## 7. Atlas Open Ecosystem
+
+`atlas-ingine` sits alongside standalone public Atlas toolkits and verification hubs (each repository states its own license in `LICENSE`):
+
+| Hub / Repository | What It Provides |
+|---|---|
+| [`Atlas3DSS/cantors-toolkit`](https://github.com/Atlas3DSS/cantors-toolkit) | Pure-Python hub linking standalone atomic Cantorian decision, telemetry, blind-spot, regret, value, incidence, field-effect, quant-gym, and audit repos |
+| [`Atlas3DSS/platos-toolkit`](https://github.com/Atlas3DSS/platos-toolkit) | Atomic geometry, acoustic physics, epistemic sphere, Plato's Compass, and cross-architecture transfer tools |
+| [`Atlas3DSS/atlas-jepa`](https://github.com/Atlas3DSS/atlas-jepa) | Public Apache-2.0 I-JEPA paired-pilot negative results, CPU checks, JEPA Gym, and offline Field Effect harness |
+| [`Atlas3DSS/atlas-toolkit`](https://github.com/Atlas3DSS/atlas-toolkit) | Local 3D-print mesh hub linking standalone atomic mesh audit, repair, hollow, gap-fill, plate, orient, and align tools |
+| [`Atlas3DSS/atlas-verified-ledger`](https://github.com/Atlas3DSS/atlas-verified-ledger) · [`atlas-cost`](https://github.com/Atlas3DSS/atlas-cost) · [`atlas-league`](https://github.com/Atlas3DSS/atlas-league) | Standalone monotonic receipt ledger, decision costing, and deterministic benchmark league primitives |
+| [`Atlas3DSS/atlas-falsification-ledger`](https://github.com/Atlas3DSS/atlas-falsification-ledger) · [`Atlas3DSS/switchboard`](https://github.com/Atlas3DSS/switchboard) | 50 independently audited studies (including negative runs) and local multi-agent Switchboard orchestrator |
+| [`Atlas3D` on Hugging Face](https://huggingface.co/Atlas3D) | Prebuilt quantized model packs and [`omni-by-atlas`](https://huggingface.co/collections/Atlas3D/omni-by-atlas) Plato's Keys |
 
 ---
 
