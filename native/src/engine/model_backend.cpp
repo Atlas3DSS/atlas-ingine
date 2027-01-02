@@ -197,6 +197,10 @@ ModelFamily classify_safetensors_tag(std::string_view tag) {
       lower == "embeddinggemma2") {
     return ModelFamily::EmbeddingGemma2;
   }
+  if (lower == "muse_glimmer" || lower == "muse-glimmer" || lower == "muse_glimmer_text" ||
+      lower == "museglimmerforconditionalgeneration" || lower == "museglimmerforcausallm") {
+    return ModelFamily::MuseGlimmer;
+  }
   return ModelFamily::Unknown;
 }
 
@@ -208,6 +212,7 @@ ModelFamily classify_gguf_arch(std::string_view arch) {
   if (lower == "qwen4exp") return ModelFamily::Qwen4Exp;
   if (lower == "deepseek41") return ModelFamily::DeepSeekV4;
   if (lower == "glm5-next" || lower == "glm5_next") return ModelFamily::GlmFlash;
+  if (lower == "muse-glimmer" || lower == "muse_glimmer") return ModelFamily::MuseGlimmer;
   return ModelFamily::Unknown;
 }
 
@@ -365,6 +370,7 @@ const char* to_string(ModelFamily family) noexcept {
     case ModelFamily::GlmFlash: return "glm_flash";
     case ModelFamily::Qwen4Exp: return "qwen4exp";
     case ModelFamily::EmbeddingGemma2: return "embedding_gemma2";
+    case ModelFamily::MuseGlimmer: return "muse_glimmer";
     default: return "unknown";
   }
 }
@@ -434,6 +440,10 @@ ModelFamily parse_model_family(std::string_view s) {
   if (lower == "embedding_gemma2" || lower == "embeddinggemma2" || lower == "embeddinggemma-2" ||
       lower == "embedding-gemma-2") {
     return ModelFamily::EmbeddingGemma2;
+  }
+  if (lower == "muse_glimmer" || lower == "muse-glimmer" || lower == "muse_glimmer_1_5" ||
+      lower == "muse-glimmer-1.5" || lower == "muse-glimmer-1.5-30b") {
+    return ModelFamily::MuseGlimmer;
   }
   throw std::invalid_argument("unknown model family '" + std::string(s) + "'");
 }
@@ -561,7 +571,14 @@ ModelFamily detect_model_family(const std::filesystem::path& model_path) {
   if (gguf_family.has_value()) return *gguf_family;
 
   // Inkling checkpoints may omit config.json and ship tokenizer.json + chat_template.jinja.
-  const std::filesystem::path tok_path = model_path / "tokenizer.json";
+  std::filesystem::path tok_path = model_path / "tokenizer.json";
+  {
+    std::error_code ec;
+    if (!std::filesystem::is_regular_file(tok_path, ec)) {
+      const auto compat = model_path / "tokenizer-compat" / "tokenizer.json";
+      if (std::filesystem::is_regular_file(compat, ec)) tok_path = compat;
+    }
+  }
   if (std::filesystem::is_regular_file(tok_path)) {
     nlohmann::json tok;
     try {

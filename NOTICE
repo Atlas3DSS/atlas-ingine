@@ -214,3 +214,14 @@ Modifications by Atlas3DSS:
     (zero -lcuda link dependency, mandatory zero-initialization, and
     post-eviction OS reclaim; ready for KV-pool integration, not yet wired into
     backend KV caches: `native/src/core/vmm_buffer.{h,cu}`).
+- Native Muse-Glimmer-1.5-30B backend, DFlash-2 drafter, mmproj ViT-G/14 vision
+  adapter, 3:1 hybrid KV cache, ATEM chat parser, and QAD pre-flight inspector
+  (`native/src/backends/muse_glimmer/*`, `tools/muse_glimmer_preflight.py`,
+  `schemas/muse-glimmer-telemetry.schema.json`):
+  * Clean-room Apache-2.0 implementation targeting Meta Superintelligence Labs'
+    Muse-Glimmer-1.5-30B model family (`meta-models/Muse-Glimmer-1.5-30B`,
+    `-GGUF`, `-INT4`, `-NVFP4`, and `DFlash2DraftModel`; Apache License 2.0;
+    subject to upstream `USAGE_POLICY.md` for model artifacts).
+  * GGUF block dequantization (`Q4_1` / `Q4_K` / `Q6_K` / `Q8_0`) and graph
+    equations cross-checked against ggml / llama.cpp (MIT License) and
+    Atlas3DSS/muse-glimmer-1p5-30b-platos-key-audit (Apache License 2.0).

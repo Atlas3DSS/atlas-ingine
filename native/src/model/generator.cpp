@@ -17,6 +17,7 @@
 
 #if defined(INGINE_BACKEND_CUDA) && INGINE_BACKEND_CUDA
 #include "backends/embedding_gemma2/eg2_cuda.h"
+#include "backends/muse_glimmer/muse_glimmer_gpu.h"
 #include "backends/qwen38/qwen38_dense_gpu.h"
 #include "backends/qwen4exp/qwen4exp_gpu.h"
 #include "model/deepseek/gpu_backend.h"
@@ -3384,6 +3385,14 @@ std::unique_ptr<Generator> make_generator(const RuntimeOptions& options) {
 #else
       glm5::register_glm5_cuda_backend();
       return BackendRegistry::instance().create(ModelFamily::GlmFlash, options);
+#endif
+    }
+    if (family == ModelFamily::MuseGlimmer) {
+#if INGINE_TP_SIZE > 1
+      throw std::invalid_argument("muse_glimmer-cuda does not support INGINE_TP_SIZE > 1");
+#else
+      backends::muse_glimmer::register_muse_glimmer_cuda_backend();
+      return BackendRegistry::instance().create(ModelFamily::MuseGlimmer, options);
 #endif
     }
 #endif

@@ -36,6 +36,7 @@ enum class ModelFamily : std::uint8_t {
   GlmFlash = 4,
   Qwen4Exp = 5,
   EmbeddingGemma2 = 6,
+  MuseGlimmer = 7,
 };
 
 enum class CheckpointFormat : std::uint8_t {

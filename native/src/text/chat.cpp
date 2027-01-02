@@ -58,6 +58,7 @@ struct FormatData {
   int32_t newline_id = -1, double_newline_id = -1;
   int32_t ds_bos = -1, ds_system = -1, ds_user = -1, ds_assistant = -1;
   int32_t glm5_assistant = -1;
+  int32_t muse_bos = -1, muse_start = -1, muse_message = -1, muse_eom = -1, muse_eot = -1;
   std::unordered_set<int32_t> stop_ids;
   std::unordered_map<int32_t, int> content_kind;  // tag id -> StreamParser kind (1 thinking, 2 text, 3 tool json)
   std::unique_ptr<RenderCache> cache = std::make_unique<RenderCache>();
@@ -413,9 +414,12 @@ ChatFormat ChatFormat::load(const std::filesystem::path& model_dir, const std::f
   std::filesystem::path tok_path = tokenizer_override;
   if (tok_path.empty()) {
     const auto direct = model_dir / "tokenizer.json";
+    const auto compat = model_dir / "tokenizer-compat" / "tokenizer.json";
     std::error_code ec;
     if (std::filesystem::is_regular_file(direct, ec)) {
       tok_path = direct;
+    } else if (std::filesystem::is_regular_file(compat, ec)) {
+      tok_path = compat;
     } else if (std::filesystem::is_regular_file(model_dir, ec) && model_dir.extension() == ".gguf" &&
                std::filesystem::is_regular_file(model_dir.parent_path() / "tokenizer.json", ec)) {
       tok_path = model_dir.parent_path() / "tokenizer.json";
@@ -426,7 +430,14 @@ ChatFormat ChatFormat::load(const std::filesystem::path& model_dir, const std::f
     }
   }
   Tokenizer loaded_tok = Tokenizer::load_file(tok_path);
-  const std::filesystem::path tmpl_path = model_dir / "chat_template.jinja";
+  std::filesystem::path tmpl_path = model_dir / "chat_template.jinja";
+  {
+    std::error_code ec;
+    if (!std::filesystem::is_regular_file(tmpl_path, ec)) {
+      const auto compat_tmpl = model_dir / "tokenizer-compat" / "chat_template.jinja";
+      if (std::filesystem::is_regular_file(compat_tmpl, ec)) tmpl_path = compat_tmpl;
+    }
+  }
   const bool is_gemma_bpe = (loaded_tok.split_mode() == Tokenizer::SplitMode::GemmaBpe);
   const bool is_deepseek = loaded_tok.token_id("<｜begin▁of▁sentence｜>").has_value() &&
                            loaded_tok.token_id("<｜end▁of▁sentence｜>").has_value() &&
@@ -439,8 +450,14 @@ ChatFormat ChatFormat::load(const std::filesystem::path& model_dir, const std::f
                        loaded_tok.token_id("<|observation|>").has_value() &&
                        loaded_tok.token_id("<think>").has_value() &&
                        loaded_tok.token_id("</think>").has_value();
+  const bool is_muse_glimmer = loaded_tok.token_id("<|start|>").has_value() &&
+                               loaded_tok.token_id("<|message|>").has_value() &&
+                               loaded_tok.token_id("<|eom|>").has_value() &&
+                               loaded_tok.token_id("<|eot|>").has_value() &&
+                               loaded_tok.token_id("<|end_of_text|>").has_value();
+  // Muse-Glimmer uses native Harmony/ATEM rendering (chat_template.jinja uses Jinja2 `is not sameas false` which minja rejects).
   const std::string tmpl_src =
-      ((is_gemma_bpe || is_deepseek || is_glm5) && !std::filesystem::is_regular_file(tmpl_path))
+      (is_muse_glimmer || ((is_gemma_bpe || is_deepseek || is_glm5) && !std::filesystem::is_regular_file(tmpl_path)))
           ? std::string{}
           : read_file(tmpl_path);
   auto data = std::make_shared<detail::FormatData>(
@@ -502,6 +519,17 @@ ChatFormat ChatFormat::load(const std::filesystem::path& model_dir, const std::f
     if (const auto nl = tok.encode("\n", /*special=*/false); nl.size() == 1) data->newline_id = nl[0];
     if (const auto dnl = tok.encode("\n\n", /*special=*/false); dnl.size() == 1) data->double_newline_id = dnl[0];
     data->stop_ids = {data->endoftext, data->im_end};
+  } else if (tok.token_id("<|start|>").has_value() && tok.token_id("<|message|>").has_value() &&
+             tok.token_id("<|eom|>").has_value() && tok.token_id("<|eot|>").has_value() &&
+             tok.token_id("<|end_of_text|>").has_value()) {
+    data->kind = ChatFormatKind::MuseGlimmer;
+    data->muse_bos = tok.token_id("<|begin_of_text|>").value_or(-1);
+    data->muse_start = require_id(tok, "<|start|>");
+    data->muse_message = require_id(tok, "<|message|>");
+    data->muse_eom = require_id(tok, "<|eom|>");
+    data->muse_eot = require_id(tok, "<|eot|>");
+    data->endoftext = require_id(tok, "<|end_of_text|>");
+    data->stop_ids = {data->endoftext, data->muse_eot};
   } else if (is_gemma_bpe && tok.token_id("<bos>").has_value() && tok.token_id("<eos>").has_value()) {
     data->kind = ChatFormatKind::EmbeddingGemma2;
     data->endoftext = require_id(tok, "<eos>");
@@ -568,6 +596,11 @@ model::StopChannelConfig ChatFormat::stop_channel_config() const noexcept {
 
 std::vector<int32_t> ChatFormat::no_thinking_prefill() const {
   if (data_->kind == ChatFormatKind::Glm5) return {data_->think, data_->end_think};
+  if (data_->kind == ChatFormatKind::MuseGlimmer) {
+    std::vector<int32_t> ids = data_->tokenizer.encode(" to=user", /*special=*/false);
+    ids.push_back(data_->muse_message);
+    return ids;
+  }
   if (data_->kind != ChatFormatKind::Inkling2) return {};
   return {data_->message_model, data_->content_text};
 }
@@ -599,6 +632,25 @@ RenderedPrompt ChatFormat::render(const Json& messages, const Json& tools, const
   } else if (data_->kind == ChatFormatKind::DeepSeekV4) {
     if (!options.reasoning_effort.is_null()) {
       effort = options.reasoning_effort;
+    }
+  } else if (data_->kind == ChatFormatKind::MuseGlimmer) {
+    if (options.reasoning_effort.is_null()) {
+      effort = Json("xhigh");
+    } else if (options.reasoning_effort.is_string()) {
+      const std::string key = uni::py_lower(uni::py_strip(options.reasoning_effort.get_ref<const std::string&>()));
+      if (key == "low" || key == "medium" || key == "high" || key == "xhigh") {
+        effort = Json(key);
+      } else if (key == "none" || key == "minimal") {
+        effort = Json("low");
+      } else if (key == "max") {
+        effort = Json("xhigh");
+      } else {
+        throw ChatError("invalid reasoning_effort " + py::repr(options.reasoning_effort) +
+                            " for muse_glimmer: expected one of low, medium, high, xhigh",
+                        "reasoning_effort");
+      }
+    } else {
+      throw ChatError("invalid reasoning_effort: expected one of low, medium, high, xhigh", "reasoning_effort");
     }
   } else if (thinking_enabled && !options.reasoning_effort.is_null()) {
     if (!options.reasoning_effort.is_string()) {
@@ -676,6 +728,10 @@ RenderedPrompt ChatFormat::render(const Json& messages, const Json& tools, const
     context["add_generation_prompt"] = true;
     context["enable_thinking"] = thinking_enabled;
     if (!effort.is_null()) context["reasoning_effort"] = effort;
+  } else if (data_->kind == ChatFormatKind::MuseGlimmer) {
+    context["add_generation_prompt"] = true;
+    context["bos_token"] = "<|begin_of_text|>";
+    context["reasoning_effort"] = effort;
   } else {
     context["add_generation_prompt"] = false;
     context["reasoning_effort"] = effort;
@@ -714,6 +770,91 @@ RenderedPrompt ChatFormat::render(const Json& messages, const Json& tools, const
       throw ChatError("deepseek chat render error: " + ds_err);
     }
     if (thinking_enabled) prompt.prefill_ids = {data_->think};
+  } else if (data_->kind == ChatFormatKind::MuseGlimmer) {
+    // Native Muse-Glimmer Harmony + ATEM renderer (matches official chat_template.jinja without minja).
+    auto esc_muse = [](std::string_view in) {
+      std::string out;
+      out.reserve(in.size());
+      for (std::size_t i = 0; i < in.size();) {
+        if (in.substr(i).starts_with("<|")) {
+          out += "< |";
+          i += 2;
+        } else {
+          out.push_back(in[i++]);
+        }
+      }
+      return out;
+    };
+    auto render_content = [&](const Json& content) {
+      if (content.is_string()) return esc_muse(content.get_ref<const std::string&>());
+      if (!content.is_array()) return std::string{};
+      std::string out;
+      for (const auto& part : content) {
+        if (!part.is_object()) continue;
+        const std::string ptype = part.value("type", std::string{});
+        if (ptype == "image" || ptype == "input_image" || ptype == "image_url") {
+          out += "<|patch|>";
+        } else if (ptype == "video" || ptype == "input_video" || ptype == "video_url") {
+          out += "<|video|>";
+        } else if (part.contains("text") && part["text"].is_string()) {
+          out += esc_muse(part["text"].get_ref<const std::string&>());
+        }
+      }
+      return out;
+    };
+    std::string out;
+    if (data_->muse_bos >= 0) out += "<|begin_of_text|>";
+    const Json& norm_msgs = context["messages"];
+    for (std::size_t mi = 0; mi < norm_msgs.size(); ++mi) {
+      const auto& msg = norm_msgs[mi];
+      const std::string role = msg.value("role", std::string{"user"});
+      if (role == "system" || role == "developer") {
+        out += "<|start|>" + role + "<|message|>" + render_content(msg.value("content", Json{})) + "<|eot|>";
+      } else if (role == "user") {
+        out += "<|start|>user<|message|>" + render_content(msg.value("content", Json{})) + "<|eot|>";
+      } else if (role == "tool") {
+        const std::string tname = msg.value("name", msg.value("tool_call_id", std::string{"tool"}));
+        out += "<|start|>tool " + esc_muse(tname) + "<|message|><tool_output name=\"" + esc_muse(tname) + "\">\n" +
+               render_content(msg.value("content", Json{})) + "\n</tool_output><|eot|>";
+      } else if (role == "assistant") {
+        if (msg.contains("reasoning_content") && msg["reasoning_content"].is_string() &&
+            !msg["reasoning_content"].get_ref<const std::string&>().empty()) {
+          out += "<|start|>assistant to=self<|message|>" +
+                 esc_muse(msg["reasoning_content"].get_ref<const std::string&>()) + "<|eom|>";
+        }
+        const std::string body = render_content(msg.value("content", Json{}));
+        if (msg.contains("tool_calls") && msg["tool_calls"].is_array() && !msg["tool_calls"].empty()) {
+          if (!body.empty()) out += "<|start|>assistant to=commentary<|message|>" + body + "<|eom|>";
+          for (std::size_t ti = 0; ti < msg["tool_calls"].size(); ++ti) {
+            const auto& tc = msg["tool_calls"][ti];
+            const auto& fn = tc.value("function", Json::object());
+            const std::string fname = fn.value("name", std::string{});
+            out += "<|start|>assistant to=" + esc_muse(fname) + "<|message|><atem:function_calls>\n<atem:invoke name=\"" +
+                   esc_muse(fname) + "\">\n";
+            if (fn.contains("arguments") && fn["arguments"].is_object()) {
+              for (auto it = fn["arguments"].begin(); it != fn["arguments"].end(); ++it) {
+                out += "<atem:parameter name=\"" + esc_muse(it.key()) + "\">";
+                out += it.value().is_string() ? esc_muse(it.value().get_ref<const std::string&>()) : esc_muse(it.value().dump());
+                out += "</atem:parameter>\n";
+              }
+            }
+            out += "</atem:invoke>\n</atem:function_calls>";
+            out += (ti + 1 == msg["tool_calls"].size()) ? "<|eot|>" : "<|eom|>";
+          }
+        } else {
+          out += "<|start|>assistant to=user<|message|>" + body + "<|eot|>";
+        }
+      }
+    }
+    if (context.value("add_generation_prompt", true)) {
+      if (!thinking_enabled) {
+        out += "<|start|>assistant to=user<|message|>";
+        prompt.prefill_ids = no_thinking_prefill();
+      } else {
+        out += "<|start|>assistant";
+      }
+    }
+    prompt.text = std::move(out);
   } else {
     try {
       prompt.text = data_->chat_template.render(context);
@@ -724,6 +865,11 @@ RenderedPrompt ChatFormat::render(const Json& messages, const Json& tools, const
       if (!thinking_enabled) {
         prompt.text += MESSAGE_MODEL;
         prompt.text += CONTENT_TEXT;
+        prompt.prefill_ids = no_thinking_prefill();
+      }
+    } else if (data_->kind == ChatFormatKind::MuseGlimmer) {
+      if (!thinking_enabled) {
+        prompt.text += " to=user<|message|>";
         prompt.prefill_ids = no_thinking_prefill();
       }
     } else {
@@ -789,6 +935,18 @@ RenderedPrompt ChatFormat::render(const Json& messages, const Json& tools, const
         root_end = pos;
       }
     }
+  } else if (data_->kind == ChatFormatKind::MuseGlimmer && data_->muse_start >= 0 && data_->muse_eot >= 0) {
+    std::size_t pos = 0;
+    if (pos < prompt.ids.size() && prompt.ids[pos] == data_->muse_bos) ++pos;
+    if (pos < prompt.ids.size() && prompt.ids[pos] == data_->muse_start) {
+      std::size_t end = pos + 1;
+      while (end < prompt.ids.size() && prompt.ids[end] != data_->muse_eot && prompt.ids[end] != data_->muse_start) {
+        ++end;
+      }
+      if (end < prompt.ids.size() && prompt.ids[end] == data_->muse_eot) {
+        root_end = end + 1;
+      }
+    }
   }
   prompt.root_prefix_tokens = int(root_end);
   if (data_->kind == ChatFormatKind::Inkling2) {
@@ -843,8 +1001,8 @@ RenderedPrompt ChatFormat::render_system_prefix(std::string_view system_prompt, 
         prefix_end = pos;
       }
     }
-  } else if (data_->kind == ChatFormatKind::Glm5) {
-    // Capture the leading [gMASK]<sop><|system|>... block strictly before the first <|user|> token.
+  } else if (data_->kind == ChatFormatKind::Glm5 || data_->kind == ChatFormatKind::MuseGlimmer) {
+    // Capture the leading system block strictly before the first user turn.
     if (full.root_prefix_tokens > 0 && static_cast<std::size_t>(full.root_prefix_tokens) < full.ids.size()) {
       prefix_end = static_cast<std::size_t>(full.root_prefix_tokens);
     }
@@ -911,6 +1069,10 @@ StreamParser::StreamParser(std::shared_ptr<const detail::FormatData> fmt, std::v
   if (fmt_->kind == ChatFormatKind::Qwen3_5 || fmt_->kind == ChatFormatKind::DeepSeekV4) {
     state_ = State::Body;
     kind_ = Kind::Text;
+  } else if (fmt_->kind == ChatFormatKind::MuseGlimmer) {
+    // Prompt ends with `<|start|>assistant`; first generated tokens are header (` to=self` / ` to=user` / ` to=<tool>`).
+    state_ = State::Header;
+    kind_ = Kind::None;
   }
 }
 
@@ -1044,6 +1206,63 @@ std::vector<Delta> StreamParser::feed(int32_t tok) {
     }
     if (fmt.tokenizer.is_special(tok)) return out;
     if (state_ == State::Body) {
+      const std::string text = detok_push(tok);
+      if (!text.empty()) route(text, out);
+    }
+    return out;
+  }
+  if (fmt.kind == ChatFormatKind::MuseGlimmer) {
+    if (tok == fmt.muse_start) {
+      end_body(out);
+      state_ = State::Header;
+      header_ids_.clear();
+      header_.clear();
+      return out;
+    }
+    if (tok == fmt.muse_eom) {
+      end_body(out);
+      state_ = State::Outside;
+      header_ids_.clear();
+      header_.clear();
+      return out;
+    }
+    if (tok == fmt.muse_message) {
+      if (state_ == State::Body) end_body(out);
+      header_ = decode(header_ids_);
+      header_ids_.clear();
+      const std::string hdr(uni::py_strip(header_));
+      Kind next_kind = Kind::Text;
+      if (const std::size_t to_pos = hdr.rfind("to="); to_pos != std::string::npos) {
+        const std::string recip(uni::py_strip(std::string_view(hdr).substr(to_pos + 3)));
+        if (recip == "self") {
+          next_kind = Kind::Thinking;
+        } else if (recip == "user" || recip == "commentary" || recip.empty()) {
+          next_kind = Kind::Text;
+        } else {
+          next_kind = Kind::ToolXml;
+        }
+      }
+      if (next_kind == Kind::Thinking && forbid_thinking_) {
+        error_ = "model entered forbidden thinking channel while enable_thinking is false";
+        return out;
+      }
+      if (next_kind == Kind::ToolXml) xml_tool_buf_.clear();
+      begin_body(next_kind);
+      return out;
+    }
+    if (fmt.tokenizer.is_special(tok)) return out;
+    if (state_ == State::Header) {
+      header_ids_.push_back(tok);
+    } else if (state_ == State::Body) {
+      if (kind_ == Kind::Thinking) {
+        ++reasoning_tokens_burned_;
+        if (reasoning_budget_tokens_ > 0 && reasoning_tokens_burned_ > reasoning_budget_tokens_) {
+          empty_content_guard_triggered_ = content_.empty() && tool_calls_.empty();
+          end_body(out);
+          finish_reason_ = "length";
+          return out;
+        }
+      }
       const std::string text = detok_push(tok);
       if (!text.empty()) route(text, out);
     }
@@ -1185,7 +1404,11 @@ void StreamParser::end_body(std::vector<Delta>& out) {
   } else if (kind_ == Kind::ToolJson && tool_) {
     close_tool(out);
   } else if (kind_ == Kind::ToolXml) {
-    close_qwen_tool(out, false);
+    if (fmt_->kind == ChatFormatKind::MuseGlimmer) {
+      close_muse_tool(out, true);
+    } else {
+      close_qwen_tool(out, false);
+    }
   }
   state_ = State::Outside;
   kind_ = Kind::None;
@@ -1526,6 +1749,83 @@ void StreamParser::close_qwen_tool(std::vector<Delta>& out, bool complete) {
   tool_calls_.push_back(ToolCall{id, name, arguments});
   out.push_back(Delta{.tool_call = ToolCallDelta{idx, id, name, arguments}});
   (void)check_tool_loop(tool_calls_.back(), static_cast<std::size_t>(idx));
+}
+
+void StreamParser::close_muse_tool(std::vector<Delta>& out, bool complete) {
+  const std::string raw = std::move(xml_tool_buf_);
+  xml_tool_buf_.clear();
+  auto unescape_attr = [](std::string_view s) {
+    std::string res;
+    res.reserve(s.size());
+    for (std::size_t i = 0; i < s.size();) {
+      if (s.substr(i).starts_with("&amp;")) { res.push_back('&'); i += 5; }
+      else if (s.substr(i).starts_with("&quot;")) { res.push_back('"'); i += 6; }
+      else if (s.substr(i).starts_with("&#39;")) { res.push_back('\''); i += 5; }
+      else if (s.substr(i).starts_with("&lt;")) { res.push_back('<'); i += 4; }
+      else if (s.substr(i).starts_with("&gt;")) { res.push_back('>'); i += 4; }
+      else { res.push_back(s[i++]); }
+    }
+    return res;
+  };
+  const std::string_view sv(raw);
+  constexpr std::string_view kInvOpen = "<atem:invoke name=\"";
+  constexpr std::string_view kInvEnd = "</atem:invoke>";
+  constexpr std::string_view kParamOpen = "<atem:parameter name=\"";
+  constexpr std::string_view kParamEnd = "</atem:parameter>";
+
+  std::size_t inv_cursor = 0;
+  while (inv_cursor < sv.size()) {
+    const std::size_t inv_pos = sv.find(kInvOpen, inv_cursor);
+    if (inv_pos == std::string_view::npos) break;
+    const std::size_t name_start = inv_pos + kInvOpen.size();
+    const std::size_t name_end = sv.find("\">", name_start);
+    if (name_end == std::string_view::npos) break;
+    const std::string name = unescape_attr(sv.substr(name_start, name_end - name_start));
+    const std::size_t body_start = name_end + 2;
+    const std::size_t inv_end = sv.find(kInvEnd, body_start);
+    if (inv_end == std::string_view::npos && !complete) break;
+    const std::string_view body =
+        inv_end == std::string_view::npos ? sv.substr(body_start) : sv.substr(body_start, inv_end - body_start);
+    inv_cursor = (inv_end == std::string_view::npos) ? sv.size() : inv_end + kInvEnd.size();
+    if (name.empty()) continue;
+
+    Json args_obj = Json::object();
+    std::size_t cursor = 0;
+    while (cursor < body.size()) {
+      const std::size_t p_pos = body.find(kParamOpen, cursor);
+      if (p_pos == std::string_view::npos) break;
+      const std::size_t pn_start = p_pos + kParamOpen.size();
+      const std::size_t pn_end = body.find("\">", pn_start);
+      if (pn_end == std::string_view::npos) break;
+      const std::string pname = unescape_attr(body.substr(pn_start, pn_end - pn_start));
+      const std::size_t val_start = pn_end + 2;
+      const std::size_t val_end = body.find(kParamEnd, val_start);
+      if (val_end == std::string_view::npos) break;
+      cursor = val_end + kParamEnd.size();
+      const std::string_view val = body.substr(val_start, val_end - val_start);
+      if (!pname.empty()) {
+        const std::string_view stripped = uni::py_strip(val);
+        bool parsed_json = false;
+        if (!stripped.empty() &&
+            (stripped.front() == '{' || stripped.front() == '[' || stripped == "true" || stripped == "false" ||
+             stripped == "null" || (stripped.front() == '-' || (stripped.front() >= '0' && stripped.front() <= '9')))) {
+          try {
+            args_obj[pname] = py::json_loads(stripped);
+            parsed_json = true;
+          } catch (const py::JsonDecodeError&) {
+          }
+        }
+        if (!parsed_json) args_obj[pname] = std::string(val);
+      }
+    }
+
+    const int idx = static_cast<int>(tool_calls_.size());
+    const std::string id = new_id_();
+    const std::string arguments = py::json_dumps(args_obj);
+    tool_calls_.push_back(ToolCall{id, name, arguments});
+    out.push_back(Delta{.tool_call = ToolCallDelta{idx, id, name, arguments}});
+    if (check_tool_loop(tool_calls_.back(), static_cast<std::size_t>(idx))) break;
+  }
 }
 
 }  // namespace ingine::text

@@ -71,7 +71,13 @@ void handle_signal(int) {
 
 // tokenizer_config.json "model_max_length" (the Python server's fallback context limit), else 1 << 20.
 int tokenizer_max_length(const std::filesystem::path& model_dir) {
-  std::ifstream in(model_dir / "tokenizer_config.json");
+  std::filesystem::path cfg_path = model_dir / "tokenizer_config.json";
+  std::error_code ec;
+  if (!std::filesystem::is_regular_file(cfg_path, ec)) {
+    const auto compat = model_dir / "tokenizer-compat" / "tokenizer_config.json";
+    if (std::filesystem::is_regular_file(compat, ec)) cfg_path = compat;
+  }
+  std::ifstream in(cfg_path);
   if (!in) return 1 << 20;
   try {
     const auto cfg = nlohmann::json::parse(in);
@@ -122,7 +128,9 @@ void maybe_log_gpu_unlock_notice(spdlog::logger& log) {
 }  // namespace
 
 int main(int argc, char** argv) {
-  std::string model_dir, host = "127.0.0.1", ablation, dflash2_dir, backend = "fast", model_id, log_level = "INFO";
+  std::string model_dir, host = "127.0.0.1", ablation, dflash2_dir, draft_spec_dflash2, mmproj_path, kv_hybrid_policy,
+      backend = "fast", model_id, log_level = "INFO";
+  int reasoning_budget_tokens = 2048;
   std::string draft_thermal_rope = "post";
   int draft_thermal_budget = -1;
   std::string offload_mode = "auto", expert_ranking, dump_router_stats, kv_swap_dir, kv_ckpt_path, kv_ckpt_resume;
@@ -312,8 +320,18 @@ int main(int argc, char** argv) {
   ap.option("--phase1-kvarn-recent", "",
             "Phase 1 Alpha KVarN exact BF16 recent window tokens (default 64; >= 0)",
             &phase1_kvarn_recent);
-  ap.option("--dflash2-dir", "", "native Apache-2.0 DFlash2DraftModel directory (config.json + model.safetensors; implies --spec)",
+  ap.option("--dflash2-dir", "", "native Apache-2.0 DFlash2DraftModel directory (config.json + model.safetensors) or GGUF (implies --spec)",
             &dflash2_dir);
+  ap.option("--draft-speculative-dflash2", "",
+            "alias for --dflash2-dir (Muse-Glimmer-1.5-30B DFlash-2 speculative drafter GGUF or HF directory)",
+            &draft_spec_dflash2);
+  ap.option("--mmproj", "", "optional Muse-Glimmer ViT-G/14 mmproj GGUF or HF directory", &mmproj_path);
+  ap.option("--kv-hybrid-policy", "{dense_bf16,global_q4_local_bf16,local_q4_global_bf16,global_q4_local_q4}",
+            "Muse-Glimmer 3:1 hybrid KV quantization policy (default global_q4_local_bf16)", &kv_hybrid_policy,
+            {"dense_bf16", "global_q4_local_bf16", "local_q4_global_bf16", "global_q4_local_q4"});
+  ap.option("--reasoning-budget", "",
+            "Muse-Glimmer reasoning token budget guard preventing empty-content burnout (default 2048; 0 = off)",
+            &reasoning_budget_tokens);
   ap.option("--draft-thermal-budget", "",
             "thermal-sparse drafting token budget (0 = off, overrides env; 64..4096; #1034)", &draft_thermal_budget);
   ap.option("--draft-thermal-rope", "{post,compact,window}",
@@ -744,6 +762,7 @@ int main(int argc, char** argv) {
     std::fprintf(stderr, "ingine-serve: error: --mtp-max-concurrency must be >= 0\n");
     return 2;
   }
+  if (dflash2_dir.empty() && !draft_spec_dflash2.empty()) dflash2_dir = draft_spec_dflash2;
   if (!dflash2_dir.empty()) spec = true;
   if (!dflash2_dir.empty() && max_batch > 1) {
     std::cerr << "ingine-serve: error: --dflash2-dir currently requires --max-batch 1 (batched speculation uses DSpark BatchDrafter)\n";
@@ -999,8 +1018,13 @@ int main(int argc, char** argv) {
     if (!persona_spec.empty()) {
       ingine::persona::ModelRuntimeIdentity runtime_id;
       runtime_id.prompt_renderer = prompt_renderer;
-      const std::filesystem::path tmpl_path = std::filesystem::path(model_dir) / "chat_template.jinja";
-      if (std::filesystem::is_regular_file(tmpl_path)) {
+      std::filesystem::path tmpl_path = std::filesystem::path(model_dir) / "chat_template.jinja";
+      std::error_code tmpl_ec;
+      if (!std::filesystem::is_regular_file(tmpl_path, tmpl_ec)) {
+        const auto compat_tmpl = std::filesystem::path(model_dir) / "tokenizer-compat" / "chat_template.jinja";
+        if (std::filesystem::is_regular_file(compat_tmpl, tmpl_ec)) tmpl_path = compat_tmpl;
+      }
+      if (std::filesystem::is_regular_file(tmpl_path, tmpl_ec)) {
         runtime_id.chat_template_sha256 = ingine::persona::sha256_file_hex(tmpl_path);
       }
       personas = std::make_shared<ingine::persona::PersonaCatalog>(
@@ -1473,6 +1497,9 @@ int main(int argc, char** argv) {
       options.spec = spec;
       options.ngram_draft = ngram_draft_cfg;
       options.dflash2_dir = dflash2_dir;
+      options.mmproj_path = mmproj_path;
+      options.kv_hybrid_policy = kv_hybrid_policy;
+      options.reasoning_budget_tokens = reasoning_budget_tokens;
       options.draft_thermal_budget = ap.given("--draft-thermal-budget") ? draft_thermal_budget : -1;
       options.draft_thermal_rope = ap.given("--draft-thermal-rope") ? draft_thermal_rope : std::string{};
       options.spec_threshold = float(spec_threshold);

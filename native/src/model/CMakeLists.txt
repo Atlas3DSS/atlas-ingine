@@ -32,6 +32,7 @@ target_link_libraries(ingine_model PUBLIC
   ingine_model_deepseek_host
   ingine_glm5_cpu
   ingine_qwen38_cpu
+  ingine_muse_glimmer_cpu
   ingine_kernels_dense
   ingine_kernels_moe
   ingine_kernels_attn
@@ -43,6 +44,7 @@ if(INGINE_BACKEND STREQUAL "CUDA")
     ingine_qwen38_cuda
     ingine_qwen4exp_cuda
     ingine_eg2_cuda
+    ingine_muse_glimmer_cuda
     ingine_model_deepseek_cuda
     ingine_glm5_cuda)
 endif()

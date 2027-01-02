@@ -202,3 +202,27 @@ if(INGINE_BACKEND STREQUAL "CUDA")
     TIMEOUT 600
   )
 endif()
+
+ingine_add_test(
+  NAME muse_glimmer_cpu
+  SOURCES test_muse_glimmer_cpu.cpp
+  LIBS ingine_muse_glimmer_cpu ingine_engine ingine_text nlohmann_json::nlohmann_json
+  LABELS backend muse_glimmer cpu
+  ORACLE
+)
+
+if(INGINE_BACKEND STREQUAL "CUDA")
+  ingine_add_test(
+    NAME muse_glimmer_gpu
+    SOURCES test_muse_glimmer_gpu.cpp
+    LIBS ingine_muse_glimmer_cuda ingine_muse_glimmer_cpu ingine_core ingine_engine nlohmann_json::nlohmann_json CUDA::cudart
+    LABELS backend muse_glimmer gpu
+    GPU
+    ORACLE
+    TIMEOUT 300
+  )
+
+  add_executable(eval_muse_glimmer eval_muse_glimmer.cpp)
+  ingine_internal_includes(eval_muse_glimmer)
+  target_link_libraries(eval_muse_glimmer PRIVATE ingine_muse_glimmer_cuda ingine_muse_glimmer_cpu ingine_core ingine_text ingine_engine nlohmann_json::nlohmann_json CUDA::cudart)
+endif()

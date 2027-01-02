@@ -1,0 +1,351 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://atlas3dss.dev/schemas/atlas-trunk-gate-telemetry.v1.json",
+  "title": "Atlas Stage-0 Micromachine Trunk G0..G4 Gate Telemetry Contract (v1)",
+  "description": "Locked fail-closed Draft 2020-12 contract emitted on GET /v1/gates/telemetry and additive GET /health['trunk_gates'] across G0..G4 lockstep gates (chemistry #7708, atlas-ingine-core, atlas-ingine-ux-team).",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "certifies_zero_unknowns",
+    "trunk_id",
+    "trunk_topology",
+    "model_family",
+    "spec_sha256",
+    "active_gate",
+    "g0_base_pin",
+    "g1_micromachine_clean",
+    "g2_token_renderer_collar",
+    "g3_bolt_on_rlm",
+    "g4_cross_family_publish",
+    "falses_and_wins"
+  ],
+  "allOf": [
+    {
+      "if": {
+        "properties": { "trunk_topology": { "const": "dense" } },
+        "required": ["trunk_topology"]
+      },
+      "then": {
+        "properties": {
+          "g3_bolt_on_rlm": {
+            "properties": {
+              "r3_route_replay": { "enum": [false, null] }
+            }
+          }
+        }
+      }
+    }
+  ],
+  "properties": {
+    "schema_version": {
+      "const": "atlas-trunk-gate-telemetry/v1"
+    },
+    "certifies_zero_unknowns": {
+      "const": false
+    },
+    "trunk_id": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128
+    },
+    "trunk_topology": {
+      "type": "string",
+      "enum": ["dense", "moe_cleaved"],
+      "description": "Trunk architecture under head-to-head G0..G4 evaluation (R3 KV-slot route replay active on moe_cleaved, no-op false/null on dense)."
+    },
+    "model_family": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 64
+    },
+    "spec_sha256": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "active_gate": {
+      "type": "string",
+      "enum": ["G0", "G1", "G2", "G3", "G4"]
+    },
+    "g0_base_pin": {
+      "type": "object",
+      "additionalProperties": false,
+      "allOf": [{ "$ref": "#/$defs/knee_parity_pass_guard" }],
+      "required": [
+        "status",
+        "upstream_repo",
+        "upstream_sha",
+        "file_sha256",
+        "hashseed_1_vs_999_match",
+        "bits_per_byte",
+        "tok_per_s",
+        "vram_mib",
+        "cross_runtime_baselines"
+      ],
+      "properties": {
+        "status": { "$ref": "#/$defs/gate_status" },
+        "upstream_repo": { "type": ["string", "null"], "maxLength": 256 },
+        "upstream_sha": { "type": ["string", "null"], "pattern": "^[0-9a-f]{7,64}$" },
+        "file_sha256": { "type": ["string", "null"], "pattern": "^[0-9a-f]{64}$" },
+        "hashseed_1_vs_999_match": { "type": ["boolean", "null"] },
+        "bits_per_byte": { "type": ["number", "null"], "minimum": 0.0 },
+        "tok_per_s": { "type": ["number", "null"], "minimum": 0.0 },
+        "vram_mib": { "type": ["number", "null"], "minimum": 0.0 },
+        "cross_runtime_baselines": {
+          "type": "object",
+          "additionalProperties": { "$ref": "#/$defs/runtime_baseline" }
+        },
+        "memory_tier_knee": {
+          "oneOf": [
+            { "type": "null" },
+            { "$ref": "#/$defs/memory_tier_knee" }
+          ]
+        }
+      }
+    },
+    "g1_micromachine_clean": {
+      "type": "object",
+      "additionalProperties": false,
+      "allOf": [{ "$ref": "#/$defs/knee_parity_pass_guard" }],
+      "required": [
+        "status",
+        "cleave_ratio",
+        "works_with_all_pass",
+        "bits_per_byte_delta",
+        "update_kept",
+        "rounding_mode",
+        "causal_shuffle_collar_drop"
+      ],
+      "properties": {
+        "status": { "$ref": "#/$defs/gate_status" },
+        "cleave_ratio": { "type": ["number", "null"], "minimum": 0.0, "maximum": 1.0 },
+        "works_with_all_pass": { "type": ["boolean", "null"] },
+        "bits_per_byte_delta": { "type": ["number", "null"] },
+        "update_kept": { "type": ["number", "null"] },
+        "rounding_mode": { "type": ["string", "null"], "enum": ["sr", "rtn", "none", null] },
+        "causal_shuffle_collar_drop": { "type": ["number", "null"] },
+        "memory_tier_knee": {
+          "oneOf": [
+            { "type": "null" },
+            { "$ref": "#/$defs/memory_tier_knee" }
+          ]
+        }
+      }
+    },
+    "g2_token_renderer_collar": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "status",
+        "renderer_kind",
+        "injection_spoofs_n",
+        "injection_trials_n",
+        "prefix_breaks_n",
+        "prefix_trials_n",
+        "kv_prefix_reuse_pct",
+        "offloop_block_hash_ms",
+        "causal_collar_drop"
+      ],
+      "properties": {
+        "status": { "$ref": "#/$defs/gate_status" },
+        "renderer_kind": {
+          "type": ["string", "null"],
+          "enum": ["token_id_structural", "jinja_legacy", "none", null]
+        },
+        "injection_spoofs_n": { "type": ["integer", "null"], "minimum": 0 },
+        "injection_trials_n": { "type": ["integer", "null"], "minimum": 0 },
+        "prefix_breaks_n": { "type": ["integer", "null"], "minimum": 0 },
+        "prefix_trials_n": { "type": ["integer", "null"], "minimum": 0 },
+        "kv_prefix_reuse_pct": { "type": ["number", "null"], "minimum": 0.0, "maximum": 100.0 },
+        "offloop_block_hash_ms": { "type": ["number", "null"], "minimum": 0.0 },
+        "causal_collar_drop": { "type": ["number", "null"] }
+      }
+    },
+    "g3_bolt_on_rlm": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "status",
+        "r3_route_replay",
+        "support_s_t_mean_tokens",
+        "kl_divergence",
+        "effort_level",
+        "reasoning_budget_tokens",
+        "two_tool_surface",
+        "verifier_exploit_passes",
+        "base_regression_delta"
+      ],
+      "properties": {
+        "status": { "$ref": "#/$defs/gate_status" },
+        "r3_route_replay": { "type": ["boolean", "null"] },
+        "support_s_t_mean_tokens": { "type": ["number", "null"], "minimum": 0.0 },
+        "kl_divergence": { "type": ["number", "null"], "minimum": 0.0 },
+        "effort_level": { "type": ["string", "null"], "enum": ["low", "high", "max", null] },
+        "reasoning_budget_tokens": { "type": ["integer", "null"], "minimum": 0 },
+        "two_tool_surface": { "type": ["boolean", "null"] },
+        "verifier_exploit_passes": { "type": ["integer", "null"], "minimum": 0 },
+        "base_regression_delta": { "type": ["number", "null"] }
+      }
+    },
+    "g4_cross_family_publish": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "status",
+        "gates_cleared",
+        "vault_0444_ok",
+        "sha256sums_ok",
+        "attest_receipt",
+        "hf_repo_id",
+        "hf_repo_sha"
+      ],
+      "properties": {
+        "status": { "$ref": "#/$defs/gate_status" },
+        "gates_cleared": {
+          "type": "array",
+          "uniqueItems": true,
+          "maxItems": 5,
+          "items": { "type": "string", "enum": ["G0", "G1", "G2", "G3", "G4"] }
+        },
+        "vault_0444_ok": { "type": ["boolean", "null"] },
+        "sha256sums_ok": { "type": ["boolean", "null"] },
+        "attest_receipt": { "type": ["string", "null"], "pattern": "^att-[0-9a-f]{8,}$" },
+        "hf_repo_id": { "type": ["string", "null"], "maxLength": 256 },
+        "hf_repo_sha": { "type": ["string", "null"], "pattern": "^[0-9a-f]{7,64}$" }
+      }
+    },
+    "falses_and_wins": {
+      "type": "array",
+      "maxItems": 256,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["gate", "outcome", "atomic_id", "summary", "metric", "receipt"],
+        "properties": {
+          "gate": { "type": "string", "enum": ["G0", "G1", "G2", "G3", "G4"] },
+          "outcome": { "type": "string", "enum": ["WIN", "FALSE", "NOGOOD", "OPEN"] },
+          "atomic_id": { "type": ["string", "null"], "maxLength": 32 },
+          "summary": { "type": "string", "minLength": 1, "maxLength": 280 },
+          "metric": { "type": ["number", "null"] },
+          "receipt": { "type": ["string", "null"], "maxLength": 128 }
+        }
+      }
+    }
+  },
+  "$defs": {
+    "gate_status": {
+      "type": "string",
+      "enum": ["pending", "running", "pass", "fail", "skipped"]
+    },
+    "runtime_baseline": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["bits_per_byte", "tok_per_s", "vram_mib"],
+      "properties": {
+        "bits_per_byte": { "type": ["number", "null"], "minimum": 0.0 },
+        "tok_per_s": { "type": ["number", "null"], "minimum": 0.0 },
+        "vram_mib": { "type": ["number", "null"], "minimum": 0.0 }
+      }
+    },
+    "memory_tier_knee_point": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "label",
+        "residency_mode",
+        "quant",
+        "placement_tier",
+        "vram_mib",
+        "ram_mib",
+        "nvme_mmap_mib",
+        "trunk_switch_ms",
+        "ttft_ms",
+        "tok_per_s",
+        "bits_per_byte",
+        "oom_or_failed"
+      ],
+      "properties": {
+        "label": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "residency_mode": { "type": "string", "enum": ["single_trunk", "dyad_coresident"] },
+        "quant": {
+          "type": "string",
+          "enum": ["bf16", "fp8", "q8", "q6", "q4_k", "qad_int4", "nvfp4", "ingpack1", "mixed_dyad"]
+        },
+        "placement_tier": {
+          "type": "string",
+          "enum": ["single_vram_hot", "dual_vram_hot", "vram_pinned_ram", "vram_ram_nvme_mmap"]
+        },
+        "vram_mib": { "type": ["number", "null"], "minimum": 0.0 },
+        "ram_mib": { "type": ["number", "null"], "minimum": 0.0 },
+        "nvme_mmap_mib": { "type": ["number", "null"], "minimum": 0.0 },
+        "trunk_switch_ms": { "type": ["number", "null"], "minimum": 0.0 },
+        "ttft_ms": { "type": ["number", "null"], "minimum": 0.0 },
+        "tok_per_s": { "type": ["number", "null"], "minimum": 0.0 },
+        "bits_per_byte": { "type": ["number", "null"], "minimum": 0.0 },
+        "oom_or_failed": { "type": "boolean" },
+        "scheduler_policy": {
+          "type": ["string", "null"],
+          "enum": [
+            "naive_fifo",
+            "trunk_aware_sticky",
+            "pinned_ram_async_prefetch",
+            "kv_lease_hold",
+            "nvme_ram_vram_slab_stream",
+            "none",
+            null
+          ]
+        },
+        "device_arch": { "type": ["string", "null"], "maxLength": 32 },
+        "swap_stall_ms": { "type": ["number", "null"], "minimum": 0.0 },
+        "p95_latency_ms": { "type": ["number", "null"], "minimum": 0.0 },
+        "p99_latency_ms": { "type": ["number", "null"], "minimum": 0.0 },
+        "cross_tier_bit_exact_parity": { "type": ["boolean", "null"] },
+        "output_tokens_sha256": { "type": ["string", "null"], "pattern": "^[0-9a-f]{64}$" }
+      }
+    },
+    "knee_parity_pass_guard": {
+      "if": {
+        "properties": { "status": { "const": "pass" } },
+        "required": ["status"]
+      },
+      "then": {
+        "properties": {
+          "memory_tier_knee": {
+            "oneOf": [
+              { "type": "null" },
+              {
+                "type": "object",
+                "properties": {
+                  "sweep_points": {
+                    "type": "array",
+                    "items": {
+                      "type": "object",
+                      "properties": {
+                        "cross_tier_bit_exact_parity": { "enum": [true, null] }
+                      }
+                    }
+                  }
+                }
+              }
+            ]
+          }
+        }
+      }
+    },
+    "memory_tier_knee": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["residency_mode", "sweep_points", "empirical_knee_label", "knee_criterion"],
+      "properties": {
+        "residency_mode": { "type": "string", "enum": ["single_trunk", "dyad_coresident"] },
+        "sweep_points": {
+          "type": "array",
+          "maxItems": 128,
+          "items": { "$ref": "#/$defs/memory_tier_knee_point" }
+        },
+        "empirical_knee_label": { "type": ["string", "null"], "maxLength": 128 },
+        "knee_criterion": { "type": ["string", "null"], "maxLength": 256 }
+      }
+    }
+  }
+}

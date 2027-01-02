@@ -29,6 +29,14 @@ ingine_add_test(NAME core_polyphase_collar SOURCES test_polyphase_collar.cpp LIB
 ingine_add_test(NAME core_speculative_cascade SOURCES test_speculative_cascade.cpp LIBS ingine_core)
 ingine_add_test(NAME core_tenet_vm SOURCES test_tenet_vm.cpp LIBS ingine_core)
 ingine_add_test(NAME core_jepa_seam SOURCES test_jepa_seam.cpp LIBS ingine_core)
+ingine_add_test(NAME test_omni_prefill_alpha_zero_exact_parity SOURCES test_omni_prefill_alpha_zero_exact_parity.cpp LIBS ingine_core)
+ingine_add_test(NAME test_omni_prefill_channel_shuffle_collar SOURCES test_omni_prefill_channel_shuffle_collar.cpp LIBS ingine_core)
+ingine_add_test(NAME test_g1_socket_layout SOURCES test_g1_socket_layout.cpp LIBS ingine_core nlohmann_json::nlohmann_json)
+ingine_add_test(NAME test_g2_hybrid_state_slab SOURCES test_g2_hybrid_state_slab.cpp LIBS ingine_core)
+ingine_add_test(NAME test_g2_token_structural_renderer SOURCES test_g2_token_structural_renderer.cpp
+                LIBS ingine_core ingine_text nlohmann_json::nlohmann_json)
+ingine_add_test(NAME test_g3_rlm_microkernel_and_guards SOURCES test_g3_rlm_microkernel_and_guards.cpp
+                LIBS ingine_core nlohmann_json::nlohmann_json)
 
 # Consolidated Phase 1 Alpha CPU suite (D2: a0 + a1_a2 + a3 + a4 -> 1 target, 0 lost assertions).
 foreach(_p1_stage a0 a1_a2 a3 a4)

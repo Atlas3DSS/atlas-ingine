@@ -990,6 +990,12 @@ Json ChatServer::model_card() const {
     card["clause_min_tokens"] = tandem_.clause_min_tokens;
     card["clause_max_tokens"] = tandem_.clause_max_tokens;
   }
+  if (const std::string tj = generator_.telemetry_json(); !tj.empty()) {
+    try {
+      card["muse_glimmer"] = Json::parse(tj);
+    } catch (...) {
+    }
+  }
   return card;
 }
 
@@ -2581,6 +2587,12 @@ void ChatServer::handle_get(const httplib::Request& req, httplib::Response& res)
     if (const auto tel = generator_.elastic_kv_telemetry(); tel.has_value()) {
       health["elastic_kv"] = elastic_kv_telemetry_json(*tel);
     }
+    if (const std::string tj = generator_.telemetry_json(); !tj.empty()) {
+      try {
+        health["muse_glimmer"] = Json::parse(tj);
+      } catch (...) {
+      }
+    }
     send_json(res, 200, health);
   } else if (path == "/stats") {
     Json st = live_stats();
@@ -2596,6 +2608,17 @@ void ChatServer::handle_get(const httplib::Request& req, httplib::Response& res)
     send_json(res, 200, dual_polarity_snapshot_json());
   } else if (path == "/v1/pack") {
     handle_get_pack(req, res);
+  } else if (path == "/v1/preflight/quant") {
+    const std::string tj = generator_.telemetry_json();
+    if (tj.empty()) {
+      send_error(res, 404, "preflight quant telemetry is not exposed by this model backend");
+      return;
+    }
+    try {
+      send_json(res, 200, Json::parse(tj));
+    } catch (const std::exception& e) {
+      send_error(res, 500, std::string("invalid backend telemetry JSON: ") + e.what());
+    }
   } else if (path == "/v1/models") {
     res.set_header("X-Ingine-Kv-Mode", server_kv_mode_);
     res.set_header("X-Ingine-Kv-Cache-Mode", model::to_string(kv_cache_mode_));

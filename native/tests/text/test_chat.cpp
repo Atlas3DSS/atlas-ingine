@@ -342,6 +342,31 @@ int main() {
     const RenderedPrompt r_nosys = qfmt_single.render(q_nosys, Json(), ChatOptions{});
     c.expect(r_nosys.root_prefix_tokens == 0,
              "qwen35_single: user-only prompt has root_prefix_tokens == 0");
+
+    // 7. Qwen4 tokenizer-compat/ subdirectory fallback (tokenizer.json + chat_template.jinja) without root files.
+    const auto dir_compat = base / "qwen4_compat";
+    std::filesystem::create_directories(dir_compat / "tokenizer-compat");
+    std::ofstream(dir_compat / "tokenizer-compat" / "tokenizer.json") << tok_json;
+    std::ofstream(dir_compat / "tokenizer-compat" / "chat_template.jinja") << tmpl_dual;
+    const Tokenizer tok_compat = Tokenizer::load(dir_compat);
+    c.expect(tok_compat.sha256() == qfmt_dual.tokenizer().sha256(),
+             "tokenizer-compat: Tokenizer::load falls back cleanly to tokenizer-compat/tokenizer.json");
+    const ChatFormat qfmt_compat = ChatFormat::load(dir_compat);
+    const RenderedPrompt r_compat = qfmt_compat.render(q_a, Json(), ChatOptions{});
+    c.expect(r_compat.ids == r_a.ids && r_compat.root_prefix_tokens == r_a.root_prefix_tokens,
+             "tokenizer-compat: ChatFormat::load falls back to tokenizer-compat/ and renders bit-identically");
+
+    // 8. Root files take precedence over tokenizer-compat/ when both exist.
+    const auto dir_prec = base / "qwen4_prec";
+    std::filesystem::create_directories(dir_prec / "tokenizer-compat");
+    std::ofstream(dir_prec / "tokenizer.json") << tok_json;
+    std::ofstream(dir_prec / "chat_template.jinja") << tmpl_single;
+    std::ofstream(dir_prec / "tokenizer-compat" / "tokenizer.json") << tok_json;
+    std::ofstream(dir_prec / "tokenizer-compat" / "chat_template.jinja") << tmpl_dual;
+    const ChatFormat qfmt_prec = ChatFormat::load(dir_prec);
+    const RenderedPrompt r_prec = qfmt_prec.render(q_nosys, Json(), ChatOptions{});
+    c.expect(r_prec.text == r_nosys.text && r_prec.root_prefix_tokens == 0,
+             "tokenizer-compat: root chat_template.jinja takes precedence over tokenizer-compat/");
   }
   return c.finish("text_chat");
 }

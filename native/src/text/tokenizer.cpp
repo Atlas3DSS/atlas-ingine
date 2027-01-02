@@ -459,7 +459,15 @@ Tokenizer Tokenizer::load(const std::filesystem::path& model_dir) {
   if (std::filesystem::is_regular_file(model_dir, ec)) {
     return load_file(model_dir);
   }
-  return load_file(model_dir / "tokenizer.json");
+  const auto direct = model_dir / "tokenizer.json";
+  if (std::filesystem::is_regular_file(direct, ec)) {
+    return load_file(direct);
+  }
+  const auto compat = model_dir / "tokenizer-compat" / "tokenizer.json";
+  if (std::filesystem::is_regular_file(compat, ec)) {
+    return load_file(compat);
+  }
+  return load_file(direct);
 }
 
 Tokenizer Tokenizer::from_json(std::string_view tokenizer_json) {
