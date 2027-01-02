@@ -1,0 +1,164 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://atlas3dss.github.io/atlas-ingine/schemas/rnpd-juncture.schema.json",
+  "title": "Atlas RNPD Juncture Contract Draft (atlas_rnpd_juncture/v1)",
+  "description": "Proposed additive Draft 2020-12 contract for the 64B AtlasRnpdJunctureFrame and 64B AtlasRnpdCuboidDesc paired with frozen AtlasLfgBrineFrame via active_port_flags bits 9..11.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "certifies_zero_unknowns",
+    "external_api_calls",
+    "zero_pickle",
+    "toggle_enable",
+    "abi_sizes",
+    "m92_mode",
+    "domain_id",
+    "sampler_mode",
+    "in_m08_bubble",
+    "allow_base_commit",
+    "state_epoch_id",
+    "step_index",
+    "step_total",
+    "state_dim",
+    "range_rank",
+    "null_dim",
+    "bounce_count",
+    "brine_reject_count",
+    "max_range_drift",
+    "max_barrier_violation",
+    "local_time_l2",
+    "toggle_off_max_diff",
+    "seam_break_mask_hex"
+  ],
+  "properties": {
+    "schema_version": {
+      "const": "atlas_rnpd_juncture/v1"
+    },
+    "certifies_zero_unknowns": {
+      "const": false
+    },
+    "external_api_calls": {
+      "const": 0
+    },
+    "zero_pickle": {
+      "const": true
+    },
+    "toggle_enable": {
+      "type": "boolean"
+    },
+    "abi_sizes": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["frame_bytes", "cuboid_desc_bytes"],
+      "properties": {
+        "frame_bytes": { "const": 64 },
+        "cuboid_desc_bytes": { "const": 64 }
+      }
+    },
+    "m92_mode": {
+      "type": "string",
+      "enum": ["NEITHER", "NOGOOD_ONLY", "GREEDY_ONLY", "BOTH"]
+    },
+    "domain_id": {
+      "type": "string",
+      "enum": ["GENERIC", "PERSONA_SKIN", "PERSONA_EYE", "BOTANICA_LEAF", "BOTANICA_MORPH"]
+    },
+    "sampler_mode": {
+      "type": "string",
+      "enum": ["ONE_STEP", "DDNM_SDE", "FLOW_ODE", "FLOW_SDE"]
+    },
+    "in_m08_bubble": {
+      "type": "boolean"
+    },
+    "allow_base_commit": {
+      "type": "boolean"
+    },
+    "state_epoch_id": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 4294967295
+    },
+    "step_index": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 4294967295
+    },
+    "step_total": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 4294967295
+    },
+    "state_dim": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 4294967295
+    },
+    "range_rank": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 4294967295
+    },
+    "null_dim": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 4294967295
+    },
+    "bounce_count": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 4294967295
+    },
+    "brine_reject_count": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 4294967295
+    },
+    "max_range_drift": {
+      "type": "number",
+      "minimum": 0.0
+    },
+    "max_barrier_violation": {
+      "type": "number",
+      "minimum": 0.0
+    },
+    "local_time_l2": {
+      "type": "number",
+      "minimum": 0.0
+    },
+    "toggle_off_max_diff": {
+      "type": "number",
+      "minimum": 0.0
+    },
+    "seam_break_mask_hex": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{16}$"
+    }
+  },
+  "allOf": [
+    {
+      "if": { "properties": { "m92_mode": { "const": "BOTH" } } },
+      "then": { "properties": { "in_m08_bubble": { "const": true } } }
+    },
+    {
+      "if": { "properties": { "toggle_enable": { "const": false } } },
+      "then": {
+        "properties": {
+          "m92_mode": { "const": "NEITHER" },
+          "allow_base_commit": { "const": false },
+          "toggle_off_max_diff": { "const": 0.0 }
+        }
+      }
+    },
+    {
+      "if": { "properties": { "allow_base_commit": { "const": true } } },
+      "then": {
+        "properties": {
+          "toggle_enable": { "const": true },
+          "m92_mode": { "const": "GREEDY_ONLY" },
+          "in_m08_bubble": { "const": false }
+        }
+      }
+    }
+  ]
+}

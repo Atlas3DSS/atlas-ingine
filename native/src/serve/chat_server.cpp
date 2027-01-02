@@ -2,10 +2,13 @@
 
 #include "ingine/atlas_learner.h"
 #include "ingine/belief_isa.h"
+#include "ingine/jepa_seam.h"
 #include "ingine/platonic_catalog.h"
 #include "ingine/residual_lattice_gate.h"
 #include "ingine/robot_glass_gate.h"
+#include "ingine/speculative_cascade.h"
 #include "ingine/stack_opt_runtime.h"
+#include "ingine/tenet_vm.h"
 #include "ingine/visual_diphthongs.h"
 
 #include "core/sha256.h"
@@ -2741,6 +2744,75 @@ void ChatServer::handle_get(const httplib::Request& req, httplib::Response& res)
       send_json(res, 200, ingine::wave37::emit_residual_lattice_gate_json(payload));
     } catch (const std::exception& ex) {
       send_error(res, 400, std::string("invalid /v1/platonic/residual-lattice-gate query: ") + ex.what());
+    }
+  } else if (path == "/v1/platonic/speculative-cascade") {
+    try {
+      ingine::wave37::SpeculativeCascadeQuery q;
+      if (req.has_param("profile") && !req.get_param_value("profile").empty()) {
+        q.profile = req.get_param_value("profile");
+      }
+      if (req.has_param("enabled")) {
+        if (req.get_param_value_count("enabled") != 1) throw std::invalid_argument("duplicate enabled");
+        const std::string v = req.get_param_value("enabled");
+        if (v == "1" || v == "true") q.enabled = true;
+        else if (v == "0" || v == "false") q.enabled = false;
+        else throw std::invalid_argument("enabled must be 0|1|false|true");
+      }
+      if (req.has_param("warm_rel_bpt_thresh")) {
+        q.knee_dials.warm_rel_bpt_thresh = std::stod(req.get_param_value("warm_rel_bpt_thresh"));
+      }
+      if (req.has_param("recal_lr")) {
+        q.knee_dials.recal_lr = std::stod(req.get_param_value("recal_lr"));
+      }
+      if (req.has_param("type4_min_mi_bits")) {
+        q.knee_dials.type4_min_mi_bits = std::stod(req.get_param_value("type4_min_mi_bits"));
+      }
+      if (req.has_param("max_draft_k")) {
+        q.max_draft_k = std::stoi(req.get_param_value("max_draft_k"));
+      }
+      const auto payload = ingine::wave37::run_speculative_cascade_preset(q);
+      send_json(res, 200, ingine::wave37::emit_speculative_cascade_json(payload));
+    } catch (const std::exception& ex) {
+      send_error(res, 400, std::string("invalid /v1/platonic/speculative-cascade query: ") + ex.what());
+    }
+  } else if (path == "/v1/platonic/tenet-vm") {
+    try {
+      ingine::wave37::TenetVmQuery q;
+      if (req.has_param("scenario") && !req.get_param_value("scenario").empty()) {
+        q.scenario = req.get_param_value("scenario");
+      }
+      if (req.has_param("enabled")) {
+        if (req.get_param_value_count("enabled") != 1) throw std::invalid_argument("duplicate enabled");
+        const std::string v = req.get_param_value("enabled");
+        if (v == "1" || v == "true") q.enabled = true;
+        else if (v == "0" || v == "false") q.enabled = false;
+        else throw std::invalid_argument("enabled must be 0|1|false|true");
+      }
+      if (req.has_param("seam_decay_shift")) q.seam_decay_shift = std::stoi(req.get_param_value("seam_decay_shift"));
+      if (req.has_param("ticks_phase_a")) q.ticks_phase_a = std::stoi(req.get_param_value("ticks_phase_a"));
+      if (req.has_param("ticks_phase_b")) q.ticks_phase_b = std::stoi(req.get_param_value("ticks_phase_b"));
+      const auto payload = ingine::wave37::run_tenet_vm_preset(q);
+      send_json(res, 200, ingine::wave37::emit_tenet_vm_json(payload));
+    } catch (const std::exception& ex) {
+      send_error(res, 400, std::string("invalid /v1/platonic/tenet-vm query: ") + ex.what());
+    }
+  } else if (path == "/v1/platonic/jepa-seam") {
+    try {
+      bool enabled = false;
+      if (req.has_param("enabled")) {
+        if (req.get_param_value_count("enabled") != 1) throw std::invalid_argument("duplicate enabled");
+        const std::string v = req.get_param_value("enabled");
+        if (v == "1" || v == "true") {
+          enabled = true;
+        } else if (v == "0" || v == "false") {
+          enabled = false;
+        } else {
+          throw std::invalid_argument("enabled must be 0|1|false|true");
+        }
+      }
+      send_json(res, 200, ingine::wave37::run_jepa_seam_probe(enabled));
+    } catch (const std::exception& ex) {
+      send_error(res, 400, std::string("invalid /v1/platonic/jepa-seam query: ") + ex.what());
     }
   } else if (path == "/v1/platonic/atlas-learner") {
     try {

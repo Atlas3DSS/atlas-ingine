@@ -35,15 +35,20 @@ def main() -> int:
 
     # 1. Verify bundled v1.1 fail-closed registry
     r_reg = _run([sys.executable, "-B", "-W", "error", str(REPO_ROOT / "tools" / "atlas_kernel_registry_v1_1.py")])
-    assert r_reg.returncode == 0, r_reg.stderr
+    if r_reg.returncode != 0:
+        raise AssertionError(r_reg.stderr)
 
     # 2. Verify quant_redo_engine.py zero-flip + monotonic commit-or-keep self-test
     r_qr = _run([sys.executable, "-B", "-W", "error", str(REPO_ROOT / "tools" / "quant_redo_engine.py"), "--self-test"])
-    assert r_qr.returncode == 0, r_qr.stderr
+    if r_qr.returncode != 0:
+        raise AssertionError(r_qr.stderr)
     qr = json.loads(r_qr.stdout)
-    assert qr["monotonic_improved"] is True
-    assert qr["stage3_zero_flip"]["integer_flips"] == 0
-    assert qr["certifies_zero_unknowns"] is False
+    if qr["monotonic_improved"] is not True:
+        raise AssertionError
+    if qr["stage3_zero_flip"]["integer_flips"] != 0:
+        raise AssertionError
+    if qr["certifies_zero_unknowns"] is not False:
+        raise AssertionError
 
     # 3. Live C++20 CLI cross-parity
     if cli is not None:
@@ -55,35 +60,53 @@ def main() -> int:
         ]:
             # Default OFF
             r_off = _run([str(cli), "--stack-opt-probe", "--arch", arch])
-            assert r_off.returncode == 0, r_off.stderr
+            if r_off.returncode != 0:
+                raise AssertionError(r_off.stderr)
             p_off = json.loads(r_off.stdout)
             sv.validate(p_off)
-            assert p_off["enabled"] is False
-            assert p_off["clean_hints_count"] == 0
-            assert p_off["dormant_reclaim"]["attempted"] is False
-            assert p_off["foveated_speech"]["diffused_count"] == 0
-            assert p_off["lfg_hook"]["active"] is False
-            assert p_off["live_activation"] is False
+            if p_off["enabled"] is not False:
+                raise AssertionError
+            if p_off["clean_hints_count"] != 0:
+                raise AssertionError
+            if p_off["dormant_reclaim"]["attempted"] is not False:
+                raise AssertionError
+            if p_off["foveated_speech"]["diffused_count"] != 0:
+                raise AssertionError
+            if p_off["lfg_hook"]["active"] is not False:
+                raise AssertionError
+            if p_off["live_activation"] is not False:
+                raise AssertionError
 
             # Opt-in ON
             r_on = _run([str(cli), "--stack-opt-probe", "--arch", arch, "--enabled", "1"])
-            assert r_on.returncode == 0, r_on.stderr
+            if r_on.returncode != 0:
+                raise AssertionError(r_on.stderr)
             p_on = json.loads(r_on.stdout)
             sv.validate(p_on)
-            assert p_on["enabled"] is True
-            assert p_on["fail_closed_unmeasured"] is exp_unmeasured
-            assert p_on["clean_hints_count"] == exp_clean_on
-            assert p_on["dormant_reclaim"]["attempted"] is True
-            assert p_on["dormant_reclaim"]["ok"] is True
-            assert p_on["dormant_reclaim"]["guards_bit_exact"] is True
-            assert p_on["dormant_reclaim"]["advised_bytes"] > 0
-            assert p_on["foveated_speech"]["diffused_count"] == 64
+            if p_on["enabled"] is not True:
+                raise AssertionError
+            if p_on["fail_closed_unmeasured"] is not exp_unmeasured:
+                raise AssertionError
+            if p_on["clean_hints_count"] != exp_clean_on:
+                raise AssertionError
+            if p_on["dormant_reclaim"]["attempted"] is not True:
+                raise AssertionError
+            if p_on["dormant_reclaim"]["ok"] is not True:
+                raise AssertionError
+            if p_on["dormant_reclaim"]["guards_bit_exact"] is not True:
+                raise AssertionError
+            if not (p_on["dormant_reclaim"]["advised_bytes"] > 0):
+                raise AssertionError
+            if p_on["foveated_speech"]["diffused_count"] != 64:
+                raise AssertionError
 
         # Verify locked atlas.learner.v1 fixtures through live C++20 CLI
         r_fx = _run([str(cli), "--atlas-learner-fixtures"])
-        assert r_fx.returncode == 0, r_fx.stderr
+        if r_fx.returncode != 0:
+            raise AssertionError(r_fx.stderr)
         fixtures = json.loads(r_fx.stdout)
-        assert len(fixtures) == 6
+        if len(fixtures) != 6:
+            raise AssertionError
         for cell in fixtures:
             lv.validate(cell)
 
@@ -120,11 +143,11 @@ def main() -> int:
                                 str(lc),
                                 str(fc),
                             ])
-                            assert rc.returncode == 0, rc.stderr
+                            if rc.returncode != 0:
+                                raise AssertionError(rc.stderr)
                             cpp_route = json.loads(rc.stdout)["selected"]
-                            assert cpp_route == py_route, (
-                                f"budget mismatch ({objective},{max_d},{lc},{fc}): cpp={cpp_route} py={py_route}"
-                            )
+                            if cpp_route != py_route:
+                                raise AssertionError(f"budget mismatch ({objective},{max_d},{lc},{fc}): cpp={cpp_route} py={py_route}")
                             checked += 1
             print(f"BUDGET_CPP_PY_PARITY_OK checked={checked} reversals=0")
 

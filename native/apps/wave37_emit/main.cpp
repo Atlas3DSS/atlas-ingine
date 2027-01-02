@@ -21,10 +21,13 @@
 #include "ingine/atlas_learner.h"
 #include "ingine/belief_isa.h"
 #include "ingine/graph_peel.h"
+#include "ingine/jepa_seam.h"
 #include "ingine/platonic_catalog.h"
 #include "ingine/residual_lattice_gate.h"
 #include "ingine/robot_glass_gate.h"
+#include "ingine/speculative_cascade.h"
 #include "ingine/stack_opt_runtime.h"
+#include "ingine/tenet_vm.h"
 #include "ingine/visual_diphthongs.h"
 #include "ingine/wave37_contracts.h"
 #include "ingine/weyl_a2_container.h"
@@ -519,6 +522,176 @@ int main(int argc, char** argv) {
       }.dump(2) << '\n';
       return 0;
     }
+    if (cmd == "--speculative-cascade") {
+      ingine::wave37::SpeculativeCascadeQuery q;
+      bool seen_enabled = false;
+      for (int i = 2; i < argc; ++i) {
+        const std::string_view arg = argv[i];
+        if (arg == "--profile" && i + 1 < argc) q.profile = argv[++i];
+        else if (arg == "--enabled" && i + 1 < argc) {
+          if (seen_enabled) throw std::invalid_argument("duplicate --enabled");
+          seen_enabled = true;
+          const std::string_view v = argv[++i];
+          if (v == "1" || v == "true") q.enabled = true;
+          else if (v == "0" || v == "false") q.enabled = false;
+          else throw std::invalid_argument("enabled must be 0|1|false|true");
+        } else if (arg == "--warm-rel-bpt-thresh" && i + 1 < argc) {
+          q.knee_dials.warm_rel_bpt_thresh = std::stod(argv[++i]);
+        } else if (arg == "--recal-lr" && i + 1 < argc) {
+          q.knee_dials.recal_lr = std::stod(argv[++i]);
+        } else if (arg == "--type4-min-mi-bits" && i + 1 < argc) {
+          q.knee_dials.type4_min_mi_bits = std::stod(argv[++i]);
+        } else if (arg == "--max-draft-k" && i + 1 < argc) {
+          q.max_draft_k = std::stoi(argv[++i]);
+        } else {
+          std::cerr << "Unknown --speculative-cascade option: " << arg << '\n';
+          return 2;
+        }
+      }
+      const auto p = ingine::wave37::run_speculative_cascade_preset(q);
+      std::cout << ingine::wave37::emit_speculative_cascade_json(p).dump(2) << '\n';
+      return 0;
+    }
+    if (cmd == "--tenet-vm") {
+      ingine::wave37::TenetVmQuery q;
+      bool seen_enabled = false;
+      for (int i = 2; i < argc; ++i) {
+        const std::string_view arg = argv[i];
+        if (arg == "--scenario" && i + 1 < argc) q.scenario = argv[++i];
+        else if (arg == "--enabled" && i + 1 < argc) {
+          if (seen_enabled) throw std::invalid_argument("duplicate --enabled");
+          seen_enabled = true;
+          const std::string_view v = argv[++i];
+          if (v == "1" || v == "true") q.enabled = true;
+          else if (v == "0" || v == "false") q.enabled = false;
+          else throw std::invalid_argument("enabled must be 0|1|false|true");
+        } else if (arg == "--seam-decay-shift" && i + 1 < argc) {
+          q.seam_decay_shift = std::stoi(argv[++i]);
+        } else if (arg == "--ticks-phase-a" && i + 1 < argc) {
+          q.ticks_phase_a = std::stoi(argv[++i]);
+        } else if (arg == "--ticks-phase-b" && i + 1 < argc) {
+          q.ticks_phase_b = std::stoi(argv[++i]);
+        } else {
+          std::cerr << "Unknown --tenet-vm option: " << arg << '\n';
+          return 2;
+        }
+      }
+      const auto p = ingine::wave37::run_tenet_vm_preset(q);
+      std::cout << ingine::wave37::emit_tenet_vm_json(p).dump(2) << '\n';
+      return 0;
+    }
+    if (cmd == "--jepa-seam-probe") {
+      bool enabled = false;
+      bool seen_enabled = false;
+      for (int i = 2; i < argc; ++i) {
+        const std::string_view arg = argv[i];
+        if (arg == "--enabled" && i + 1 < argc) {
+          if (seen_enabled) throw std::invalid_argument("duplicate --enabled");
+          seen_enabled = true;
+          const std::string_view v = argv[++i];
+          if (v == "1" || v == "true") {
+            enabled = true;
+          } else if (v == "0" || v == "false") {
+            enabled = false;
+          } else {
+            throw std::invalid_argument("--enabled must be 0|1|false|true");
+          }
+        } else {
+          std::cerr << "Unknown --jepa-seam-probe option: " << arg << '\n';
+          return 2;
+        }
+      }
+      std::cout << ingine::wave37::run_jepa_seam_probe(enabled).dump(2) << '\n';
+      return 0;
+    }
+    if (cmd == "--jepa-decision-decode-stdin") {
+      ingine::wave37::JepaHostTrustPins pins;
+      bool use_pins = false;
+      for (int i = 2; i < argc; ++i) {
+        const std::string_view arg = argv[i];
+        if (arg == "--pin-model" && i + 1 < argc) {
+          pins.trusted_model_sha256.insert(argv[++i]);
+          use_pins = true;
+        } else if (arg == "--pin-receipt" && i + 1 < argc) {
+          pins.trusted_receipt_sha256.insert(argv[++i]);
+          use_pins = true;
+        } else if (arg == "--pin-decision" && i + 1 < argc) {
+          pins.trusted_decision_sha256.insert(argv[++i]);
+          use_pins = true;
+        } else {
+          std::cerr << "Unknown --jepa-decision-decode-stdin option: " << arg << '\n';
+          return 2;
+        }
+      }
+      const std::string raw((std::istreambuf_iterator<char>(std::cin)), std::istreambuf_iterator<char>());
+      const auto d = ingine::wave37::decode_jepa_decision_json(raw, use_pins ? &pins : nullptr);
+      std::cout << ingine::wave37::emit_jepa_decision_json(d).dump(2) << '\n';
+      return 0;
+    }
+    if (cmd == "--jepa-context-decode-stdin") {
+      ingine::wave37::JepaHostTrustPins pins;
+      bool use_pins = false;
+      for (int i = 2; i < argc; ++i) {
+        const std::string_view arg = argv[i];
+        if (arg == "--pin-model" && i + 1 < argc) {
+          pins.trusted_model_sha256.insert(argv[++i]);
+          use_pins = true;
+        } else {
+          std::cerr << "Unknown --jepa-context-decode-stdin option: " << arg << '\n';
+          return 2;
+        }
+      }
+      const std::string raw((std::istreambuf_iterator<char>(std::cin)), std::istreambuf_iterator<char>());
+      const auto c = ingine::wave37::decode_jepa_context_json(raw, use_pins ? &pins : nullptr);
+      std::cout << ingine::wave37::emit_jepa_context_json(c).dump(2) << '\n';
+      return 0;
+    }
+    if (cmd == "--jepa-prediction-decode-stdin") {
+      ingine::wave37::JepaHostTrustPins pins;
+      bool use_pins = false;
+      for (int i = 2; i < argc; ++i) {
+        const std::string_view arg = argv[i];
+        if (arg == "--pin-model" && i + 1 < argc) {
+          pins.trusted_model_sha256.insert(argv[++i]);
+          use_pins = true;
+        } else {
+          std::cerr << "Unknown --jepa-prediction-decode-stdin option: " << arg << '\n';
+          return 2;
+        }
+      }
+      const std::string raw((std::istreambuf_iterator<char>(std::cin)), std::istreambuf_iterator<char>());
+      const auto p = ingine::wave37::decode_jepa_prediction_json(raw, use_pins ? &pins : nullptr);
+      std::cout << ingine::wave37::emit_jepa_prediction_json(p).dump(2) << '\n';
+      return 0;
+    }
+    if (cmd == "--jepa-hash-f32-buffers") {
+      if (argc < 5) {
+        std::cerr << "--jepa-hash-f32-buffers requires <model_sha256> <context_f32_path> <prediction_f32_path>\n";
+        return 2;
+      }
+      const std::string_view model_sha = argv[2];
+      std::vector<float> ctx_buf(ingine::wave37::kJepaContextFloats);
+      std::vector<float> pred_buf(ingine::wave37::kJepaPredictionFloats);
+      std::ifstream fc(argv[3], std::ios::binary | std::ios::ate);
+      std::ifstream fp(argv[4], std::ios::binary | std::ios::ate);
+      if (!fc || !fp) {
+        throw std::runtime_error("Cannot open float32 buffer inputs");
+      }
+      const auto ctx_bytes = static_cast<std::streamsize>(ctx_buf.size() * sizeof(float));
+      const auto pred_bytes = static_cast<std::streamsize>(pred_buf.size() * sizeof(float));
+      if (fc.tellg() != ctx_bytes || fp.tellg() != pred_bytes) {
+        throw std::invalid_argument("Float32 buffer byte sizes do not match exact [28,192] / [36,192]");
+      }
+      fc.seekg(0, std::ios::beg);
+      fp.seekg(0, std::ios::beg);
+      if (!fc.read(reinterpret_cast<char*>(ctx_buf.data()), ctx_bytes) ||
+          !fp.read(reinterpret_cast<char*>(pred_buf.data()), pred_bytes)) {
+        throw std::runtime_error("Failed reading float32 buffer inputs");
+      }
+      const auto out = ingine::wave37::build_jepa_prediction_from_buffers(model_sha, ctx_buf, pred_buf);
+      std::cout << ingine::wave37::emit_jepa_prediction_json(out).dump(2) << '\n';
+      return 0;
+    }
     if (cmd == "--atlas-learner-fixtures") {
       const auto fixtures = ingine::wave37::canonical_learner_fixtures();
       nlohmann::json arr = nlohmann::json::array();
@@ -528,25 +701,53 @@ int main(int argc, char** argv) {
       std::cout << arr.dump(2) << '\n';
       return 0;
     }
-    if (cmd == "--atlas-learner-decode-stdin") {
-      const std::string raw((std::istreambuf_iterator<char>(std::cin)), std::istreambuf_iterator<char>());
-      const auto cell = ingine::wave37::decode_learner_cell_json(raw);
+    if (cmd == "--atlas-learner-decode-stdin" || cmd == "--atlas-learner-cell-stdin" ||
+        cmd == "--atlas-learner-path-delta-stdin") {
+      std::string raw;
+      raw.reserve(4096);
+      char buf[4096];
+      constexpr std::size_t kCap = ingine::wave37::kAtlasLearnerMaxPayloadBytes;
+      while (std::cin.read(buf, sizeof(buf)) || std::cin.gcount() > 0) {
+        const auto got = static_cast<std::size_t>(std::cin.gcount());
+        if (raw.size() + got > kCap) {
+          throw std::invalid_argument("stdin payload exceeds 131072 bytes");
+        }
+        raw.append(buf, got);
+        if (std::cin.eof()) break;
+      }
+      ingine::wave37::LearnerCell cell;
+      if (cmd == "--atlas-learner-decode-stdin") {
+        cell = ingine::wave37::decode_learner_cell_json(raw);
+      } else if (cmd == "--atlas-learner-cell-stdin") {
+        cell = ingine::wave37::build_learner_cell_from_input_json(raw);
+      } else {
+        cell = ingine::wave37::learner_path_delta_from_input_json(raw);
+      }
       std::cout << ingine::wave37::emit_learner_cell_json(cell).dump(2) << '\n';
       return 0;
     }
     if (cmd == "--atlas-learner-ephemeral-probe") {
-      std::string cname = "ingine";
+      ingine::wave37::LearnerConsumer consumer = ingine::wave37::LearnerConsumer::Ingine;
       bool enabled = false;
       for (int i = 2; i < argc; ++i) {
         const std::string_view arg = argv[i];
-        if (arg == "--consumer" && i + 1 < argc) cname = argv[++i];
-        else if (arg == "--enabled" && i + 1 < argc) {
+        if (arg == "--consumer" && i + 1 < argc) {
+          consumer = ingine::wave37::parse_learner_consumer(argv[++i]);
+        } else if (arg == "--enabled" && i + 1 < argc) {
           const std::string_view v = argv[++i];
-          enabled = (v == "1" || v == "true");
+          if (v == "0" || v == "false") {
+            enabled = false;
+          } else if (v == "1" || v == "true") {
+            enabled = true;
+          } else {
+            throw std::invalid_argument("Invalid --enabled value (expected 0|1|false|true)");
+          }
+        } else {
+          std::cerr << "Unknown --atlas-learner-ephemeral-probe option: " << arg << '\n';
+          return 2;
         }
       }
-      const auto c = ingine::wave37::parse_learner_consumer(cname);
-      std::cout << ingine::wave37::run_learner_ephemeral_probe(c, enabled).dump(2) << '\n';
+      std::cout << ingine::wave37::run_learner_ephemeral_probe(consumer, enabled).dump(2) << '\n';
       return 0;
     }
     if (cmd == "--stack-opt-probe") {

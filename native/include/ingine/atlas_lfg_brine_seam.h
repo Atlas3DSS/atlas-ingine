@@ -155,6 +155,15 @@ typedef enum AtlasModelFamilyId {
 #define ATLAS_PORT_RTL4_GATES         (1u << 6)
 #define ATLAS_PORT_L3_SWA128          (1u << 7)
 #define ATLAS_PORT_OMNI_AITK          (1u << 8)
+#ifndef ATLAS_PORT_RNPD_ENGINE
+#define ATLAS_PORT_RNPD_ENGINE        (1u << 9)
+#endif
+#ifndef ATLAS_PORT_PERSONA_CUBOIDS
+#define ATLAS_PORT_PERSONA_CUBOIDS    (1u << 10)
+#endif
+#ifndef ATLAS_PORT_BOTANICA_CUBOIDS
+#define ATLAS_PORT_BOTANICA_CUBOIDS   (1u << 11)
+#endif
 
 /* Unified 1-bit reversible Ephemeral Brine control frame (EXACT 64B, 64B cache-line aligned). */
 typedef struct AtlasLfgBrineFrame {

@@ -1,0 +1,209 @@
+[
+  {
+    "schema": "atlas.learner.v1",
+    "scope": {
+      "modality": "synthetic",
+      "task": "comparison",
+      "architecture": "demo",
+      "representation": "counts",
+      "metric": "size",
+      "unit": "bytes",
+      "budget": "fixed",
+      "stage": "s0",
+      "anchor": "fixture",
+      "reference": "A",
+      "challenger": "B"
+    },
+    "samples": [
+      {
+        "seed": 0,
+        "x": 5,
+        "y": 3,
+        "net": 2,
+        "gain": 5,
+        "tax": 3
+      },
+      {
+        "seed": 1,
+        "x": 4,
+        "y": 1,
+        "net": 3,
+        "gain": 4,
+        "tax": 1
+      }
+    ],
+    "support": true,
+    "opposition": false,
+    "state": "T",
+    "floor": 2,
+    "all_positive": true,
+    "certifies_zero_unknowns": false
+  },
+  {
+    "schema": "atlas.learner.v1",
+    "scope": {
+      "modality": "synthetic",
+      "task": "comparison",
+      "architecture": "demo",
+      "representation": "counts",
+      "metric": "size",
+      "unit": "bytes",
+      "budget": "fixed",
+      "stage": "s1",
+      "anchor": "fixture",
+      "reference": "A",
+      "challenger": "B"
+    },
+    "samples": [
+      {
+        "seed": 0,
+        "x": 1,
+        "y": 5,
+        "net": -4,
+        "gain": 1,
+        "tax": 5
+      }
+    ],
+    "support": false,
+    "opposition": true,
+    "state": "F",
+    "floor": -4,
+    "all_positive": false,
+    "certifies_zero_unknowns": false
+  },
+  {
+    "schema": "atlas.learner.v1",
+    "scope": {
+      "modality": "synthetic",
+      "task": "comparison",
+      "architecture": "demo",
+      "representation": "counts",
+      "metric": "size",
+      "unit": "bytes",
+      "budget": "fixed",
+      "stage": "s2",
+      "anchor": "fixture",
+      "reference": "A",
+      "challenger": "B"
+    },
+    "samples": [
+      {
+        "seed": 0,
+        "x": 4,
+        "y": 1,
+        "net": 3,
+        "gain": 4,
+        "tax": 1
+      },
+      {
+        "seed": 1,
+        "x": -2,
+        "y": -1,
+        "net": -1,
+        "gain": 1,
+        "tax": 2
+      }
+    ],
+    "support": true,
+    "opposition": true,
+    "state": "B",
+    "floor": -1,
+    "all_positive": false,
+    "certifies_zero_unknowns": false
+  },
+  {
+    "schema": "atlas.learner.v1",
+    "scope": {
+      "modality": "synthetic",
+      "task": "comparison",
+      "architecture": "demo",
+      "representation": "counts",
+      "metric": "size",
+      "unit": "bytes",
+      "budget": "fixed",
+      "stage": "s3",
+      "anchor": "fixture",
+      "reference": "A",
+      "challenger": "B"
+    },
+    "samples": [],
+    "support": false,
+    "opposition": false,
+    "state": "U",
+    "floor": null,
+    "all_positive": false,
+    "certifies_zero_unknowns": false
+  },
+  {
+    "schema": "atlas.learner.v1",
+    "scope": {
+      "modality": "synthetic",
+      "task": "comparison",
+      "architecture": "demo",
+      "representation": "counts",
+      "metric": "size",
+      "unit": "bytes",
+      "budget": "fixed",
+      "stage": "s4",
+      "anchor": "fixture",
+      "reference": "A",
+      "challenger": "B"
+    },
+    "samples": [
+      {
+        "seed": 0,
+        "x": 0,
+        "y": 0,
+        "net": 0,
+        "gain": 0,
+        "tax": 0
+      }
+    ],
+    "support": false,
+    "opposition": false,
+    "state": "U",
+    "floor": 0,
+    "all_positive": false,
+    "certifies_zero_unknowns": false
+  },
+  {
+    "schema": "atlas.learner.v1",
+    "scope": {
+      "modality": "synthetic",
+      "task": "comparison",
+      "architecture": "demo",
+      "representation": "counts",
+      "metric": "size",
+      "unit": "bytes",
+      "budget": "fixed",
+      "stage": "s5",
+      "anchor": "fixture",
+      "reference": "A",
+      "challenger": "B"
+    },
+    "samples": [
+      {
+        "seed": 0,
+        "x": 1,
+        "y": 1,
+        "net": 0,
+        "gain": 1,
+        "tax": 1
+      },
+      {
+        "seed": 1,
+        "x": 5,
+        "y": 1,
+        "net": 4,
+        "gain": 5,
+        "tax": 1
+      }
+    ],
+    "support": true,
+    "opposition": false,
+    "state": "T",
+    "floor": 0,
+    "all_positive": false,
+    "certifies_zero_unknowns": false
+  }
+]

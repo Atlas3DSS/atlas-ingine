@@ -1,0 +1,69 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://atlas3dss.github.io/atlas-ingine/schemas/polyphase-collar.schema.json",
+  "title": "Atlas Polyphase Looped Collar Contract (atlas_polyphase_collar/v1)",
+  "description": "Additive Draft 2020-12 contract for clean-room Polyphase Looped Language Model probability-space mixture (arXiv:2612.39608 Eq. 3-5, Appendix D sequential limit-cycle, Appendix E compute-vs-report surprise gate) in atlas-ingine. Zero mutations to locked schemas.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "certifies_zero_unknowns",
+    "external_api_calls",
+    "zero_pickle",
+    "toggle_enable",
+    "effective_mode",
+    "mixture_domain",
+    "kv_write_required",
+    "d_model",
+    "k_phases",
+    "param_count",
+    "gate_prob",
+    "gate_skipped",
+    "phase_blocks_executed",
+    "decode_calls_executed",
+    "toggle_off_max_abs_diff"
+  ],
+  "properties": {
+    "schema_version": { "const": "atlas_polyphase_collar/v1" },
+    "certifies_zero_unknowns": { "const": false },
+    "external_api_calls": { "const": 0 },
+    "zero_pickle": { "const": true },
+    "toggle_enable": { "type": "boolean" },
+    "effective_mode": {
+      "type": "string",
+      "enum": ["OFF", "PARALLEL_MIXTURE", "SEQUENTIAL_LIMIT_CYCLE"]
+    },
+    "mixture_domain": { "const": "probability_space_logsumexp" },
+    "kv_write_required": { "const": true },
+    "d_model": { "type": "integer", "minimum": 1 },
+    "k_phases": { "type": "integer", "minimum": 2 },
+    "param_count": { "type": "integer", "minimum": 5 },
+    "gate_prob": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
+    "gate_skipped": { "type": "boolean" },
+    "phase_blocks_executed": { "type": "integer", "minimum": 0 },
+    "decode_calls_executed": { "type": "integer", "minimum": 1 },
+    "toggle_off_max_abs_diff": { "type": "number", "minimum": 0.0 }
+  },
+  "allOf": [
+    {
+      "if": { "properties": { "toggle_enable": { "const": false } } },
+      "then": {
+        "properties": {
+          "effective_mode": { "const": "OFF" },
+          "phase_blocks_executed": { "const": 0 },
+          "decode_calls_executed": { "const": 1 },
+          "toggle_off_max_abs_diff": { "const": 0.0 }
+        }
+      }
+    },
+    {
+      "if": { "properties": { "gate_skipped": { "const": true } } },
+      "then": {
+        "properties": {
+          "phase_blocks_executed": { "const": 0 },
+          "decode_calls_executed": { "const": 1 }
+        }
+      }
+    }
+  ]
+}

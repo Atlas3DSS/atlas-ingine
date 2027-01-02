@@ -1230,18 +1230,7 @@ ingine::model::CheckpointPinSpec qwen38_27b_atlas_11g_pin_spec() {
 }
 
 std::optional<ingine::model::CheckpointPinSpec> qwen38_default_pin_spec_for_dir(const std::filesystem::path& model_dir) {
-  const std::filesystem::path qcfg_path = model_dir / "hf_quant_config.json";
   std::error_code ec;
-  if (!std::filesystem::is_regular_file(qcfg_path, ec)) {
-    return qwen38_27b_nvfp4_pin_spec();
-  }
-  std::ifstream in(qcfg_path);
-  if (!in) return qwen38_27b_nvfp4_pin_spec();
-  const auto j = nlohmann::json::parse(in, nullptr, false);
-  if (j.is_discarded() || !j.contains("atlas_elastic") || !j["atlas_elastic"].is_object()) {
-    return qwen38_27b_nvfp4_pin_spec();
-  }
-  const std::string prof = j["atlas_elastic"].value("profile", std::string{});
   auto matches_shard_layout = [&](const ingine::model::CheckpointPinSpec& cand) {
     for (const auto& s : cand.shards) {
       const std::filesystem::path sp = model_dir / s.filename;
@@ -1250,6 +1239,15 @@ std::optional<ingine::model::CheckpointPinSpec> qwen38_default_pin_spec_for_dir(
     }
     return true;
   };
+  // BF16 checkpoints can share this backend without sharing the NVFP4 shard layout.
+  auto nvfp4 = qwen38_27b_nvfp4_pin_spec();
+  if (matches_shard_layout(nvfp4)) return nvfp4;
+
+  std::ifstream in(model_dir / "hf_quant_config.json");
+  if (!in) return std::nullopt;
+  const auto j = nlohmann::json::parse(in, nullptr, false);
+  if (!j.contains("atlas_elastic") || !j["atlas_elastic"].is_object()) return std::nullopt;
+  const std::string prof = j["atlas_elastic"].value("profile", std::string{});
   if (prof == "atlas-17g") {
     auto spec = qwen38_27b_atlas_17g_pin_spec();
     if (matches_shard_layout(spec)) return spec;

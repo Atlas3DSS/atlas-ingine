@@ -1,0 +1,156 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://atlas.ingine/schemas/jepa-seam.schema.json",
+  "title": "Atlas Native JEPA Seam Contracts (atlas.jepa.v1, atlas.jepa.context.v1, atlas.jepa.prediction.v1)",
+  "description": "Strict read-only decision, masked-context compute input, and hash-only prediction output contracts for isolated opt-in JEPA evaluation. Zero raw embeddings, user content, or foreign code on telemetry. live_activation is always literal false; default OFF identity selects reference; only verified evidence 'T' with host-pinned SHA-256 hashes may select challenger in opt-in evaluation (B/F/U always select reference).",
+  "oneOf": [
+    { "$ref": "#/$defs/atlas_jepa_v1" },
+    { "$ref": "#/$defs/atlas_jepa_context_v1" },
+    { "$ref": "#/$defs/atlas_jepa_prediction_v1" }
+  ],
+  "$defs": {
+    "ascii_id": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 64,
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$"
+    },
+    "sha256_lower": {
+      "type": "string",
+      "minLength": 64,
+      "maxLength": 64,
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "patch_id": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 63
+    },
+    "uint8_pixel": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 255
+    },
+    "atlas_jepa_v1": {
+      "type": "object",
+      "description": "Exact 11-key read-only JEPA decision contract. Cross-field invariants enforced by validator: reference != challenger; evidence in {B,F,U} requires selected == reference; evidence == T selects challenger in verified opt-in evaluation (or reference under default-OFF identity).",
+      "additionalProperties": false,
+      "required": [
+        "schema",
+        "modality",
+        "architecture",
+        "task",
+        "reference",
+        "challenger",
+        "evidence",
+        "selected",
+        "model_sha256",
+        "receipt_sha256",
+        "live_activation"
+      ],
+      "properties": {
+        "schema": { "const": "atlas.jepa.v1" },
+        "modality": { "enum": ["image", "speech"] },
+        "architecture": { "enum": ["dense", "looped_ternary", "speech16"] },
+        "task": { "const": "masked_prediction" },
+        "reference": { "$ref": "#/$defs/ascii_id" },
+        "challenger": { "$ref": "#/$defs/ascii_id" },
+        "evidence": { "enum": ["T", "F", "B", "U"] },
+        "selected": { "$ref": "#/$defs/ascii_id" },
+        "model_sha256": { "$ref": "#/$defs/sha256_lower" },
+        "receipt_sha256": { "$ref": "#/$defs/sha256_lower" },
+        "live_activation": { "const": false }
+      },
+      "oneOf": [
+        {
+          "properties": {
+            "modality": { "const": "image" },
+            "architecture": { "enum": ["dense", "looped_ternary"] }
+          }
+        },
+        {
+          "properties": {
+            "modality": { "const": "speech" },
+            "architecture": { "const": "speech16" }
+          }
+        }
+      ]
+    },
+    "atlas_jepa_context_v1": {
+      "type": "object",
+      "description": "Exact 5-key native JEPA masked-context compute input. Cross-field invariant enforced by validator: visible (28 distinct) and query (36 distinct) form an exact disjoint partition of 0..63; pixels holds uint8 [28,48] RGB planar 4x4 patches in visible order with zero target pixels.",
+      "additionalProperties": false,
+      "required": [
+        "schema",
+        "model_sha256",
+        "visible",
+        "query",
+        "pixels"
+      ],
+      "properties": {
+        "schema": { "const": "atlas.jepa.context.v1" },
+        "model_sha256": { "$ref": "#/$defs/sha256_lower" },
+        "visible": {
+          "type": "array",
+          "minItems": 28,
+          "maxItems": 28,
+          "uniqueItems": true,
+          "items": { "$ref": "#/$defs/patch_id" }
+        },
+        "query": {
+          "type": "array",
+          "minItems": 36,
+          "maxItems": 36,
+          "uniqueItems": true,
+          "items": { "$ref": "#/$defs/patch_id" }
+        },
+        "pixels": {
+          "type": "array",
+          "minItems": 28,
+          "maxItems": 28,
+          "items": {
+            "type": "array",
+            "minItems": 48,
+            "maxItems": 48,
+            "items": { "$ref": "#/$defs/uint8_pixel" }
+          }
+        }
+      }
+    },
+    "atlas_jepa_prediction_v1": {
+      "type": "object",
+      "description": "Exact 7-key native JEPA hash-only compute output. context_sha256 and prediction_sha256 are SHA-256 digests over little-endian C-contiguous float32 buffers of shapes [28,192] and [36,192]. Zero raw tensors on telemetry.",
+      "additionalProperties": false,
+      "required": [
+        "schema",
+        "model_sha256",
+        "context_shape",
+        "prediction_shape",
+        "dtype",
+        "context_sha256",
+        "prediction_sha256"
+      ],
+      "properties": {
+        "schema": { "const": "atlas.jepa.prediction.v1" },
+        "model_sha256": { "$ref": "#/$defs/sha256_lower" },
+        "context_shape": {
+          "type": "array",
+          "minItems": 2,
+          "maxItems": 2,
+          "prefixItems": [{ "const": 28 }, { "const": 192 }],
+          "items": false
+        },
+        "prediction_shape": {
+          "type": "array",
+          "minItems": 2,
+          "maxItems": 2,
+          "prefixItems": [{ "const": 36 }, { "const": 192 }],
+          "items": false
+        },
+        "dtype": { "const": "float32" },
+        "context_sha256": { "$ref": "#/$defs/sha256_lower" },
+        "prediction_sha256": { "$ref": "#/$defs/sha256_lower" }
+      }
+    }
+  }
+}

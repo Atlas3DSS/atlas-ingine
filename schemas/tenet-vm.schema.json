@@ -1,0 +1,443 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://atlas3dss.dev/schemas/tenet-vm.v1.json",
+  "title": "Atlas Tenet Causal Shadow-Gym Bytecode VM & 2x2 Flea-Bitten Twin-Gym Contract (tenet_vm/v1)",
+  "description": "Fail-closed Draft 2020-12 contract shared between atlas-ingine-core and atlas-ingine-ux-team for zero-float <=Verilog atlas_tenet_vm.h (atlas.tenet_vm.v1) read-only (W+/-, MP/HS) quad telemetry, IS-1/IS-2/IS-3 invariant checks, Toggle-OFF==0.0 exact bypass, and standardized 2x2 Flea-Bitten Twin-Gym envelopes (atlas.flea_twin_gym.v1).",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "certifies_zero_unknowns",
+    "external_api_calls",
+    "zero_pickle",
+    "zero_float_rtl",
+    "gpu_count",
+    "default_off",
+    "enabled",
+    "sizeof_vm_bytes",
+    "sizeof_insn_bytes",
+    "toggle_off_exact_diff",
+    "source_repo",
+    "source_commit",
+    "http_route",
+    "cli_command",
+    "vm_telemetry",
+    "twin_gym"
+  ],
+  "allOf": [
+    {
+      "if": {
+        "properties": { "enabled": { "const": false } },
+        "required": ["enabled"]
+      },
+      "then": {
+        "properties": {
+          "toggle_off_exact_diff": { "const": 0.0 },
+          "vm_telemetry": {
+            "properties": {
+              "q0_gated_bleed_bits": { "const": 0.0 },
+              "q0_zero_dilution_bleed_bits": { "const": 0.0 },
+              "q3_gated_save_bits": { "const": 0.0 },
+              "quads": {
+                "items": {
+                  "properties": {
+                    "witness_state": { "const": "CRAP" },
+                    "gain_q8": { "const": 0 },
+                    "gated_p_q8": { "const": 128 }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  ],
+  "properties": {
+    "schema_version": { "const": "tenet_vm/v1" },
+    "certifies_zero_unknowns": { "const": false },
+    "external_api_calls": { "const": 0 },
+    "zero_pickle": { "const": true },
+    "zero_float_rtl": { "const": true },
+    "gpu_count": { "const": 0 },
+    "default_off": { "const": true },
+    "enabled": { "type": "boolean" },
+    "sizeof_vm_bytes": { "const": 1000 },
+    "sizeof_insn_bytes": { "const": 8 },
+    "toggle_off_exact_diff": { "const": 0.0 },
+    "source_repo": { "type": "string", "minLength": 1, "maxLength": 128 },
+    "source_commit": { "type": "string", "pattern": "^[0-9a-f]{7,40}$" },
+    "http_route": { "const": "GET /v1/platonic/tenet-vm" },
+    "cli_command": { "type": "string", "minLength": 1, "maxLength": 256 },
+
+    "vm_telemetry": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "scenario",
+        "n_channels",
+        "active_channel",
+        "seam_decay_shift",
+        "tick_seq",
+        "cur_quad",
+        "invariant_faults",
+        "audit_invariants_ok",
+        "bytecode_memcmp_zero",
+        "is2_fsm_guard_verified",
+        "seam_rehab_ticks",
+        "ns_per_tick",
+        "q0_ungated_bleed_bits",
+        "q0_gated_bleed_bits",
+        "q0_zero_dilution_bleed_bits",
+        "q3_gated_save_bits",
+        "brines_q0",
+        "rom_checks",
+        "quads"
+      ],
+      "allOf": [
+        {
+          "if": {
+            "properties": { "invariant_faults": { "const": 0 } },
+            "required": ["invariant_faults"]
+          },
+          "then": {
+            "properties": { "audit_invariants_ok": { "const": true } }
+          },
+          "else": {
+            "properties": { "audit_invariants_ok": { "const": false } }
+          }
+        }
+      ],
+      "properties": {
+        "scenario": {
+          "type": "string",
+          "enum": ["regime_split_rehab", "toggle_off", "is2_fsm_fault_probe", "seam_decay_stress"]
+        },
+        "n_channels": { "type": "integer", "minimum": 1, "maximum": 32 },
+        "active_channel": { "type": "integer", "minimum": 0, "maximum": 31 },
+        "seam_decay_shift": { "type": "integer", "minimum": 1, "maximum": 15 },
+        "tick_seq": { "type": "integer", "minimum": 0 },
+        "cur_quad": { "type": "integer", "minimum": 0, "maximum": 3 },
+        "invariant_faults": { "type": "integer", "minimum": 0 },
+        "audit_invariants_ok": { "type": "boolean" },
+        "bytecode_memcmp_zero": { "type": "boolean" },
+        "is2_fsm_guard_verified": { "type": "boolean" },
+        "seam_rehab_ticks": { "type": "integer", "minimum": -1 },
+        "ns_per_tick": { "type": "number", "minimum": 0.0 },
+        "q0_ungated_bleed_bits": { "type": "number" },
+        "q0_gated_bleed_bits": { "type": "number" },
+        "q0_zero_dilution_bleed_bits": { "type": "number" },
+        "q3_gated_save_bits": { "type": "number" },
+        "brines_q0": { "type": "integer", "minimum": 0 },
+        "rom_checks": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "surp_lut_entries",
+            "surp_lut_q12_min",
+            "surp_lut_q12_max",
+            "decay_lut_entries",
+            "decay_lut_q8_max",
+            "decay_lut_q8_min"
+          ],
+          "properties": {
+            "surp_lut_entries": { "const": 256 },
+            "surp_lut_q12_min": { "const": 12 },
+            "surp_lut_q12_max": { "const": 36864 },
+            "decay_lut_entries": { "const": 64 },
+            "decay_lut_q8_max": { "const": 256 },
+            "decay_lut_q8_min": { "const": 0 }
+          }
+        },
+        "quads": {
+          "type": "array",
+          "minItems": 4,
+          "maxItems": 4,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "quad_id",
+              "quad_label",
+              "w_long",
+              "hs_surp",
+              "regret_q12",
+              "witness_state",
+              "gain_q8",
+              "sample_raw_p_q8",
+              "gated_p_q8",
+              "obs_count",
+              "brine_count"
+            ],
+            "allOf": [
+              {
+                "if": {
+                  "properties": { "witness_state": { "const": "CRAP" } },
+                  "required": ["witness_state"]
+                },
+                "then": {
+                  "properties": {
+                    "gain_q8": { "const": 0 },
+                    "gated_p_q8": { "const": 128 }
+                  }
+                }
+              },
+              {
+                "if": {
+                  "properties": { "witness_state": { "const": "MAYBE" } },
+                  "required": ["witness_state"]
+                },
+                "then": { "properties": { "gain_q8": { "const": 128 } } }
+              },
+              {
+                "if": {
+                  "properties": { "witness_state": { "const": "PROBABLY" } },
+                  "required": ["witness_state"]
+                },
+                "then": { "properties": { "gain_q8": { "const": 224 } } }
+              },
+              {
+                "if": {
+                  "properties": { "witness_state": { "const": "NOT_CRAP" } },
+                  "required": ["witness_state"]
+                },
+                "then": { "properties": { "gain_q8": { "const": 256 } } }
+              }
+            ],
+            "properties": {
+              "quad_id": { "type": "integer", "minimum": 0, "maximum": 3 },
+              "quad_label": { "type": "string", "enum": ["W-/MP", "W-/HS", "W+/MP", "W+/HS"] },
+              "w_long": { "type": "boolean" },
+              "hs_surp": { "type": "boolean" },
+              "regret_q12": { "type": "integer", "minimum": -32768, "maximum": 65535 },
+              "witness_state": { "type": "string", "enum": ["CRAP", "MAYBE", "PROBABLY", "NOT_CRAP"] },
+              "gain_q8": { "type": "integer", "enum": [0, 128, 224, 256] },
+              "sample_raw_p_q8": { "type": "integer", "minimum": 0, "maximum": 255 },
+              "gated_p_q8": { "type": "integer", "minimum": 1, "maximum": 255 },
+              "obs_count": { "type": "integer", "minimum": 0 },
+              "brine_count": { "type": "integer", "minimum": 0 }
+            }
+          }
+        }
+      }
+    },
+
+    "twin_gym": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schema",
+        "certifies_zero_unknowns",
+        "experiment_id",
+        "objective",
+        "summary",
+        "categories"
+      ],
+      "properties": {
+        "schema": { "const": "atlas.flea_twin_gym.v1" },
+        "certifies_zero_unknowns": { "const": false },
+        "experiment_id": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "objective": { "type": "string", "minLength": 1, "maxLength": 256 },
+        "summary": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "categories_total",
+            "categories_with_useful_bounds",
+            "total_feasible_cells",
+            "total_brined_nogoods",
+            "total_pending_cells",
+            "graduate_method_criterion_met"
+          ],
+          "properties": {
+            "categories_total": { "type": "integer", "minimum": 1 },
+            "categories_with_useful_bounds": { "type": "integer", "minimum": 0 },
+            "total_feasible_cells": { "type": "integer", "minimum": 0 },
+            "total_brined_nogoods": { "type": "integer", "minimum": 0 },
+            "total_pending_cells": { "type": "integer", "minimum": 0 },
+            "graduate_method_criterion_met": { "type": "boolean" }
+          }
+        },
+        "categories": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "category_id",
+              "title",
+              "prior_uncertainty_share",
+              "metric_name",
+              "metric_unit",
+              "lower_is_better",
+              "quad_completeness",
+              "missing_quads",
+              "counts",
+              "envelope",
+              "max_feasible_surprise_bits",
+              "nogoods",
+              "missing_1bit_observable",
+              "cells"
+            ],
+            "properties": {
+              "category_id": { "type": "string", "minLength": 1, "maxLength": 64 },
+              "title": { "type": "string", "minLength": 1, "maxLength": 256 },
+              "prior_uncertainty_share": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
+              "metric_name": { "type": "string", "minLength": 1, "maxLength": 64 },
+              "metric_unit": { "type": "string", "minLength": 1, "maxLength": 32 },
+              "lower_is_better": { "type": "boolean" },
+              "quad_completeness": { "type": "string", "pattern": "^[0-4]/4$" },
+              "missing_quads": {
+                "type": "array",
+                "items": { "type": "string", "enum": ["W+/MP", "W+/HS", "W-/MP", "W-/HS"] }
+              },
+              "counts": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["feasible", "brined", "pending"],
+                "properties": {
+                  "feasible": { "type": "integer", "minimum": 0 },
+                  "brined": { "type": "integer", "minimum": 0 },
+                  "pending": { "type": "integer", "minimum": 0 }
+                }
+              },
+              "envelope": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "worst_plausible",
+                  "mp_conservative",
+                  "mp_favorable",
+                  "best_plausible",
+                  "mp_width",
+                  "full_width",
+                  "fat_tail_ratio"
+                ],
+                "properties": {
+                  "worst_plausible": { "type": ["number", "null"] },
+                  "mp_conservative": { "type": ["number", "null"] },
+                  "mp_favorable": { "type": ["number", "null"] },
+                  "best_plausible": { "type": ["number", "null"] },
+                  "mp_width": { "type": ["number", "null"] },
+                  "full_width": { "type": ["number", "null"] },
+                  "fat_tail_ratio": { "type": ["number", "null"] }
+                }
+              },
+              "max_feasible_surprise_bits": { "type": "number", "minimum": 0.0 },
+              "nogoods": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": ["quad", "label", "failed_invariants", "evidence_ref"],
+                  "properties": {
+                    "quad": { "type": "string", "enum": ["W+/MP", "W+/HS", "W-/MP", "W-/HS"] },
+                    "label": { "type": "string", "minLength": 1, "maxLength": 128 },
+                    "failed_invariants": { "type": "array", "items": { "type": "string" } },
+                    "evidence_ref": { "type": "string", "maxLength": 128 }
+                  }
+                }
+              },
+              "missing_1bit_observable": { "type": "string", "minLength": 1, "maxLength": 512 },
+              "cells": {
+                "type": "array",
+                "minItems": 1,
+                "items": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "quad",
+                    "label",
+                    "mechanism",
+                    "status",
+                    "metric_value",
+                    "surprise_bits",
+                    "invariants",
+                    "evidence_ref"
+                  ],
+                  "allOf": [
+                    {
+                      "if": {
+                        "properties": { "status": { "const": "FEASIBLE_PASS" } },
+                        "required": ["status"]
+                      },
+                      "then": {
+                        "properties": {
+                          "metric_value": { "type": "number" },
+                          "invariants": {
+                            "minItems": 1,
+                            "items": {
+                              "properties": { "passed": { "const": true } },
+                              "required": ["passed"]
+                            }
+                          }
+                        }
+                      }
+                    },
+                    {
+                      "if": {
+                        "properties": { "status": { "const": "PENDING_MEASUREMENT" } },
+                        "required": ["status"]
+                      },
+                      "then": {
+                        "properties": { "metric_value": { "const": null } }
+                      }
+                    },
+                    {
+                      "if": {
+                        "properties": { "status": { "const": "BRINED_INVARIANT_FAIL" } },
+                        "required": ["status"]
+                      },
+                      "then": {
+                        "properties": { "metric_value": { "type": "number" } },
+                        "anyOf": [
+                          { "properties": { "invariants": { "maxItems": 0 } } },
+                          {
+                            "properties": {
+                              "invariants": {
+                                "contains": {
+                                  "properties": { "passed": { "const": false } },
+                                  "required": ["passed"]
+                                }
+                              }
+                            }
+                          }
+                        ]
+                      }
+                    }
+                  ],
+                  "properties": {
+                    "quad": { "type": "string", "enum": ["W+/MP", "W+/HS", "W-/MP", "W-/HS"] },
+                    "label": { "type": "string", "minLength": 1, "maxLength": 128 },
+                    "mechanism": { "type": "string", "minLength": 1, "maxLength": 256 },
+                    "status": {
+                      "type": "string",
+                      "enum": ["FEASIBLE_PASS", "BRINED_INVARIANT_FAIL", "PENDING_MEASUREMENT"]
+                    },
+                    "metric_value": { "type": ["number", "null"] },
+                    "surprise_bits": { "type": "number", "minimum": 0.0 },
+                    "invariants": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "required": ["name", "passed", "detail"],
+                        "properties": {
+                          "name": { "type": "string", "minLength": 1, "maxLength": 64 },
+                          "passed": { "type": "boolean" },
+                          "detail": { "type": "string", "maxLength": 256 }
+                        }
+                      }
+                    },
+                    "evidence_ref": { "type": "string", "maxLength": 128 }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}

@@ -201,8 +201,10 @@ endif()
 target_sources(ingine_core PRIVATE
   atlas_learner.cpp
   belief_isa.cpp
+  coprocessor_axiom0_seam.cpp
   direct_range_coder.cpp
   graph_peel.cpp
+  jepa_seam.cpp
   phase1_alpha_gate.cpp
   phase1_alpha_stage_a1_a2.cpp
   phase1_alpha_stage_a3.cpp
@@ -210,9 +212,13 @@ target_sources(ingine_core PRIVATE
   platonic_catalog.cpp
   platonic_ddb_pop.cpp
   plovl_store.cpp
+  polyphase_collar.cpp
   residual_lattice_gate.cpp
   robot_glass_gate.cpp
   stack_opt_runtime.cpp
+  sealed_loop_kv.cpp
+  speculative_cascade.cpp
+  tenet_vm.cpp
   thermal_kv_multi.cpp
   visual_diphthongs.cpp
   wave37_contracts.cpp
@@ -235,3 +241,10 @@ endif()
 if(INGINE_FORCE_SIMT_MMA)
   target_compile_definitions(ingine_core PUBLIC INGINE_FORCE_SIMT_MMA=1)
 endif()
+
+# Standalone pure-CPU C-ABI shared library for opt-in JEPA conformance harnesses (ctypes / C).
+add_library(ingine_jepa_seam SHARED jepa_seam.cpp)
+ingine_internal_includes(ingine_jepa_seam)
+target_include_directories(ingine_jepa_seam PUBLIC ${PROJECT_SOURCE_DIR}/src ${PROJECT_SOURCE_DIR}/include)
+target_link_libraries(ingine_jepa_seam PUBLIC nlohmann_json::nlohmann_json)
+set_target_properties(ingine_jepa_seam PROPERTIES POSITION_INDEPENDENT_CODE ON)
