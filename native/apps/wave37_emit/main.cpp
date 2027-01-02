@@ -21,6 +21,7 @@
 #include "ingine/atlas_learner.h"
 #include "ingine/belief_isa.h"
 #include "ingine/graph_peel.h"
+#include "ingine/jepa_seam.h"
 #include "ingine/platonic_catalog.h"
 #include "ingine/residual_lattice_gate.h"
 #include "ingine/robot_glass_gate.h"
@@ -577,6 +578,118 @@ int main(int argc, char** argv) {
       }
       const auto p = ingine::wave37::run_tenet_vm_preset(q);
       std::cout << ingine::wave37::emit_tenet_vm_json(p).dump(2) << '\n';
+      return 0;
+    }
+    if (cmd == "--jepa-seam-probe") {
+      bool enabled = false;
+      bool seen_enabled = false;
+      for (int i = 2; i < argc; ++i) {
+        const std::string_view arg = argv[i];
+        if (arg == "--enabled" && i + 1 < argc) {
+          if (seen_enabled) throw std::invalid_argument("duplicate --enabled");
+          seen_enabled = true;
+          const std::string_view v = argv[++i];
+          if (v == "1" || v == "true") {
+            enabled = true;
+          } else if (v == "0" || v == "false") {
+            enabled = false;
+          } else {
+            throw std::invalid_argument("--enabled must be 0|1|false|true");
+          }
+        } else {
+          std::cerr << "Unknown --jepa-seam-probe option: " << arg << '\n';
+          return 2;
+        }
+      }
+      std::cout << ingine::wave37::run_jepa_seam_probe(enabled).dump(2) << '\n';
+      return 0;
+    }
+    if (cmd == "--jepa-decision-decode-stdin") {
+      ingine::wave37::JepaHostTrustPins pins;
+      bool use_pins = false;
+      for (int i = 2; i < argc; ++i) {
+        const std::string_view arg = argv[i];
+        if (arg == "--pin-model" && i + 1 < argc) {
+          pins.trusted_model_sha256.insert(argv[++i]);
+          use_pins = true;
+        } else if (arg == "--pin-receipt" && i + 1 < argc) {
+          pins.trusted_receipt_sha256.insert(argv[++i]);
+          use_pins = true;
+        } else if (arg == "--pin-decision" && i + 1 < argc) {
+          pins.trusted_decision_sha256.insert(argv[++i]);
+          use_pins = true;
+        } else {
+          std::cerr << "Unknown --jepa-decision-decode-stdin option: " << arg << '\n';
+          return 2;
+        }
+      }
+      const std::string raw((std::istreambuf_iterator<char>(std::cin)), std::istreambuf_iterator<char>());
+      const auto d = ingine::wave37::decode_jepa_decision_json(raw, use_pins ? &pins : nullptr);
+      std::cout << ingine::wave37::emit_jepa_decision_json(d).dump(2) << '\n';
+      return 0;
+    }
+    if (cmd == "--jepa-context-decode-stdin") {
+      ingine::wave37::JepaHostTrustPins pins;
+      bool use_pins = false;
+      for (int i = 2; i < argc; ++i) {
+        const std::string_view arg = argv[i];
+        if (arg == "--pin-model" && i + 1 < argc) {
+          pins.trusted_model_sha256.insert(argv[++i]);
+          use_pins = true;
+        } else {
+          std::cerr << "Unknown --jepa-context-decode-stdin option: " << arg << '\n';
+          return 2;
+        }
+      }
+      const std::string raw((std::istreambuf_iterator<char>(std::cin)), std::istreambuf_iterator<char>());
+      const auto c = ingine::wave37::decode_jepa_context_json(raw, use_pins ? &pins : nullptr);
+      std::cout << ingine::wave37::emit_jepa_context_json(c).dump(2) << '\n';
+      return 0;
+    }
+    if (cmd == "--jepa-prediction-decode-stdin") {
+      ingine::wave37::JepaHostTrustPins pins;
+      bool use_pins = false;
+      for (int i = 2; i < argc; ++i) {
+        const std::string_view arg = argv[i];
+        if (arg == "--pin-model" && i + 1 < argc) {
+          pins.trusted_model_sha256.insert(argv[++i]);
+          use_pins = true;
+        } else {
+          std::cerr << "Unknown --jepa-prediction-decode-stdin option: " << arg << '\n';
+          return 2;
+        }
+      }
+      const std::string raw((std::istreambuf_iterator<char>(std::cin)), std::istreambuf_iterator<char>());
+      const auto p = ingine::wave37::decode_jepa_prediction_json(raw, use_pins ? &pins : nullptr);
+      std::cout << ingine::wave37::emit_jepa_prediction_json(p).dump(2) << '\n';
+      return 0;
+    }
+    if (cmd == "--jepa-hash-f32-buffers") {
+      if (argc < 5) {
+        std::cerr << "--jepa-hash-f32-buffers requires <model_sha256> <context_f32_path> <prediction_f32_path>\n";
+        return 2;
+      }
+      const std::string_view model_sha = argv[2];
+      std::vector<float> ctx_buf(ingine::wave37::kJepaContextFloats);
+      std::vector<float> pred_buf(ingine::wave37::kJepaPredictionFloats);
+      std::ifstream fc(argv[3], std::ios::binary | std::ios::ate);
+      std::ifstream fp(argv[4], std::ios::binary | std::ios::ate);
+      if (!fc || !fp) {
+        throw std::runtime_error("Cannot open float32 buffer inputs");
+      }
+      const auto ctx_bytes = static_cast<std::streamsize>(ctx_buf.size() * sizeof(float));
+      const auto pred_bytes = static_cast<std::streamsize>(pred_buf.size() * sizeof(float));
+      if (fc.tellg() != ctx_bytes || fp.tellg() != pred_bytes) {
+        throw std::invalid_argument("Float32 buffer byte sizes do not match exact [28,192] / [36,192]");
+      }
+      fc.seekg(0, std::ios::beg);
+      fp.seekg(0, std::ios::beg);
+      if (!fc.read(reinterpret_cast<char*>(ctx_buf.data()), ctx_bytes) ||
+          !fp.read(reinterpret_cast<char*>(pred_buf.data()), pred_bytes)) {
+        throw std::runtime_error("Failed reading float32 buffer inputs");
+      }
+      const auto out = ingine::wave37::build_jepa_prediction_from_buffers(model_sha, ctx_buf, pred_buf);
+      std::cout << ingine::wave37::emit_jepa_prediction_json(out).dump(2) << '\n';
       return 0;
     }
     if (cmd == "--atlas-learner-fixtures") {

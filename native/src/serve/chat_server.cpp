@@ -2,6 +2,7 @@
 
 #include "ingine/atlas_learner.h"
 #include "ingine/belief_isa.h"
+#include "ingine/jepa_seam.h"
 #include "ingine/platonic_catalog.h"
 #include "ingine/residual_lattice_gate.h"
 #include "ingine/robot_glass_gate.h"
@@ -2794,6 +2795,24 @@ void ChatServer::handle_get(const httplib::Request& req, httplib::Response& res)
       send_json(res, 200, ingine::wave37::emit_tenet_vm_json(payload));
     } catch (const std::exception& ex) {
       send_error(res, 400, std::string("invalid /v1/platonic/tenet-vm query: ") + ex.what());
+    }
+  } else if (path == "/v1/platonic/jepa-seam") {
+    try {
+      bool enabled = false;
+      if (req.has_param("enabled")) {
+        if (req.get_param_value_count("enabled") != 1) throw std::invalid_argument("duplicate enabled");
+        const std::string v = req.get_param_value("enabled");
+        if (v == "1" || v == "true") {
+          enabled = true;
+        } else if (v == "0" || v == "false") {
+          enabled = false;
+        } else {
+          throw std::invalid_argument("enabled must be 0|1|false|true");
+        }
+      }
+      send_json(res, 200, ingine::wave37::run_jepa_seam_probe(enabled));
+    } catch (const std::exception& ex) {
+      send_error(res, 400, std::string("invalid /v1/platonic/jepa-seam query: ") + ex.what());
     }
   } else if (path == "/v1/platonic/atlas-learner") {
     try {
