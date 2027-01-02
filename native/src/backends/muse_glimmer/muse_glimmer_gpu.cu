@@ -246,7 +246,7 @@ struct MuseGlimmerGpuEngine::Impl {
   std::optional<double> last_vision_tok_s;
 
   // Optional LoRA + Plato's Key hooks
-  std::optional<MuseGlimmerAdapterHooks> adapter_hooks;
+  std::optional<MuseGlimmerAdapterHooks> adapter_hooks = std::nullopt;
   std::vector<DeviceLayerLora> d_loras;
 
   // Clean elementwise add kernel launcher declared below

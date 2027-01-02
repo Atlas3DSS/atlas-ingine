@@ -4,12 +4,15 @@ from __future__ import annotations
 
 import json
 import struct
+import sys
 import tempfile
 import unittest
 from pathlib import Path
 
+import jsonschema
 import numpy as np
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from tools.muse_glimmer_preflight import run_preflight
 
 SCHEMA_PATH = Path(__file__).resolve().parent.parent / "schemas" / "muse-glimmer-telemetry.schema.json"
@@ -101,10 +104,7 @@ def _write_synthetic_hf_fractional_q4(d: Path) -> None:
 
 class TestMuseGlimmerPreflight(unittest.TestCase):
     def _validate(self, payload: dict) -> None:
-        try:
-            import jsonschema
-        except ImportError:
-            return
+        self.assertIs(payload["certifies_zero_unknowns"], False)
         schema = json.loads(SCHEMA_PATH.read_text(encoding="utf-8"))
         jsonschema.Draft202012Validator(schema).validate(payload)
 

@@ -8,6 +8,7 @@
 //   - ChatFormatKind::MuseGlimmer (<|start|>/<|message|>/<atem:function_calls> + reasoning_budget guard)
 #include "backends/muse_glimmer/muse_glimmer_config.h"
 #include "backends/muse_glimmer/muse_glimmer_cpu_ops.h"
+#include "backends/muse_glimmer/muse_glimmer_gpu.h"
 #include "backends/muse_glimmer/muse_glimmer_weights.h"
 #include "ingine/model_backend.h"
 #include "text/chat.h"
@@ -246,6 +247,15 @@ void test_backbone_hybrid_kv_lora_and_taps() {
   CHECK(q4_global_bytes < dense_bytes);
   CHECK(q4_local_bytes < dense_bytes);
   CHECK(all_q4_bytes < q4_global_bytes && all_q4_bytes < q4_local_bytes);
+
+  const MuseGlimmerGpuLoadOptions defaults;
+  CHECK(defaults.adapter_hooks == std::nullopt);
+  MuseGlimmerCpuState unadapted;
+  unadapted.init(w.config, 16, HybridKvPolicy::DenseBf16, std::vector<int>{1, 3});
+  const auto baseline = muse_glimmer_forward_cpu(
+      w, unadapted, prompt, defaults.adapter_hooks ? &*defaults.adapter_hooks : nullptr);
+  CHECK(baseline.size() == ref_logits.size());
+  CHECK(std::memcmp(baseline.data(), ref_logits.data(), baseline.size() * sizeof(float)) == 0);
 
   // Verify LoRA hook changes logits deterministically AND Plato's Key residual tap fires on {1, 3}
   MuseGlimmerAdapterHooks hooks;

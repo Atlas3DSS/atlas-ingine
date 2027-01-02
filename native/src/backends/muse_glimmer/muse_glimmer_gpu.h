@@ -34,7 +34,7 @@ struct MuseGlimmerGpuLoadOptions {
   int reasoning_budget_tokens = 2048;
   bool prefix_cache = true;
   bool run_kurtosis_preflight = true;
-  std::optional<MuseGlimmerAdapterHooks> adapter_hooks;
+  std::optional<MuseGlimmerAdapterHooks> adapter_hooks = std::nullopt;
 };
 
 struct MuseGlimmerGpuLoadStats {
