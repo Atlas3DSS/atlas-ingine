@@ -24,6 +24,7 @@
 #include "ingine/platonic_catalog.h"
 #include "ingine/residual_lattice_gate.h"
 #include "ingine/robot_glass_gate.h"
+#include "ingine/speculative_cascade.h"
 #include "ingine/stack_opt_runtime.h"
 #include "ingine/visual_diphthongs.h"
 #include "ingine/wave37_contracts.h"
@@ -517,6 +518,36 @@ int main(int argc, char** argv) {
           {"pass_gate", r.pass_gate},
           {"toggle_off_exact_diff", r.toggle_off_exact_diff},
       }.dump(2) << '\n';
+      return 0;
+    }
+    if (cmd == "--speculative-cascade") {
+      ingine::wave37::SpeculativeCascadeQuery q;
+      bool seen_enabled = false;
+      for (int i = 2; i < argc; ++i) {
+        const std::string_view arg = argv[i];
+        if (arg == "--profile" && i + 1 < argc) q.profile = argv[++i];
+        else if (arg == "--enabled" && i + 1 < argc) {
+          if (seen_enabled) throw std::invalid_argument("duplicate --enabled");
+          seen_enabled = true;
+          const std::string_view v = argv[++i];
+          if (v == "1" || v == "true") q.enabled = true;
+          else if (v == "0" || v == "false") q.enabled = false;
+          else throw std::invalid_argument("enabled must be 0|1|false|true");
+        } else if (arg == "--warm-rel-bpt-thresh" && i + 1 < argc) {
+          q.knee_dials.warm_rel_bpt_thresh = std::stod(argv[++i]);
+        } else if (arg == "--recal-lr" && i + 1 < argc) {
+          q.knee_dials.recal_lr = std::stod(argv[++i]);
+        } else if (arg == "--type4-min-mi-bits" && i + 1 < argc) {
+          q.knee_dials.type4_min_mi_bits = std::stod(argv[++i]);
+        } else if (arg == "--max-draft-k" && i + 1 < argc) {
+          q.max_draft_k = std::stoi(argv[++i]);
+        } else {
+          std::cerr << "Unknown --speculative-cascade option: " << arg << '\n';
+          return 2;
+        }
+      }
+      const auto p = ingine::wave37::run_speculative_cascade_preset(q);
+      std::cout << ingine::wave37::emit_speculative_cascade_json(p).dump(2) << '\n';
       return 0;
     }
     if (cmd == "--atlas-learner-fixtures") {
