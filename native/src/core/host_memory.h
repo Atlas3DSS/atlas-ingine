@@ -32,6 +32,10 @@ public:
     bool register_with_cuda();
     void unregister() noexcept;
 
+    // Opt-in page-aligned interior MADV_DONTNEED dormant page reclaim (default OFF).
+    // Fail-closed no-op if the region is currently CUDA-registered (DMA-pinned) or not mmap-backed.
+    std::size_t reclaim_dormant_pages(bool enabled = false) noexcept;
+
     [[nodiscard]] std::byte* data() const noexcept { return data_; }
     [[nodiscard]] std::size_t size() const noexcept { return size_; }
     [[nodiscard]] bool registered() const noexcept { return registered_; }

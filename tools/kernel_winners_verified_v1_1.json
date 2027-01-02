@@ -1,0 +1,2047 @@
+{
+  "schema": "atlas.kernel_winners.v1_1",
+  "supersedes": "atlas.kernel_winners.v1 (att-37e93c58)",
+  "remediates": [
+    "abrk-4385bd1e",
+    "abrk-d00a5aea"
+  ],
+  "generated_at": "2026-12-28T16:14:00Z",
+  "strict_gate": {
+    "min_speedup_x": 1.0,
+    "max_abs_err": 0.06,
+    "supported_arches": [
+      "sm89",
+      "sm120"
+    ],
+    "unmeasured_arch_policy": "fail_closed_return_None"
+  },
+  "totals": {
+    "sm89_triton": {
+      "files": 40321,
+      "records": 1830343,
+      "pass": 1786328,
+      "drift": 44015,
+      "holes": 0,
+      "n_ops": 8
+    },
+    "sm89_flashattn": {
+      "files": 10857,
+      "records": 846911,
+      "pass": 793503,
+      "drift": 53408,
+      "holes": 0,
+      "n_ops": 13
+    },
+    "sm89_pytorch": {
+      "files": 6264,
+      "records": 75096,
+      "pass": 66101,
+      "drift": 8995,
+      "holes": 0,
+      "n_ops": 11
+    },
+    "sm120_local_pro6000": {
+      "records": 4607,
+      "pass": 4120,
+      "drift": 487,
+      "holes": 0,
+      "n_ops": 25
+    }
+  },
+  "verified_strict": {
+    "sm89": {
+      "fused_rmsnorm_res": {
+        "op": "fused_rmsnorm_res",
+        "backend": "triton",
+        "arch": "sm89",
+        "speedup_x": 7.6702,
+        "baseline_us": 8144.896,
+        "measured_us": 1061.888,
+        "p95_us": 1064.96,
+        "max_abs_err": 0.03125,
+        "l2_flushed": true,
+        "multi_shape_ok": null,
+        "cfg": {
+          "BLOCK_N": 8192,
+          "M": 20480,
+          "N": 8192,
+          "num_stages": 4,
+          "num_warps": 16
+        },
+        "roofline": {
+          "gbps": 948.0,
+          "measured_us": 1061.888,
+          "rho_hw_gap": 0.0595,
+          "roofline_eff": 0.9405,
+          "roofline_us": 998.66,
+          "tflops": 0.95
+        },
+        "counts": {
+          "total": 212399,
+          "pass": 212399,
+          "drift": 0,
+          "holes": 0
+        },
+        "confound_status": "clean_microbench_hint",
+        "baseline_caveat": "Microbench hint only; must re-verify end-to-end under target repo Toggle-OFF=0.0 and apples-to-apples baseline before citing."
+      },
+      "kb_l2_causal_ce_chunk": {
+        "op": "kb_l2_causal_ce_chunk",
+        "backend": "pytorch",
+        "arch": "sm89",
+        "speedup_x": 7.4309,
+        "baseline_us": 2313.216,
+        "measured_us": 311.296,
+        "p95_us": 312.32,
+        "max_abs_err": 0.0,
+        "l2_flushed": true,
+        "multi_shape_ok": null,
+        "cfg": {
+          "mode": null,
+          "name": "inductor_split_red_coord",
+          "opts": {
+            "coordinate_descent_tuning": true,
+            "max_autotune": true,
+            "split_reductions": true,
+            "triton.persistent_reductions": true
+          },
+          "tf32": true
+        },
+        "roofline": {
+          "gbps": 862.3,
+          "measured_us": 311.296,
+          "rho_hw_gap": 0.1445,
+          "roofline_eff": 0.8555,
+          "roofline_us": 266.305,
+          "tflops": 2.16
+        },
+        "counts": {
+          "total": 12507,
+          "pass": 12507,
+          "drift": 0,
+          "holes": 0
+        },
+        "confound_status": "clean_microbench_hint",
+        "baseline_caveat": "Microbench hint only; must re-verify end-to-end under target repo Toggle-OFF=0.0 and apples-to-apples baseline before citing."
+      },
+      "fused_online_ce": {
+        "op": "fused_online_ce",
+        "backend": "triton",
+        "arch": "sm89",
+        "speedup_x": 6.4161,
+        "baseline_us": 3015.68,
+        "measured_us": 470.016,
+        "p95_us": 471.04,
+        "max_abs_err": 1e-06,
+        "l2_flushed": true,
+        "multi_shape_ok": null,
+        "cfg": {
+          "BLOCK_V": 8192,
+          "num_stages": 1,
+          "num_warps": 16,
+          "shape": [
+            8192,
+            24576
+          ]
+        },
+        "roofline": {
+          "gbps": 856.8,
+          "measured_us": 470.016,
+          "rho_hw_gap": 0.15,
+          "roofline_eff": 0.85,
+          "roofline_us": 399.523,
+          "tflops": 2.14
+        },
+        "counts": {
+          "total": 293223,
+          "pass": 293223,
+          "drift": 0,
+          "holes": 0
+        },
+        "confound_status": "clean_microbench_hint",
+        "baseline_caveat": "Microbench hint only; must re-verify end-to-end under target repo Toggle-OFF=0.0 and apples-to-apples baseline before citing."
+      },
+      "kb_l2_fused_adamw_step": {
+        "op": "kb_l2_fused_adamw_step",
+        "backend": "pytorch",
+        "arch": "sm89",
+        "speedup_x": 5.6099,
+        "baseline_us": 3946.496,
+        "measured_us": 703.488,
+        "p95_us": 704.512,
+        "max_abs_err": 0.0,
+        "l2_flushed": true,
+        "multi_shape_ok": null,
+        "cfg": {
+          "mode": null,
+          "name": "inductor_max_coord_pad",
+          "opts": {
+            "coordinate_descent_tuning": true,
+            "epilogue_fusion": true,
+            "max_autotune": true,
+            "shape_padding": true
+          },
+          "tf32": true
+        },
+        "roofline": {
+          "gbps": 909.8,
+          "measured_us": 703.488,
+          "rho_hw_gap": 0.0975,
+          "roofline_eff": 0.9025,
+          "roofline_us": 634.921,
+          "tflops": 0.45
+        },
+        "counts": {
+          "total": 17227,
+          "pass": 17227,
+          "drift": 0,
+          "holes": 0
+        },
+        "confound_status": "confounded_hint_only",
+        "baseline_caveat": "PROXY_STEP_ONLY_NO_DECAY_OR_MOMENT_ADVANCE (abrk-d00a5aea: microbench returns p only without decay/moment update/bias correction; Inductor compile flags hint ONLY \u2014 preserve true AdamW)"
+      },
+      "longctx_online_softmax_32k": {
+        "op": "longctx_online_softmax_32k",
+        "backend": "triton",
+        "arch": "sm89",
+        "speedup_x": 5.2577,
+        "baseline_us": 1566.72,
+        "measured_us": 297.984,
+        "p95_us": 301.056,
+        "max_abs_err": 1e-06,
+        "l2_flushed": true,
+        "multi_shape_ok": null,
+        "cfg": {
+          "BLOCK_N": 8192,
+          "num_stages": 3,
+          "num_warps": 32,
+          "shape": [
+            1024,
+            65536
+          ]
+        },
+        "roofline": {
+          "gbps": 900.8,
+          "measured_us": 297.984,
+          "rho_hw_gap": 0.1063,
+          "roofline_eff": 0.8937,
+          "roofline_us": 266.305,
+          "tflops": 1.13
+        },
+        "counts": {
+          "total": 277944,
+          "pass": 277944,
+          "drift": 0,
+          "holes": 0
+        },
+        "confound_status": "confounded_hint_only",
+        "baseline_caveat": "CONFOUNDED_FLOAT32_UPCAST_BASELINE (compared against X.float() upcast on [1024,65536] SM89 / [2048,32768] SM120; tile hint ONLY)"
+      },
+      "longctx_online_softmax_16k": {
+        "op": "longctx_online_softmax_16k",
+        "backend": "triton",
+        "arch": "sm89",
+        "speedup_x": 4.9786,
+        "baseline_us": 1432.576,
+        "measured_us": 287.744,
+        "p95_us": 289.792,
+        "max_abs_err": 4e-06,
+        "l2_flushed": true,
+        "multi_shape_ok": null,
+        "cfg": {
+          "BLOCK_N": 8192,
+          "num_stages": 3,
+          "num_warps": 32,
+          "shape": [
+            8192,
+            8192
+          ]
+        },
+        "roofline": {
+          "gbps": 932.9,
+          "measured_us": 287.744,
+          "rho_hw_gap": 0.0745,
+          "roofline_eff": 0.9255,
+          "roofline_us": 266.305,
+          "tflops": 1.17
+        },
+        "counts": {
+          "total": 304329,
+          "pass": 304329,
+          "drift": 0,
+          "holes": 0
+        },
+        "confound_status": "confounded_hint_only",
+        "baseline_caveat": "CONFOUNDED_FLOAT32_UPCAST_BASELINE (compared against X.float() upcast on [8192,8192]; tile hint ONLY)"
+      },
+      "fa_swa_w4k_t16k_d64_gqa4": {
+        "op": "fa_swa_w4k_t16k_d64_gqa4",
+        "backend": "flashattn",
+        "arch": "sm89",
+        "speedup_x": 4.522,
+        "baseline_us": 4107.264,
+        "measured_us": 908.288,
+        "p95_us": 912.384,
+        "max_abs_err": 6.1e-05,
+        "l2_flushed": true,
+        "multi_shape_ok": null,
+        "cfg": {
+          "BLOCK_M": 64,
+          "BLOCK_N": 32,
+          "D": 64,
+          "T": 16384,
+          "W": 2048,
+          "gqa": 4,
+          "num_stages": 1,
+          "num_warps": 4
+        },
+        "roofline": {
+          "gbps": 92.4,
+          "measured_us": 908.288,
+          "rho_hw_gap": 0.5701,
+          "roofline_eff": 0.4299,
+          "roofline_us": 390.452,
+          "tflops": 141.86
+        },
+        "counts": {
+          "total": 71279,
+          "pass": 65340,
+          "drift": 5939,
+          "holes": 0
+        },
+        "confound_status": "confounded_hint_only",
+        "baseline_caveat": "CONFOUNDED_HALVED_W_AND_REPEAT_INTERLEAVE_SDPA (actual W=2048 vs full-causal 4x repeat_interleave SDPA; 128-row parity check only; tile hint ONLY, do NOT cite speedup)"
+      },
+      "flash_decode_splitkv_65536_d128": {
+        "op": "flash_decode_splitkv_65536_d128",
+        "backend": "flashattn",
+        "arch": "sm89",
+        "speedup_x": 3.6819,
+        "baseline_us": 2311.168,
+        "measured_us": 627.712,
+        "p95_us": 630.784,
+        "max_abs_err": 1.5e-05,
+        "l2_flushed": true,
+        "multi_shape_ok": null,
+        "cfg": {
+          "BLOCK_N": 128,
+          "D": 128,
+          "NUM_SPLITS": 8,
+          "N_KV": 65536,
+          "num_warps": 4
+        },
+        "roofline": {
+          "gbps": 855.3,
+          "measured_us": 627.712,
+          "rho_hw_gap": 0.1515,
+          "roofline_eff": 0.8485,
+          "roofline_us": 532.643,
+          "tflops": 3.42
+        },
+        "counts": {
+          "total": 64680,
+          "pass": 64680,
+          "drift": 0,
+          "holes": 0
+        },
+        "confound_status": "confounded_hint_only",
+        "baseline_caveat": "CONFOUNDED_NO_ENABLE_GQA_REPEAT_INTERLEAVE (KVH=4 Triton vs 4x repeat_interleave SDPA without enable_gqa=True; tile hint ONLY, re-bench apples-to-apples)"
+      },
+      "flash_decode_splitkv_65536_d64": {
+        "op": "flash_decode_splitkv_65536_d64",
+        "backend": "flashattn",
+        "arch": "sm89",
+        "speedup_x": 3.4438,
+        "baseline_us": 1191.936,
+        "measured_us": 346.112,
+        "p95_us": 348.16,
+        "max_abs_err": 1.5e-05,
+        "l2_flushed": true,
+        "multi_shape_ok": null,
+        "cfg": {
+          "BLOCK_N": 256,
+          "D": 64,
+          "NUM_SPLITS": 8,
+          "N_KV": 65536,
+          "num_warps": 4
+        },
+        "roofline": {
+          "gbps": 775.6,
+          "measured_us": 346.112,
+          "rho_hw_gap": 0.2305,
+          "roofline_eff": 0.7695,
+          "roofline_us": 266.321,
+          "tflops": 3.1
+        },
+        "counts": {
+          "total": 64800,
+          "pass": 64800,
+          "drift": 0,
+          "holes": 0
+        },
+        "confound_status": "confounded_hint_only",
+        "baseline_caveat": "CONFOUNDED_NO_ENABLE_GQA_REPEAT_INTERLEAVE (KVH=4 Triton vs 4x repeat_interleave SDPA without enable_gqa=True; SM120 W15 also saw 2 drift holes; tile hint ONLY)"
+      },
+      "flash_decode_splitkv_32768_d128": {
+        "op": "flash_decode_splitkv_32768_d128",
+        "backend": "flashattn",
+        "arch": "sm89",
+        "speedup_x": 3.4336,
+        "baseline_us": 1191.936,
+        "measured_us": 347.136,
+        "p95_us": 349.12,
+        "max_abs_err": 1.5e-05,
+        "l2_flushed": true,
+        "multi_shape_ok": null,
+        "cfg": {
+          "BLOCK_N": 128,
+          "D": 128,
+          "NUM_SPLITS": 8,
+          "N_KV": 32768,
+          "num_warps": 4
+        },
+        "roofline": {
+          "gbps": 773.4,
+          "measured_us": 347.136,
+          "rho_hw_gap": 0.2328,
+          "roofline_eff": 0.7672,
+          "roofline_us": 266.338,
+          "tflops": 3.09
+        },
+        "counts": {
+          "total": 64800,
+          "pass": 64800,
+          "drift": 0,
+          "holes": 0
+        },
+        "confound_status": "confounded_hint_only",
+        "baseline_caveat": "CONFOUNDED_NO_ENABLE_GQA_REPEAT_INTERLEAVE (tile hint ONLY, re-bench against native enable_gqa=True)"
+      },
+      "flash_decode_splitkv_16384_d64": {
+        "op": "flash_decode_splitkv_16384_d64",
+        "backend": "flashattn",
+        "arch": "sm89",
+        "speedup_x": 3.2667,
+        "baseline_us": 351.232,
+        "measured_us": 107.52,
+        "p95_us": 108.448,
+        "max_abs_err": 3.1e-05,
+        "l2_flushed": true,
+        "multi_shape_ok": null,
+        "cfg": {
+          "BLOCK_N": 256,
+          "D": 64,
+          "NUM_SPLITS": 32,
+          "N_KV": 16384,
+          "num_warps": 2
+        },
+        "roofline": {
+          "gbps": 624.3,
+          "measured_us": 107.52,
+          "rho_hw_gap": 0.3807,
+          "roofline_eff": 0.6193,
+          "roofline_us": 66.593,
+          "tflops": 2.5
+        },
+        "counts": {
+          "total": 64740,
+          "pass": 64740,
+          "drift": 0,
+          "holes": 0
+        },
+        "confound_status": "confounded_hint_only",
+        "baseline_caveat": "CONFOUNDED_NO_ENABLE_GQA_REPEAT_INTERLEAVE (tile hint ONLY, re-bench against native enable_gqa=True)"
+      },
+      "flash_decode_splitkv_32768_d64": {
+        "op": "flash_decode_splitkv_32768_d64",
+        "backend": "flashattn",
+        "arch": "sm89",
+        "speedup_x": 3.1005,
+        "baseline_us": 631.808,
+        "measured_us": 203.776,
+        "p95_us": 205.824,
+        "max_abs_err": 1.5e-05,
+        "l2_flushed": true,
+        "multi_shape_ok": null,
+        "cfg": {
+          "BLOCK_N": 256,
+          "D": 64,
+          "NUM_SPLITS": 8,
+          "N_KV": 32768,
+          "num_warps": 2
+        },
+        "roofline": {
+          "gbps": 658.7,
+          "measured_us": 203.776,
+          "rho_hw_gap": 0.3465,
+          "roofline_eff": 0.6535,
+          "roofline_us": 133.169,
+          "tflops": 2.63
+        },
+        "counts": {
+          "total": 64800,
+          "pass": 64800,
+          "drift": 0,
+          "holes": 0
+        },
+        "confound_status": "confounded_hint_only",
+        "baseline_caveat": "CONFOUNDED_NO_ENABLE_GQA_REPEAT_INTERLEAVE (tile hint ONLY, re-bench against native enable_gqa=True)"
+      },
+      "flash_decode_splitkv_16384_d128": {
+        "op": "flash_decode_splitkv_16384_d128",
+        "backend": "flashattn",
+        "arch": "sm89",
+        "speedup_x": 3.085,
+        "baseline_us": 631.808,
+        "measured_us": 204.8,
+        "p95_us": 205.824,
+        "max_abs_err": 3.1e-05,
+        "l2_flushed": true,
+        "multi_shape_ok": null,
+        "cfg": {
+          "BLOCK_N": 128,
+          "D": 128,
+          "NUM_SPLITS": 8,
+          "N_KV": 16384,
+          "num_warps": 2
+        },
+        "roofline": {
+          "gbps": 655.5,
+          "measured_us": 204.8,
+          "rho_hw_gap": 0.3497,
+          "roofline_eff": 0.6503,
+          "roofline_us": 133.185,
+          "tflops": 2.62
+        },
+        "counts": {
+          "total": 64800,
+          "pass": 64800,
+          "drift": 0,
+          "holes": 0
+        },
+        "confound_status": "confounded_hint_only",
+        "baseline_caveat": "CONFOUNDED_NO_ENABLE_GQA_REPEAT_INTERLEAVE (tile hint ONLY, re-bench against native enable_gqa=True)"
+      },
+      "w8a16_row_dequant_gemm": {
+        "op": "w8a16_row_dequant_gemm",
+        "backend": "triton",
+        "arch": "sm89",
+        "speedup_x": 2.4622,
+        "baseline_us": 1134.592,
+        "measured_us": 460.8,
+        "p95_us": 461.824,
+        "max_abs_err": 0.015625,
+        "l2_flushed": true,
+        "multi_shape_ok": null,
+        "cfg": {
+          "BLOCK_K": 32,
+          "BLOCK_M": 64,
+          "BLOCK_N": 128,
+          "num_stages": 4,
+          "num_warps": 4,
+          "shape": [
+            1024,
+            16384,
+            2048
+          ]
+        },
+        "roofline": {
+          "gbps": 154.7,
+          "measured_us": 460.8,
+          "rho_hw_gap": 0.5481,
+          "roofline_eff": 0.4519,
+          "roofline_us": 208.241,
+          "tflops": 149.13
+        },
+        "counts": {
+          "total": 315395,
+          "pass": 315395,
+          "drift": 0,
+          "holes": 0
+        },
+        "confound_status": "clean_microbench_hint",
+        "baseline_caveat": "Microbench hint only; must re-verify end-to-end under target repo Toggle-OFF=0.0 and apples-to-apples baseline before citing."
+      },
+      "fa_swa_w8k_t16k_d64_gqa1": {
+        "op": "fa_swa_w8k_t16k_d64_gqa1",
+        "backend": "flashattn",
+        "arch": "sm89",
+        "speedup_x": 2.4296,
+        "baseline_us": 4074.496,
+        "measured_us": 1677.024,
+        "p95_us": 1684.544,
+        "max_abs_err": 6.1e-05,
+        "l2_flushed": true,
+        "multi_shape_ok": null,
+        "cfg": {
+          "BLOCK_M": 64,
+          "BLOCK_N": 32,
+          "D": 64,
+          "T": 16384,
+          "W": 4096,
+          "gqa": 1,
+          "num_stages": 1,
+          "num_warps": 4
+        },
+        "roofline": {
+          "gbps": 80.0,
+          "measured_us": 1677.024,
+          "rho_hw_gap": 0.5654,
+          "roofline_eff": 0.4346,
+          "roofline_us": 728.843,
+          "tflops": 143.42
+        },
+        "counts": {
+          "total": 42562,
+          "pass": 39019,
+          "drift": 3543,
+          "holes": 0
+        },
+        "confound_status": "confounded_hint_only",
+        "baseline_caveat": "CONFOUNDED_HALVED_W_AND_REPEAT_INTERLEAVE_SDPA (actual W=4096 vs full-causal SDPA; 128-row parity check only; tile hint ONLY, do NOT cite speedup)"
+      },
+      "fa_swa_w16k_t32k_d64_gqa4": {
+        "op": "fa_swa_w16k_t32k_d64_gqa4",
+        "backend": "flashattn",
+        "arch": "sm89",
+        "speedup_x": 2.175,
+        "baseline_us": 15097.856,
+        "measured_us": 6941.696,
+        "p95_us": 7030.784,
+        "max_abs_err": 3.1e-05,
+        "l2_flushed": true,
+        "multi_shape_ok": null,
+        "cfg": {
+          "BLOCK_M": 128,
+          "BLOCK_N": 32,
+          "D": 64,
+          "T": 32768,
+          "W": 8192,
+          "gqa": 4,
+          "num_stages": 1,
+          "num_warps": 4
+        },
+        "roofline": {
+          "gbps": 24.2,
+          "measured_us": 6941.696,
+          "rho_hw_gap": 0.58,
+          "roofline_eff": 0.42,
+          "roofline_us": 2915.372,
+          "tflops": 138.59
+        },
+        "counts": {
+          "total": 11982,
+          "pass": 10986,
+          "drift": 996,
+          "holes": 0
+        },
+        "confound_status": "confounded_hint_only",
+        "baseline_caveat": "CONFOUNDED_HALVED_W_AND_REPEAT_INTERLEAVE_SDPA (actual W=8192 SM89 / 16384 SM120 vs full-causal 4x repeat_interleave SDPA; 128-row parity check only; tile hint ONLY)"
+      },
+      "fa_swa_w8k_t16k_d128_gqa4": {
+        "op": "fa_swa_w8k_t16k_d128_gqa4",
+        "backend": "flashattn",
+        "arch": "sm89",
+        "speedup_x": 2.0651,
+        "baseline_us": 7506.816,
+        "measured_us": 3635.04,
+        "p95_us": 3695.616,
+        "max_abs_err": 6.1e-05,
+        "l2_flushed": true,
+        "multi_shape_ok": null,
+        "cfg": {
+          "BLOCK_M": 128,
+          "BLOCK_N": 32,
+          "D": 128,
+          "T": 16384,
+          "W": 4096,
+          "gqa": 4,
+          "num_stages": 1,
+          "num_warps": 4
+        },
+        "roofline": {
+          "gbps": 46.2,
+          "measured_us": 3635.04,
+          "rho_hw_gap": 0.599,
+          "roofline_eff": 0.401,
+          "roofline_us": 1457.686,
+          "tflops": 132.33
+        },
+        "counts": {
+          "total": 22079,
+          "pass": 17252,
+          "drift": 4827,
+          "holes": 0
+        },
+        "confound_status": "confounded_hint_only",
+        "baseline_caveat": "CONFOUNDED_HALVED_W_AND_REPEAT_INTERLEAVE_SDPA (actual W=4096 vs full-causal 4x repeat_interleave SDPA; 128-row parity check only; tile hint ONLY, do NOT cite speedup)"
+      },
+      "e2e_swa_w8k_block_transfer": {
+        "op": "e2e_swa_w8k_block_transfer",
+        "backend": "flashattn",
+        "arch": "sm89",
+        "speedup_x": 1.4908,
+        "baseline_us": 1184.64,
+        "measured_us": 794.624,
+        "p95_us": 818.176,
+        "max_abs_err": 6.1e-05,
+        "l2_flushed": true,
+        "multi_shape_ok": null,
+        "cfg": {
+          "BLOCK_M": 64,
+          "BLOCK_N": 32,
+          "D": 64,
+          "T": 8192,
+          "W": 4096,
+          "gqa": 4,
+          "num_stages": 1,
+          "num_warps": 4
+        },
+        "roofline": {
+          "gbps": 52.8,
+          "measured_us": 794.624,
+          "rho_hw_gap": 0.6069,
+          "roofline_eff": 0.3931,
+          "roofline_us": 312.361,
+          "tflops": 129.72
+        },
+        "counts": {
+          "total": 53005,
+          "pass": 48592,
+          "drift": 4413,
+          "holes": 0
+        },
+        "confound_status": "confounded_hint_only",
+        "baseline_caveat": "CONFOUNDED_HALVED_W_AND_REPEAT_INTERLEAVE_SDPA (actual W=4096 vs full-causal 4x repeat_interleave SDPA; tile hint ONLY)"
+      },
+      "kb_l2_conv2d_silu": {
+        "op": "kb_l2_conv2d_silu",
+        "backend": "pytorch",
+        "arch": "sm89",
+        "speedup_x": 1.415,
+        "baseline_us": 1022.976,
+        "measured_us": 722.944,
+        "p95_us": 723.968,
+        "max_abs_err": 0.0,
+        "l2_flushed": true,
+        "multi_shape_ok": null,
+        "cfg": {
+          "mode": null,
+          "name": "inductor_aggressive_fuse_nocg",
+          "opts": {
+            "aggressive_fusion": true,
+            "epilogue_fusion": true,
+            "max_autotune": true,
+            "triton.cudagraphs": false
+          },
+          "tf32": true
+        },
+        "roofline": {
+          "gbps": 139.2,
+          "measured_us": 722.944,
+          "rho_hw_gap": 0.6354,
+          "roofline_eff": 0.3646,
+          "roofline_us": 263.555,
+          "tflops": 120.3
+        },
+        "counts": {
+          "total": 8418,
+          "pass": 8418,
+          "drift": 0,
+          "holes": 0
+        },
+        "confound_status": "clean_microbench_hint",
+        "baseline_caveat": "Microbench hint only; must re-verify end-to-end under target repo Toggle-OFF=0.0 and apples-to-apples baseline before citing."
+      },
+      "e2e_block_transfer_gate": {
+        "op": "e2e_block_transfer_gate",
+        "backend": "triton",
+        "arch": "sm89",
+        "speedup_x": 1.3893,
+        "baseline_us": 3380.224,
+        "measured_us": 2433.024,
+        "p95_us": 2437.12,
+        "max_abs_err": 0.03125,
+        "l2_flushed": true,
+        "multi_shape_ok": null,
+        "cfg": {
+          "BLOCK": 4096,
+          "num_warps": 8,
+          "shape": [
+            16384,
+            1024,
+            3072
+          ]
+        },
+        "roofline": null,
+        "counts": {
+          "total": 35799,
+          "pass": 26838,
+          "drift": 8961,
+          "holes": 0
+        },
+        "confound_status": "clean_microbench_hint",
+        "baseline_caveat": "Microbench hint only; must re-verify end-to-end under target repo Toggle-OFF=0.0 and apples-to-apples baseline before citing."
+      },
+      "kb_l1_bmm_strided": {
+        "op": "kb_l1_bmm_strided",
+        "backend": "pytorch",
+        "arch": "sm89",
+        "speedup_x": 1.375,
+        "baseline_us": 45.056,
+        "measured_us": 32.768,
+        "p95_us": 33.792,
+        "max_abs_err": 0.0,
+        "l2_flushed": true,
+        "multi_shape_ok": null,
+        "cfg": {
+          "mode": "max-autotune-no-cudagraphs",
+          "name": "inductor_max_autotune_nocg",
+          "opts": {},
+          "tf32": true
+        },
+        "roofline": {
+          "gbps": 640.0,
+          "measured_us": 32.768,
+          "rho_hw_gap": 0.3651,
+          "roofline_eff": 0.6349,
+          "roofline_us": 20.805,
+          "tflops": 131.07
+        },
+        "counts": {
+          "total": 10478,
+          "pass": 10478,
+          "drift": 0,
+          "holes": 0
+        },
+        "confound_status": "clean_microbench_hint",
+        "baseline_caveat": "Microbench hint only; must re-verify end-to-end under target repo Toggle-OFF=0.0 and apples-to-apples baseline before citing."
+      },
+      "kb_l2_moe_top2_dispatch": {
+        "op": "kb_l2_moe_top2_dispatch",
+        "backend": "pytorch",
+        "arch": "sm89",
+        "speedup_x": 1.32,
+        "baseline_us": 33.792,
+        "measured_us": 25.6,
+        "p95_us": 26.624,
+        "max_abs_err": 0.003906,
+        "l2_flushed": true,
+        "multi_shape_ok": null,
+        "cfg": {
+          "mode": null,
+          "name": "inductor_max_coord_pad",
+          "opts": {
+            "coordinate_descent_tuning": true,
+            "epilogue_fusion": true,
+            "max_autotune": true,
+            "shape_padding": true
+          },
+          "tf32": true
+        },
+        "roofline": {
+          "gbps": 169.0,
+          "measured_us": 25.6,
+          "rho_hw_gap": 0.8324,
+          "roofline_eff": 0.1676,
+          "roofline_us": 4.291,
+          "tflops": 5.24
+        },
+        "counts": {
+          "total": 9576,
+          "pass": 9576,
+          "drift": 0,
+          "holes": 0
+        },
+        "confound_status": "clean_microbench_hint",
+        "baseline_caveat": "Microbench hint only; must re-verify end-to-end under target repo Toggle-OFF=0.0 and apples-to-apples baseline before citing."
+      },
+      "kb_l2_conv2d_gn_silu": {
+        "op": "kb_l2_conv2d_gn_silu",
+        "backend": "pytorch",
+        "arch": null,
+        "speedup_x": 1.2507,
+        "baseline_us": 1813.504,
+        "measured_us": 1449.984,
+        "p95_us": 1451.008,
+        "max_abs_err": 0.0,
+        "l2_flushed": true,
+        "multi_shape_ok": null,
+        "cfg": {
+          "mode": "max-autotune-no-cudagraphs",
+          "name": "inductor_max_autotune_nocg",
+          "opts": {},
+          "tf32": true
+        },
+        "roofline": {
+          "gbps": 185.1,
+          "measured_us": 1449.984,
+          "rho_hw_gap": 0.6769,
+          "roofline_eff": 0.3231,
+          "roofline_us": 468.542,
+          "tflops": 106.63
+        },
+        "counts": {
+          "total": 9,
+          "pass": 9,
+          "drift": 0,
+          "holes": 0
+        },
+        "confound_status": "clean_microbench_hint",
+        "baseline_caveat": "Microbench hint only; must re-verify end-to-end under target repo Toggle-OFF=0.0 and apples-to-apples baseline before citing."
+      },
+      "gemm_swizzle": {
+        "op": "gemm_swizzle",
+        "backend": "triton",
+        "arch": "sm89",
+        "speedup_x": 1.2013,
+        "baseline_us": 372.736,
+        "measured_us": 310.272,
+        "p95_us": 311.296,
+        "max_abs_err": 0.0,
+        "l2_flushed": true,
+        "multi_shape_ok": true,
+        "cfg": {
+          "BLOCK_K": 32,
+          "BLOCK_M": 64,
+          "BLOCK_N": 256,
+          "GROUP_M": 8,
+          "num_stages": 3,
+          "num_warps": 4,
+          "shape": [
+            2048,
+            6144,
+            2048
+          ]
+        },
+        "roofline": {
+          "gbps": 189.3,
+          "measured_us": 310.272,
+          "rho_hw_gap": 0.4966,
+          "roofline_eff": 0.5034,
+          "roofline_us": 156.181,
+          "tflops": 166.11
+        },
+        "counts": {
+          "total": 248900,
+          "pass": 213942,
+          "drift": 34958,
+          "holes": 0
+        },
+        "confound_status": "clean_microbench_hint",
+        "baseline_caveat": "Microbench hint only; must re-verify end-to-end under target repo Toggle-OFF=0.0 and apples-to-apples baseline before citing."
+      },
+      "fa_causal_4k_d64_gqa1": {
+        "op": "fa_causal_4k_d64_gqa1",
+        "backend": "flashattn",
+        "arch": "sm89",
+        "speedup_x": 1.0926,
+        "baseline_us": 616.448,
+        "measured_us": 564.224,
+        "p95_us": 589.824,
+        "max_abs_err": 0.000488,
+        "l2_flushed": true,
+        "multi_shape_ok": null,
+        "cfg": {
+          "BLOCK_M": 64,
+          "BLOCK_N": 32,
+          "D": 64,
+          "T": 4096,
+          "W": 4096,
+          "gqa": 1,
+          "num_stages": 1,
+          "num_warps": 4
+        },
+        "roofline": {
+          "gbps": 118.9,
+          "measured_us": 564.224,
+          "rho_hw_gap": 0.6309,
+          "roofline_eff": 0.3691,
+          "roofline_us": 208.241,
+          "tflops": 121.79
+        },
+        "counts": {
+          "total": 166999,
+          "pass": 153085,
+          "drift": 13914,
+          "holes": 0
+        },
+        "confound_status": "clean_microbench_hint",
+        "baseline_caveat": "Microbench hint only; must re-verify end-to-end under target repo Toggle-OFF=0.0 and apples-to-apples baseline before citing."
+      }
+    },
+    "sm120": {
+      "fused_online_ce": {
+        "op": "fused_online_ce",
+        "backend": "triton",
+        "arch": "sm120",
+        "speedup_x": 7.4969,
+        "baseline_us": 1995.744,
+        "measured_us": 266.208,
+        "p95_us": 268.32,
+        "max_abs_err": 1e-06,
+        "l2_flushed": true,
+        "cfg": {
+          "BLOCK_V": 8192,
+          "num_stages": 1,
+          "num_warps": 16,
+          "shape": [
+            8192,
+            24576
+          ]
+        },
+        "roofline": {
+          "gbps": 1512.8,
+          "measured_us": 266.208,
+          "rho_hw_gap": 0.1558,
+          "roofline_eff": 0.8442,
+          "roofline_us": 224.731,
+          "tflops": 3.78
+        },
+        "counts": {
+          "total": 180,
+          "pass": 180,
+          "drift": 0,
+          "holes": 0
+        },
+        "confound_status": "clean_microbench_hint",
+        "baseline_caveat": "Microbench hint only; must re-verify end-to-end under target repo Toggle-OFF=0.0 and apples-to-apples baseline before citing."
+      },
+      "kb_l2_causal_ce_chunk": {
+        "op": "kb_l2_causal_ce_chunk",
+        "backend": "pytorch",
+        "arch": "sm120",
+        "speedup_x": 7.3796,
+        "baseline_us": 2010.08,
+        "measured_us": 272.384,
+        "p95_us": 274.432,
+        "max_abs_err": 1e-06,
+        "l2_flushed": true,
+        "cfg": {
+          "mode": "max-autotune-no-cudagraphs",
+          "name": "inductor_max_autotune_nocg",
+          "opts": {},
+          "tf32": true
+        },
+        "roofline": {
+          "gbps": 1478.3,
+          "measured_us": 272.384,
+          "rho_hw_gap": 0.1751,
+          "roofline_eff": 0.8249,
+          "roofline_us": 224.695,
+          "tflops": 3.7
+        },
+        "counts": {
+          "total": 36,
+          "pass": 36,
+          "drift": 0,
+          "holes": 0
+        },
+        "confound_status": "clean_microbench_hint",
+        "baseline_caveat": "Microbench hint only; must re-verify end-to-end under target repo Toggle-OFF=0.0 and apples-to-apples baseline before citing."
+      },
+      "kb_l2_fused_adamw_step": {
+        "op": "kb_l2_fused_adamw_step",
+        "backend": "pytorch",
+        "arch": "sm120",
+        "speedup_x": 5.9705,
+        "baseline_us": 2494.432,
+        "measured_us": 417.792,
+        "p95_us": 423.936,
+        "max_abs_err": 0.0,
+        "l2_flushed": true,
+        "cfg": {
+          "mode": null,
+          "name": "inductor_aggressive_fuse_nocg",
+          "opts": {
+            "aggressive_fusion": true,
+            "epilogue_fusion": true,
+            "max_autotune": true,
+            "triton.cudagraphs": false
+          },
+          "tf32": true
+        },
+        "roofline": {
+          "gbps": 1531.9,
+          "measured_us": 417.792,
+          "rho_hw_gap": 0.1452,
+          "roofline_eff": 0.8548,
+          "roofline_us": 357.143,
+          "tflops": 0.77
+        },
+        "counts": {
+          "total": 36,
+          "pass": 36,
+          "drift": 0,
+          "holes": 0
+        },
+        "confound_status": "confounded_hint_only",
+        "baseline_caveat": "PROXY_STEP_ONLY_NO_DECAY_OR_MOMENT_ADVANCE (abrk-d00a5aea: microbench returns p only without decay/moment update/bias correction; Inductor compile flags hint ONLY \u2014 preserve true AdamW)"
+      },
+      "fused_rmsnorm_res": {
+        "op": "fused_rmsnorm_res",
+        "backend": "triton",
+        "arch": "sm120",
+        "speedup_x": 5.9487,
+        "baseline_us": 596.96,
+        "measured_us": 100.352,
+        "p95_us": 104.448,
+        "max_abs_err": 0.03125,
+        "l2_flushed": true,
+        "cfg": {
+          "BLOCK_N": 2048,
+          "M": 12288,
+          "N": 2048,
+          "num_stages": 4,
+          "num_warps": 2
+        },
+        "roofline": {
+          "gbps": 1504.7,
+          "measured_us": 100.352,
+          "rho_hw_gap": 0.1603,
+          "roofline_eff": 0.8397,
+          "roofline_us": 84.263,
+          "tflops": 1.5
+        },
+        "counts": {
+          "total": 60,
+          "pass": 60,
+          "drift": 0,
+          "holes": 0
+        },
+        "confound_status": "clean_microbench_hint",
+        "baseline_caveat": "Microbench hint only; must re-verify end-to-end under target repo Toggle-OFF=0.0 and apples-to-apples baseline before citing."
+      },
+      "longctx_online_softmax_16k": {
+        "op": "longctx_online_softmax_16k",
+        "backend": "triton",
+        "arch": "sm120",
+        "speedup_x": 5.0229,
+        "baseline_us": 925.664,
+        "measured_us": 184.288,
+        "p95_us": 188.384,
+        "max_abs_err": 1.5e-05,
+        "l2_flushed": true,
+        "cfg": {
+          "BLOCK_N": 8192,
+          "num_stages": 1,
+          "num_warps": 32,
+          "shape": [
+            8192,
+            8192
+          ]
+        },
+        "roofline": {
+          "gbps": 1456.6,
+          "measured_us": 184.288,
+          "rho_hw_gap": 0.1872,
+          "roofline_eff": 0.8128,
+          "roofline_us": 149.797,
+          "tflops": 1.82
+        },
+        "counts": {
+          "total": 144,
+          "pass": 144,
+          "drift": 0,
+          "holes": 0
+        },
+        "confound_status": "confounded_hint_only",
+        "baseline_caveat": "CONFOUNDED_FLOAT32_UPCAST_BASELINE (compared against X.float() upcast on [8192,8192]; tile hint ONLY)"
+      },
+      "longctx_online_softmax_32k": {
+        "op": "longctx_online_softmax_32k",
+        "backend": "triton",
+        "arch": "sm120",
+        "speedup_x": 4.903,
+        "baseline_us": 923.648,
+        "measured_us": 188.384,
+        "p95_us": 192.48,
+        "max_abs_err": 2e-06,
+        "l2_flushed": true,
+        "cfg": {
+          "BLOCK_N": 8192,
+          "num_stages": 1,
+          "num_warps": 32,
+          "shape": [
+            2048,
+            32768
+          ]
+        },
+        "roofline": {
+          "gbps": 1424.9,
+          "measured_us": 188.384,
+          "rho_hw_gap": 0.2048,
+          "roofline_eff": 0.7952,
+          "roofline_us": 149.797,
+          "tflops": 1.78
+        },
+        "counts": {
+          "total": 144,
+          "pass": 144,
+          "drift": 0,
+          "holes": 0
+        },
+        "confound_status": "confounded_hint_only",
+        "baseline_caveat": "CONFOUNDED_FLOAT32_UPCAST_BASELINE (compared against X.float() upcast on [1024,65536] SM89 / [2048,32768] SM120; tile hint ONLY)"
+      },
+      "flash_decode_splitkv_65536_d64": {
+        "op": "flash_decode_splitkv_65536_d64",
+        "backend": "flashattn",
+        "arch": "sm120",
+        "speedup_x": 3.7141,
+        "baseline_us": 692.192,
+        "measured_us": 186.368,
+        "p95_us": 188.416,
+        "max_abs_err": 1.5e-05,
+        "l2_flushed": true,
+        "cfg": {
+          "BLOCK_N": 256,
+          "D": 64,
+          "NUM_SPLITS": 16,
+          "N_KV": 65536,
+          "num_warps": 2
+        },
+        "roofline": {
+          "gbps": 1440.4,
+          "measured_us": 186.368,
+          "rho_hw_gap": 0.1962,
+          "roofline_eff": 0.8038,
+          "roofline_us": 149.806,
+          "tflops": 5.76
+        },
+        "counts": {
+          "total": 60,
+          "pass": 60,
+          "drift": 0,
+          "holes": 0
+        },
+        "confound_status": "confounded_hint_only",
+        "baseline_caveat": "CONFOUNDED_NO_ENABLE_GQA_REPEAT_INTERLEAVE (KVH=4 Triton vs 4x repeat_interleave SDPA without enable_gqa=True; SM120 W15 also saw 2 drift holes; tile hint ONLY)"
+      },
+      "fa_swa_w4k_t16k_d64_gqa4": {
+        "op": "fa_swa_w4k_t16k_d64_gqa4",
+        "backend": "flashattn",
+        "arch": "sm120",
+        "speedup_x": 3.7048,
+        "baseline_us": 1669.12,
+        "measured_us": 450.528,
+        "p95_us": 454.656,
+        "max_abs_err": 6.1e-05,
+        "l2_flushed": true,
+        "cfg": {
+          "BLOCK_M": 128,
+          "BLOCK_N": 32,
+          "D": 64,
+          "T": 16384,
+          "W": 2048,
+          "gqa": 4,
+          "num_stages": 2,
+          "num_warps": 4
+        },
+        "roofline": {
+          "gbps": 186.2,
+          "measured_us": 450.528,
+          "rho_hw_gap": 0.428,
+          "roofline_eff": 0.572,
+          "roofline_us": 257.698,
+          "tflops": 286.0
+        },
+        "counts": {
+          "total": 324,
+          "pass": 297,
+          "drift": 27,
+          "holes": 0
+        },
+        "confound_status": "confounded_hint_only",
+        "baseline_caveat": "CONFOUNDED_HALVED_W_AND_REPEAT_INTERLEAVE_SDPA (actual W=2048 vs full-causal 4x repeat_interleave SDPA; 128-row parity check only; tile hint ONLY, do NOT cite speedup)"
+      },
+      "flash_decode_splitkv_16384_d64": {
+        "op": "flash_decode_splitkv_16384_d64",
+        "backend": "flashattn",
+        "arch": "sm120",
+        "speedup_x": 3.421,
+        "baseline_us": 182.272,
+        "measured_us": 53.28,
+        "p95_us": 59.392,
+        "max_abs_err": 3.1e-05,
+        "l2_flushed": true,
+        "cfg": {
+          "BLOCK_N": 256,
+          "D": 64,
+          "NUM_SPLITS": 16,
+          "N_KV": 16384,
+          "num_warps": 2
+        },
+        "roofline": {
+          "gbps": 1259.9,
+          "measured_us": 53.28,
+          "rho_hw_gap": 0.297,
+          "roofline_eff": 0.703,
+          "roofline_us": 37.458,
+          "tflops": 5.04
+        },
+        "counts": {
+          "total": 60,
+          "pass": 60,
+          "drift": 0,
+          "holes": 0
+        },
+        "confound_status": "confounded_hint_only",
+        "baseline_caveat": "CONFOUNDED_NO_ENABLE_GQA_REPEAT_INTERLEAVE (tile hint ONLY, re-bench against native enable_gqa=True)"
+      },
+      "fa_swa_w8k_t16k_d128_gqa4": {
+        "op": "fa_swa_w8k_t16k_d128_gqa4",
+        "backend": "flashattn",
+        "arch": "sm120",
+        "speedup_x": 2.2927,
+        "baseline_us": 3408.896,
+        "measured_us": 1486.848,
+        "p95_us": 1548.224,
+        "max_abs_err": 6.1e-05,
+        "l2_flushed": true,
+        "cfg": {
+          "BLOCK_M": 128,
+          "BLOCK_N": 32,
+          "D": 128,
+          "T": 16384,
+          "W": 4096,
+          "gqa": 4,
+          "num_stages": 2,
+          "num_warps": 4
+        },
+        "roofline": {
+          "gbps": 112.8,
+          "measured_us": 1486.848,
+          "rho_hw_gap": 0.3529,
+          "roofline_eff": 0.6471,
+          "roofline_us": 962.073,
+          "tflops": 323.53
+        },
+        "counts": {
+          "total": 288,
+          "pass": 225,
+          "drift": 63,
+          "holes": 0
+        },
+        "confound_status": "confounded_hint_only",
+        "baseline_caveat": "CONFOUNDED_HALVED_W_AND_REPEAT_INTERLEAVE_SDPA (actual W=4096 vs full-causal 4x repeat_interleave SDPA; 128-row parity check only; tile hint ONLY, do NOT cite speedup)"
+      },
+      "kb_l1_bmm_strided": {
+        "op": "kb_l1_bmm_strided",
+        "backend": "pytorch",
+        "arch": "sm120",
+        "speedup_x": 2.2273,
+        "baseline_us": 100.352,
+        "measured_us": 45.056,
+        "p95_us": 47.136,
+        "max_abs_err": 0.0,
+        "l2_flushed": true,
+        "cfg": {
+          "mode": "max-autotune-no-cudagraphs",
+          "name": "inductor_max_autotune_nocg",
+          "opts": {},
+          "tf32": true
+        },
+        "roofline": {
+          "gbps": 1117.1,
+          "measured_us": 45.056,
+          "rho_hw_gap": 0.3766,
+          "roofline_eff": 0.6234,
+          "roofline_us": 28.087,
+          "tflops": 190.65
+        },
+        "counts": {
+          "total": 36,
+          "pass": 36,
+          "drift": 0,
+          "holes": 0
+        },
+        "confound_status": "clean_microbench_hint",
+        "baseline_caveat": "Microbench hint only; must re-verify end-to-end under target repo Toggle-OFF=0.0 and apples-to-apples baseline before citing."
+      },
+      "fa_swa_w8k_t16k_d64_gqa1": {
+        "op": "fa_swa_w8k_t16k_d64_gqa1",
+        "backend": "flashattn",
+        "arch": "sm120",
+        "speedup_x": 2.0637,
+        "baseline_us": 1656.832,
+        "measured_us": 802.848,
+        "p95_us": 815.104,
+        "max_abs_err": 6.1e-05,
+        "l2_flushed": true,
+        "cfg": {
+          "BLOCK_M": 128,
+          "BLOCK_N": 128,
+          "D": 64,
+          "T": 16384,
+          "W": 4096,
+          "gqa": 1,
+          "num_stages": 3,
+          "num_warps": 8
+        },
+        "roofline": {
+          "gbps": 167.2,
+          "measured_us": 802.848,
+          "rho_hw_gap": 0.4008,
+          "roofline_eff": 0.5992,
+          "roofline_us": 481.036,
+          "tflops": 299.58
+        },
+        "counts": {
+          "total": 324,
+          "pass": 297,
+          "drift": 27,
+          "holes": 0
+        },
+        "confound_status": "confounded_hint_only",
+        "baseline_caveat": "CONFOUNDED_HALVED_W_AND_REPEAT_INTERLEAVE_SDPA (actual W=4096 vs full-causal SDPA; 128-row parity check only; tile hint ONLY, do NOT cite speedup)"
+      },
+      "kb_l2_conv2d_silu": {
+        "op": "kb_l2_conv2d_silu",
+        "backend": "pytorch",
+        "arch": "sm120",
+        "speedup_x": 1.5281,
+        "baseline_us": 974.816,
+        "measured_us": 637.92,
+        "p95_us": 644.064,
+        "max_abs_err": 0.046875,
+        "l2_flushed": true,
+        "cfg": {
+          "mode": null,
+          "name": "inductor_split_red_coord",
+          "opts": {
+            "coordinate_descent_tuning": true,
+            "max_autotune": true,
+            "split_reductions": true,
+            "triton.persistent_reductions": true
+          },
+          "tf32": true
+        },
+        "roofline": {
+          "gbps": 328.7,
+          "measured_us": 637.92,
+          "rho_hw_gap": 0.6213,
+          "roofline_eff": 0.3787,
+          "roofline_us": 241.592,
+          "tflops": 189.36
+        },
+        "counts": {
+          "total": 36,
+          "pass": 36,
+          "drift": 0,
+          "holes": 0
+        },
+        "confound_status": "clean_microbench_hint",
+        "baseline_caveat": "Microbench hint only; must re-verify end-to-end under target repo Toggle-OFF=0.0 and apples-to-apples baseline before citing."
+      },
+      "w8a16_row_dequant_gemm": {
+        "op": "w8a16_row_dequant_gemm",
+        "backend": "triton",
+        "arch": "sm120",
+        "speedup_x": 1.3866,
+        "baseline_us": 337.92,
+        "measured_us": 243.712,
+        "p95_us": 245.76,
+        "max_abs_err": 0.015625,
+        "l2_flushed": true,
+        "cfg": {
+          "BLOCK_K": 64,
+          "BLOCK_M": 128,
+          "BLOCK_N": 128,
+          "num_stages": 3,
+          "num_warps": 8,
+          "shape": [
+            2048,
+            4096,
+            4096
+          ]
+        },
+        "roofline": {
+          "gbps": 206.5,
+          "measured_us": 243.712,
+          "rho_hw_gap": 0.4361,
+          "roofline_eff": 0.5639,
+          "roofline_us": 137.439,
+          "tflops": 281.97
+        },
+        "counts": {
+          "total": 144,
+          "pass": 144,
+          "drift": 0,
+          "holes": 0
+        },
+        "confound_status": "clean_microbench_hint",
+        "baseline_caveat": "Microbench hint only; must re-verify end-to-end under target repo Toggle-OFF=0.0 and apples-to-apples baseline before citing."
+      },
+      "e2e_swa_w8k_block_transfer": {
+        "op": "e2e_swa_w8k_block_transfer",
+        "backend": "flashattn",
+        "arch": "sm120",
+        "speedup_x": 1.3261,
+        "baseline_us": 491.52,
+        "measured_us": 370.656,
+        "p95_us": 372.704,
+        "max_abs_err": 6.1e-05,
+        "l2_flushed": true,
+        "cfg": {
+          "BLOCK_M": 128,
+          "BLOCK_N": 128,
+          "D": 64,
+          "T": 8192,
+          "W": 4096,
+          "gqa": 4,
+          "num_stages": 2,
+          "num_warps": 8
+        },
+        "roofline": {
+          "gbps": 113.2,
+          "measured_us": 370.656,
+          "rho_hw_gap": 0.4438,
+          "roofline_eff": 0.5562,
+          "roofline_us": 206.158,
+          "tflops": 278.1
+        },
+        "counts": {
+          "total": 216,
+          "pass": 198,
+          "drift": 18,
+          "holes": 0
+        },
+        "confound_status": "confounded_hint_only",
+        "baseline_caveat": "CONFOUNDED_HALVED_W_AND_REPEAT_INTERLEAVE_SDPA (actual W=4096 vs full-causal 4x repeat_interleave SDPA; tile hint ONLY)"
+      },
+      "kb_l2_moe_top2_dispatch": {
+        "op": "kb_l2_moe_top2_dispatch",
+        "backend": "pytorch",
+        "arch": "sm120",
+        "speedup_x": 1.2941,
+        "baseline_us": 45.056,
+        "measured_us": 34.816,
+        "p95_us": 35.84,
+        "max_abs_err": 0.003906,
+        "l2_flushed": true,
+        "cfg": {
+          "mode": null,
+          "name": "inductor_max_coord_pad",
+          "opts": {
+            "coordinate_descent_tuning": true,
+            "epilogue_fusion": true,
+            "max_autotune": true,
+            "shape_padding": true
+          },
+          "tf32": true
+        },
+        "roofline": {
+          "gbps": 547.8,
+          "measured_us": 34.816,
+          "rho_hw_gap": 0.6943,
+          "roofline_eff": 0.3057,
+          "roofline_us": 10.642,
+          "tflops": 8.67
+        },
+        "counts": {
+          "total": 36,
+          "pass": 36,
+          "drift": 0,
+          "holes": 0
+        },
+        "confound_status": "clean_microbench_hint",
+        "baseline_caveat": "Microbench hint only; must re-verify end-to-end under target repo Toggle-OFF=0.0 and apples-to-apples baseline before citing."
+      },
+      "fa_swa_w16k_t32k_d64_gqa4": {
+        "op": "fa_swa_w16k_t32k_d64_gqa4",
+        "backend": "flashattn",
+        "arch": "sm120",
+        "speedup_x": 1.2875,
+        "baseline_us": 6767.264,
+        "measured_us": 5256.192,
+        "p95_us": 6231.072,
+        "max_abs_err": 3.1e-05,
+        "l2_flushed": true,
+        "cfg": {
+          "BLOCK_M": 128,
+          "BLOCK_N": 64,
+          "D": 64,
+          "T": 32768,
+          "W": 16384,
+          "gqa": 4,
+          "num_stages": 4,
+          "num_warps": 8
+        },
+        "roofline": {
+          "gbps": 31.9,
+          "measured_us": 5256.192,
+          "rho_hw_gap": 0.3724,
+          "roofline_eff": 0.6276,
+          "roofline_us": 3298.535,
+          "tflops": 313.78
+        },
+        "counts": {
+          "total": 324,
+          "pass": 297,
+          "drift": 27,
+          "holes": 0
+        },
+        "confound_status": "confounded_hint_only",
+        "baseline_caveat": "CONFOUNDED_HALVED_W_AND_REPEAT_INTERLEAVE_SDPA (actual W=8192 SM89 / 16384 SM120 vs full-causal 4x repeat_interleave SDPA; 128-row parity check only; tile hint ONLY)"
+      },
+      "kb_l3_gqa_layer_fwd": {
+        "op": "kb_l3_gqa_layer_fwd",
+        "backend": "pytorch",
+        "arch": "sm120",
+        "speedup_x": 1.0809,
+        "baseline_us": 2792.416,
+        "measured_us": 2583.52,
+        "p95_us": 2921.44,
+        "max_abs_err": 0.0,
+        "l2_flushed": true,
+        "cfg": {
+          "mode": null,
+          "name": "eager_tf32_on",
+          "opts": {},
+          "tf32": true
+        },
+        "roofline": {
+          "gbps": 62.7,
+          "measured_us": 2583.52,
+          "rho_hw_gap": 0.2918,
+          "roofline_eff": 0.7082,
+          "roofline_us": 1829.656,
+          "tflops": 354.1
+        },
+        "counts": {
+          "total": 29,
+          "pass": 6,
+          "drift": 23,
+          "holes": 0
+        },
+        "confound_status": "clean_microbench_hint",
+        "baseline_caveat": "Microbench hint only; must re-verify end-to-end under target repo Toggle-OFF=0.0 and apples-to-apples baseline before citing."
+      },
+      "e2e_transformer_train_fwdbwd": {
+        "op": "e2e_transformer_train_fwdbwd",
+        "backend": "pytorch",
+        "arch": "sm120",
+        "speedup_x": 1.026,
+        "baseline_us": 727.008,
+        "measured_us": 708.576,
+        "p95_us": 709.632,
+        "max_abs_err": 0.0,
+        "l2_flushed": true,
+        "cfg": {
+          "mode": null,
+          "name": "eager_tf32_off",
+          "opts": {},
+          "tf32": false
+        },
+        "roofline": {
+          "gbps": 142.1,
+          "measured_us": 708.576,
+          "rho_hw_gap": 0.4908,
+          "roofline_eff": 0.5092,
+          "roofline_us": 360.777,
+          "tflops": 254.58
+        },
+        "counts": {
+          "total": 24,
+          "pass": 4,
+          "drift": 20,
+          "holes": 0
+        },
+        "confound_status": "clean_microbench_hint",
+        "baseline_caveat": "Microbench hint only; must re-verify end-to-end under target repo Toggle-OFF=0.0 and apples-to-apples baseline before citing."
+      },
+      "fa_causal_4k_d128_gqa4": {
+        "op": "fa_causal_4k_d128_gqa4",
+        "backend": "flashattn",
+        "arch": "sm120",
+        "speedup_x": 1.0043,
+        "baseline_us": 481.28,
+        "measured_us": 479.232,
+        "p95_us": 483.328,
+        "max_abs_err": 0.000488,
+        "l2_flushed": true,
+        "cfg": {
+          "BLOCK_M": 128,
+          "BLOCK_N": 64,
+          "D": 128,
+          "T": 4096,
+          "W": 4096,
+          "gqa": 4,
+          "num_stages": 3,
+          "num_warps": 8
+        },
+        "roofline": {
+          "gbps": 175.0,
+          "measured_us": 479.232,
+          "rho_hw_gap": 0.4264,
+          "roofline_eff": 0.5736,
+          "roofline_us": 274.878,
+          "tflops": 286.79
+        },
+        "counts": {
+          "total": 288,
+          "pass": 225,
+          "drift": 63,
+          "holes": 0
+        },
+        "confound_status": "clean_microbench_hint",
+        "baseline_caveat": "Microbench hint only; must re-verify end-to-end under target repo Toggle-OFF=0.0 and apples-to-apples baseline before citing."
+      },
+      "kb_l2_rms_swiglu_mlp": {
+        "op": "kb_l2_rms_swiglu_mlp",
+        "backend": "pytorch",
+        "arch": "sm120",
+        "speedup_x": 1.0009,
+        "baseline_us": 1116.128,
+        "measured_us": 1115.136,
+        "p95_us": 1117.184,
+        "max_abs_err": 0.0,
+        "l2_flushed": true,
+        "cfg": {
+          "mode": null,
+          "name": "eager_tf32_off",
+          "opts": {},
+          "tf32": false
+        },
+        "roofline": {
+          "gbps": 165.5,
+          "measured_us": 1115.136,
+          "rho_hw_gap": 0.4454,
+          "roofline_eff": 0.5546,
+          "roofline_us": 618.475,
+          "tflops": 277.31
+        },
+        "counts": {
+          "total": 36,
+          "pass": 6,
+          "drift": 30,
+          "holes": 0
+        },
+        "confound_status": "clean_microbench_hint",
+        "baseline_caveat": "Microbench hint only; must re-verify end-to-end under target repo Toggle-OFF=0.0 and apples-to-apples baseline before citing."
+      }
+    }
+  },
+  "quarantined_err_gt_0p06": {
+    "sm89": {
+      "fused_swiglu": {
+        "op": "fused_swiglu",
+        "backend": "triton",
+        "arch": "sm89",
+        "speedup_x": 1.68,
+        "baseline_us": 2391.04,
+        "measured_us": 1423.2,
+        "p95_us": 1424.384,
+        "max_abs_err": 0.0625,
+        "l2_flushed": true,
+        "multi_shape_ok": null,
+        "cfg": {
+          "BLOCK": 512,
+          "num_stages": 1,
+          "num_warps": 8,
+          "shape": [
+            20480,
+            11008
+          ]
+        },
+        "roofline": {
+          "gbps": 950.4,
+          "measured_us": 1423.2,
+          "rho_hw_gap": 0.0571,
+          "roofline_eff": 0.9429,
+          "roofline_us": 1341.928,
+          "tflops": 0.79
+        },
+        "counts": {
+          "total": 142354,
+          "pass": 142258,
+          "drift": 96,
+          "holes": 0
+        },
+        "confound_status": "clean_microbench_hint",
+        "baseline_caveat": "Microbench hint only; must re-verify end-to-end under target repo Toggle-OFF=0.0 and apples-to-apples baseline before citing.",
+        "quarantine_reason": "max_abs_err=0.0625 exceeds strict gate 0.06"
+      },
+      "kb_l2_rms_swiglu_mlp": {
+        "op": "kb_l2_rms_swiglu_mlp",
+        "backend": "pytorch",
+        "arch": "sm89",
+        "speedup_x": 1.5283,
+        "baseline_us": 2989.056,
+        "measured_us": 1955.84,
+        "p95_us": 1961.984,
+        "max_abs_err": 0.0625,
+        "l2_flushed": true,
+        "multi_shape_ok": null,
+        "cfg": {
+          "mode": "max-autotune-no-cudagraphs",
+          "name": "inductor_max_autotune_nocg",
+          "opts": {},
+          "tf32": true
+        },
+        "roofline": {
+          "gbps": 44.0,
+          "measured_us": 1955.84,
+          "rho_hw_gap": 0.5209,
+          "roofline_eff": 0.4791,
+          "roofline_us": 937.084,
+          "tflops": 158.11
+        },
+        "counts": {
+          "total": 4584,
+          "pass": 1680,
+          "drift": 2904,
+          "holes": 0
+        },
+        "confound_status": "clean_microbench_hint",
+        "baseline_caveat": "Microbench hint only; must re-verify end-to-end under target repo Toggle-OFF=0.0 and apples-to-apples baseline before citing.",
+        "quarantine_reason": "max_abs_err=0.0625 exceeds strict gate 0.06"
+      },
+      "kb_l3_gqa_layer_fwd": {
+        "op": "kb_l3_gqa_layer_fwd",
+        "backend": "pytorch",
+        "arch": "sm89",
+        "speedup_x": 1.3741,
+        "baseline_us": 2369.536,
+        "measured_us": 1724.416,
+        "p95_us": 1734.656,
+        "max_abs_err": 0.078125,
+        "l2_flushed": true,
+        "multi_shape_ok": null,
+        "cfg": {
+          "mode": null,
+          "name": "inductor_max_coord_pad",
+          "opts": {
+            "coordinate_descent_tuning": true,
+            "epilogue_fusion": true,
+            "max_autotune": true,
+            "shape_padding": true
+          },
+          "tf32": true
+        },
+        "roofline": {
+          "gbps": 54.7,
+          "measured_us": 1724.416,
+          "rho_hw_gap": 0.4868,
+          "roofline_eff": 0.5132,
+          "roofline_us": 885.024,
+          "tflops": 169.37
+        },
+        "counts": {
+          "total": 6192,
+          "pass": 3062,
+          "drift": 3130,
+          "holes": 0
+        },
+        "confound_status": "clean_microbench_hint",
+        "baseline_caveat": "Microbench hint only; must re-verify end-to-end under target repo Toggle-OFF=0.0 and apples-to-apples baseline before citing.",
+        "quarantine_reason": "max_abs_err=0.078125 exceeds strict gate 0.06"
+      },
+      "e2e_transformer_train_fwdbwd": {
+        "op": "e2e_transformer_train_fwdbwd",
+        "backend": "pytorch",
+        "arch": "sm89",
+        "speedup_x": 1.3584,
+        "baseline_us": 2363.392,
+        "measured_us": 1739.776,
+        "p95_us": 1746.944,
+        "max_abs_err": 0.078125,
+        "l2_flushed": true,
+        "multi_shape_ok": null,
+        "cfg": {
+          "mode": null,
+          "name": "inductor_max_coord_pad",
+          "opts": {
+            "coordinate_descent_tuning": true,
+            "epilogue_fusion": true,
+            "max_autotune": true,
+            "shape_padding": true
+          },
+          "tf32": true
+        },
+        "roofline": {
+          "gbps": 54.2,
+          "measured_us": 1739.776,
+          "rho_hw_gap": 0.4913,
+          "roofline_eff": 0.5087,
+          "roofline_us": 885.024,
+          "tflops": 167.87
+        },
+        "counts": {
+          "total": 6087,
+          "pass": 3126,
+          "drift": 2961,
+          "holes": 0
+        },
+        "confound_status": "clean_microbench_hint",
+        "baseline_caveat": "Microbench hint only; must re-verify end-to-end under target repo Toggle-OFF=0.0 and apples-to-apples baseline before citing.",
+        "quarantine_reason": "max_abs_err=0.078125 exceeds strict gate 0.06"
+      },
+      "kb_l3_gqa_layer_bwd": {
+        "op": "kb_l3_gqa_layer_bwd",
+        "backend": "pytorch",
+        "arch": null,
+        "speedup_x": 1.3248,
+        "baseline_us": 2648.064,
+        "measured_us": 1998.848,
+        "p95_us": 2020.352,
+        "max_abs_err": 0.0625,
+        "l2_flushed": true,
+        "multi_shape_ok": null,
+        "cfg": {
+          "mode": null,
+          "name": "inductor_max_coord_pad",
+          "opts": {
+            "coordinate_descent_tuning": true,
+            "epilogue_fusion": true,
+            "max_autotune": true,
+            "shape_padding": true
+          },
+          "tf32": true
+        },
+        "roofline": {
+          "gbps": 47.2,
+          "measured_us": 1998.848,
+          "rho_hw_gap": 0.4531,
+          "roofline_eff": 0.5469,
+          "roofline_us": 1093.264,
+          "tflops": 180.49
+        },
+        "counts": {
+          "total": 9,
+          "pass": 9,
+          "drift": 0,
+          "holes": 0
+        },
+        "confound_status": "clean_microbench_hint",
+        "baseline_caveat": "Microbench hint only; must re-verify end-to-end under target repo Toggle-OFF=0.0 and apples-to-apples baseline before citing.",
+        "quarantine_reason": "max_abs_err=0.0625 exceeds strict gate 0.06"
+      },
+      "e2e_4layer_transformer_step": {
+        "op": "e2e_4layer_transformer_step",
+        "backend": "pytorch",
+        "arch": null,
+        "speedup_x": 1.3059,
+        "baseline_us": 6395.904,
+        "measured_us": 4897.792,
+        "p95_us": 4947.968,
+        "max_abs_err": 0.0625,
+        "l2_flushed": true,
+        "multi_shape_ok": null,
+        "cfg": {
+          "mode": "max-autotune-no-cudagraphs",
+          "name": "inductor_max_autotune_nocg",
+          "opts": {},
+          "tf32": true
+        },
+        "roofline": {
+          "gbps": 33.0,
+          "measured_us": 4897.792,
+          "rho_hw_gap": 0.3835,
+          "roofline_eff": 0.6165,
+          "roofline_us": 3019.492,
+          "tflops": 203.45
+        },
+        "counts": {
+          "total": 9,
+          "pass": 9,
+          "drift": 0,
+          "holes": 0
+        },
+        "confound_status": "clean_microbench_hint",
+        "baseline_caveat": "Microbench hint only; must re-verify end-to-end under target repo Toggle-OFF=0.0 and apples-to-apples baseline before citing.",
+        "quarantine_reason": "max_abs_err=0.0625 exceeds strict gate 0.06"
+      }
+    },
+    "sm120": {
+      "fused_swiglu": {
+        "op": "fused_swiglu",
+        "backend": "triton",
+        "arch": "sm120",
+        "speedup_x": 1.6935,
+        "baseline_us": 1505.28,
+        "measured_us": 888.832,
+        "p95_us": 892.96,
+        "max_abs_err": 0.125,
+        "l2_flushed": true,
+        "cfg": {
+          "BLOCK": 1024,
+          "num_stages": 3,
+          "num_warps": 16,
+          "shape": [
+            20480,
+            11008
+          ]
+        },
+        "roofline": {
+          "gbps": 1521.8,
+          "measured_us": 888.832,
+          "rho_hw_gap": 0.1508,
+          "roofline_eff": 0.8492,
+          "roofline_us": 754.834,
+          "tflops": 1.27
+        },
+        "counts": {
+          "total": 288,
+          "pass": 288,
+          "drift": 0,
+          "holes": 0
+        },
+        "confound_status": "clean_microbench_hint",
+        "baseline_caveat": "Microbench hint only; must re-verify end-to-end under target repo Toggle-OFF=0.0 and apples-to-apples baseline before citing.",
+        "quarantine_reason": "max_abs_err=0.125 exceeds strict gate 0.06"
+      },
+      "e2e_block_transfer_gate": {
+        "op": "e2e_block_transfer_gate",
+        "backend": "triton",
+        "arch": "sm120",
+        "speedup_x": 1.1767,
+        "baseline_us": 2775.008,
+        "measured_us": 2358.24,
+        "p95_us": 2363.36,
+        "max_abs_err": 0.125,
+        "l2_flushed": true,
+        "cfg": {
+          "BLOCK": 1024,
+          "num_warps": 4,
+          "shape": [
+            8192,
+            2048,
+            8192
+          ]
+        },
+        "roofline": null,
+        "counts": {
+          "total": 18,
+          "pass": 18,
+          "drift": 0,
+          "holes": 0
+        },
+        "confound_status": "clean_microbench_hint",
+        "baseline_caveat": "Microbench hint only; must re-verify end-to-end under target repo Toggle-OFF=0.0 and apples-to-apples baseline before citing.",
+        "quarantine_reason": "max_abs_err=0.125 exceeds strict gate 0.06"
+      }
+    }
+  },
+  "dropped_regressions_lt_1x": [
+    {
+      "arch": "sm89",
+      "op": "fa_causal_4k_d128_gqa4",
+      "speedup_x": 0.8643,
+      "reason": "regression_lt_1.0x"
+    },
+    {
+      "arch": "sm120",
+      "op": "fa_causal_4k_d64_gqa1",
+      "speedup_x": 0.9773,
+      "reason": "regression_lt_1.0x"
+    },
+    {
+      "arch": "sm120",
+      "op": "gemm_swizzle",
+      "speedup_x": 0.954,
+      "reason": "regression_lt_1.0x"
+    }
+  ]
+}

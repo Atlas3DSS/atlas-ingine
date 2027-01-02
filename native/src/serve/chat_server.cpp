@@ -1,9 +1,11 @@
 #include "serve/chat_server.h"
 
+#include "ingine/atlas_learner.h"
 #include "ingine/belief_isa.h"
 #include "ingine/platonic_catalog.h"
 #include "ingine/residual_lattice_gate.h"
 #include "ingine/robot_glass_gate.h"
+#include "ingine/stack_opt_runtime.h"
 #include "ingine/visual_diphthongs.h"
 
 #include "core/sha256.h"
@@ -2739,6 +2741,45 @@ void ChatServer::handle_get(const httplib::Request& req, httplib::Response& res)
       send_json(res, 200, ingine::wave37::emit_residual_lattice_gate_json(payload));
     } catch (const std::exception& ex) {
       send_error(res, 400, std::string("invalid /v1/platonic/residual-lattice-gate query: ") + ex.what());
+    }
+  } else if (path == "/v1/platonic/atlas-learner") {
+    try {
+      const std::string mode = req.has_param("mode") ? req.get_param_value("mode") : "fixtures";
+      if (mode == "fixtures") {
+        const auto fixtures = ingine::wave37::canonical_learner_fixtures();
+        nlohmann::json arr = nlohmann::json::array();
+        for (const auto& cell : fixtures) arr.push_back(ingine::wave37::emit_learner_cell_json(cell));
+        send_json(res, 200, arr);
+      } else if (mode == "ephemeral_probe") {
+        const std::string cname = req.has_param("consumer") ? req.get_param_value("consumer") : "ingine";
+        const auto consumer = ingine::wave37::parse_learner_consumer(cname);
+        bool enabled = false;
+        if (req.has_param("enabled")) {
+          const std::string v = req.get_param_value("enabled");
+          if (v == "1" || v == "true") enabled = true;
+          else if (v == "0" || v == "false") enabled = false;
+          else throw std::invalid_argument("enabled must be 0|1|false|true");
+        }
+        send_json(res, 200, ingine::wave37::run_learner_ephemeral_probe(consumer, enabled));
+      } else {
+        throw std::invalid_argument("mode must be fixtures or ephemeral_probe");
+      }
+    } catch (const std::exception& ex) {
+      send_error(res, 400, std::string("invalid /v1/platonic/atlas-learner query: ") + ex.what());
+    }
+  } else if (path == "/v1/platonic/stack-opt") {
+    try {
+      const std::string arch = req.has_param("arch") ? req.get_param_value("arch") : "sm89";
+      bool enabled = false;
+      if (req.has_param("enabled")) {
+        const std::string v = req.get_param_value("enabled");
+        if (v == "1" || v == "true") enabled = true;
+        else if (v == "0" || v == "false") enabled = false;
+        else throw std::invalid_argument("enabled must be 0|1|false|true");
+      }
+      send_json(res, 200, ingine::wave37::run_stack_opt_runtime_probe(arch, enabled));
+    } catch (const std::exception& ex) {
+      send_error(res, 400, std::string("invalid /v1/platonic/stack-opt query: ") + ex.what());
     }
   } else if (path == "/v1/ledger/status") {
     send_json(res, 200, verified_ledger_status_json(verified_ledger_->status()));

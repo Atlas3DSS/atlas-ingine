@@ -72,6 +72,29 @@ PROFILES: dict[str, dict[str, str | int]] = {
         "embed": "nvfp4",
         "lm_head": "nvfp4",
     },
+    # Unsloth Dynamic / EXP3N-v4b-informed v2 profiles (protect GDN decay gates + down_proj/attn):
+    "atlas-14g-v2": {
+        "boundary_n": 4,
+        "boundary_mlp": "nvfp4",
+        "core_mlp": "atlas3",
+        "core_mlp_down": "nvfp4",
+        "boundary_attn": "fp8",
+        "core_attn": "fp8",
+        "embed": "nvfp4",
+        "lm_head": "nvfp4",
+        "protect_gdn_gates": 1,
+    },
+    "atlas-11g-v2": {
+        "boundary_n": 4,
+        "boundary_mlp": "nvfp4",
+        "core_mlp": "atlas3",
+        "core_mlp_down": "atlas3",
+        "boundary_attn": "fp8",
+        "core_attn": "nvfp4",
+        "embed": "nvfp4",
+        "lm_head": "nvfp4",
+        "protect_gdn_gates": 1,
+    },
 }
 
 
@@ -102,8 +125,33 @@ def quantize_fp8_2d(w_f32: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     return q.contiguous(), scale.reshape(())
 
 
+def _e4m3_zero_flip_polish_2d(
+    wb: torch.Tensor,
+    idx: torch.Tensor,
+    sb_fp8: torch.Tensor,
+    cb: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Stage-3 zero-flip E4M3-exact scale polish for 2D blocks [r, nb, 16]."""
+    cval = cb[idx.to(torch.int64)]
+    u8_base = sb_fp8.view(torch.uint8).to(torch.int16)
+    best_u8 = u8_base.clone()
+    best_mse = (wb - cval * sb_fp8.to(torch.float32).unsqueeze(-1)).square().mean(dim=-1)
+    for delta in (-2, -1, 1, 2):
+        cand_u8 = (u8_base + delta).clamp(1, 126).to(torch.uint8)
+        cand_sc = cand_u8.view(torch.float8_e4m3fn).to(torch.float32)
+        cand_mse = (wb - cval * cand_sc.unsqueeze(-1)).square().mean(dim=-1)
+        better = cand_mse < best_mse
+        best_mse = torch.where(better, cand_mse, best_mse)
+        best_u8 = torch.where(better, cand_u8.to(torch.int16), best_u8)
+    return best_u8.to(torch.uint8).view(torch.float8_e4m3fn), best_mse, (best_u8 != u8_base)
+
+
 def quantize_codebook_2d(
-    w_f32: torch.Tensor, fmt: str
+    w_f32: torch.Tensor,
+    fmt: str,
+    *,
+    monotonic_redo: bool = False,
+    stats_acc: dict[str, float] | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Quantize [R, K] float32 matrix -> (codes_u8, scales_fp8_e4m3, scale2_f32)."""
     dev = w_f32.device
@@ -129,30 +177,59 @@ def quantize_codebook_2d(
         pos_cb = cb[:8]
         pos_mids = 0.5 * (pos_cb[:-1] + pos_cb[1:])
 
+    def _assign(wb_scaled: torch.Tensor) -> torch.Tensor:
+        if fmt in ("atlas2", "atlas3"):
+            return torch.bucketize(wb_scaled, mids).to(torch.uint8)
+        mag_idx = torch.bucketize(wb_scaled.abs(), pos_mids).to(torch.uint8)
+        return mag_idx | ((wb_scaled < 0).to(torch.uint8) * 8)
+
     chunk_r = 2048
+    fac_sq = float(scale2.square().item())
     for r0 in range(0, R, chunk_r):
         r1 = min(R, r0 + chunk_r)
         wb = (w_f32[r0:r1] / scale2).view(r1 - r0, K // 16, 16)
         sb = (wb.abs().amax(dim=-1).clamp(min=1e-12) / max_c).clamp(max=448.0)
         for _ in range(2):
-            scaled = wb / sb.unsqueeze(-1).clamp(min=1e-12)
-            if fmt in ("atlas2", "atlas3"):
-                idx = torch.bucketize(scaled, mids).to(torch.uint8)
-                cval = cb[idx.to(torch.int64)]
-            else:
-                mag_idx = torch.bucketize(scaled.abs(), pos_mids).to(torch.uint8)
-                idx = mag_idx | ((scaled < 0).to(torch.uint8) * 8)
-                cval = cb[idx.to(torch.int64)]
+            idx = _assign(wb / sb.unsqueeze(-1).clamp(min=1e-12))
+            cval = cb[idx.to(torch.int64)]
             sb = ((wb * cval).sum(dim=-1) / (cval * cval).sum(dim=-1).clamp(min=1e-12)).clamp(min=0.0, max=448.0)
-        sb_fp8 = sb.to(torch.float8_e4m3fn)
-        scaled = wb / sb_fp8.to(torch.float32).unsqueeze(-1).clamp(min=1e-12)
-        if fmt in ("atlas2", "atlas3"):
-            idx = torch.bucketize(scaled, mids).to(torch.uint8)
-        else:
-            mag_idx = torch.bucketize(scaled.abs(), pos_mids).to(torch.uint8)
-            idx = mag_idx | ((scaled < 0).to(torch.uint8) * 8)
-        q_rows[r0:r1] = idx
-        sc_rows[r0:r1] = sb_fp8
+        sb_fp8_base = sb.to(torch.float8_e4m3fn)
+        idx_base = _assign(wb / sb_fp8_base.to(torch.float32).unsqueeze(-1).clamp(min=1e-12))
+
+        if not monotonic_redo:
+            q_rows[r0:r1] = idx_base
+            sc_rows[r0:r1] = sb_fp8_base
+            continue
+
+        mse_base_norm = (wb - cb[idx_base.to(torch.int64)] * sb_fp8_base.to(torch.float32).unsqueeze(-1)).square().mean(dim=-1)
+        sb_z, mse_z_norm, z_imp = _e4m3_zero_flip_polish_2d(wb, idx_base, sb_fp8_base, cb)
+
+        sb_d = sb.clone()
+        wb_d = wb.clone()
+        for step in range(4):
+            lr = 0.08 * 0.5 * (1.0 + float(torch.cos(torch.tensor(3.141592653589793 * step / 4.0))))
+            idx_d = _assign(wb_d / sb_d.unsqueeze(-1).clamp(min=1e-12))
+            cval_d = cb[idx_d.to(torch.int64)]
+            wb_d = wb_d - lr * (0.10 * (wb_d - cval_d * sb_d.unsqueeze(-1)) + 0.50 * (wb_d - wb))
+            sb_d = ((wb * cval_d).sum(dim=-1) / (cval_d * cval_d).sum(dim=-1).clamp(min=1e-12)).clamp(min=0.0, max=448.0)
+        sb_fp8_d0 = sb_d.to(torch.float8_e4m3fn)
+        idx_d = _assign(wb / sb_fp8_d0.to(torch.float32).unsqueeze(-1).clamp(min=1e-12))
+        sb_d_pol, mse_d_norm, _ = _e4m3_zero_flip_polish_2d(wb, idx_d, sb_fp8_d0, cb)
+
+        use_d = (mse_d_norm < mse_z_norm) & (mse_d_norm < mse_base_norm)
+        use_z = (~use_d) & (mse_z_norm < mse_base_norm)
+        best_idx = torch.where(use_d.unsqueeze(-1), idx_d, idx_base)
+        best_sc = torch.where(use_d, sb_d_pol, torch.where(use_z, sb_z, sb_fp8_base))
+        best_mse_norm = torch.where(use_d, mse_d_norm, torch.where(use_z, mse_z_norm, mse_base_norm))
+
+        q_rows[r0:r1] = best_idx
+        sc_rows[r0:r1] = best_sc
+        if stats_acc is not None:
+            stats_acc["total_blocks"] += float(mse_base_norm.numel())
+            stats_acc["improved_blocks"] += float((use_d | use_z).sum().item())
+            stats_acc["zero_flip_improved_blocks"] += float(z_imp.sum().item())
+            stats_acc["baseline_mse_sum"] += float(mse_base_norm.sum().item()) * fac_sq
+            stats_acc["redone_mse_sum"] += float(best_mse_norm.sum().item()) * fac_sq
 
     q_flat = q_rows.reshape(R, K)
     if fmt == "nvfp4":
@@ -194,6 +271,7 @@ def main() -> None:
     ap.add_argument("--max-shard-gb", type=float, default=4.5, help="Target safetensors shard size in GB")
     ap.add_argument("--keep-vision", action="store_true", help="Keep model.visual.* tensors")
     ap.add_argument("--keep-mtp", action="store_true", help="Keep mtp.* tensors")
+    ap.add_argument("--monotonic-redo", action="store_true", help="Enable 3-stage Nagel damping + Stage-3 zero-flip E4M3 scale polish + monotonic per-block commit-or-keep")
     args = ap.parse_args()
 
     if args.threads > 0:
@@ -265,10 +343,23 @@ def main() -> None:
                     return str(prof["core_mlp_down"])
                 return str(prof["core_mlp"])
             if ".self_attn." in prefix or ".linear_attn." in prefix:
+                # EXP3N v4b finding: GDN decay gates (in_proj_a / in_proj_b, 0.0935% of params) carry 420.7x
+                # hidden-state sensitivity density; preserve source precision when protect_gdn_gates is set.
+                if int(prof.get("protect_gdn_gates", 1)) and (
+                    prefix.endswith(".in_proj_a") or prefix.endswith(".in_proj_b")
+                ):
+                    return None
                 if prefix in src_qlayers:
                     return str(prof["boundary_attn"] if bnd else prof["core_attn"])
         return None
 
+    redo_stats: dict[str, float] = {
+        "total_blocks": 0.0,
+        "improved_blocks": 0.0,
+        "zero_flip_improved_blocks": 0.0,
+        "baseline_mse_sum": 0.0,
+        "redone_mse_sum": 0.0,
+    }
     for k in all_keys:
         if k in consumed:
             continue
@@ -312,7 +403,9 @@ def main() -> None:
                     pack[prefix + ".weight_scale"] = sc.cpu()
                     new_qlayers[prefix] = {"quant_algo": "FP8"}
                 else:
-                    codes, sc, sc2 = quantize_codebook_2d(w_f32, tfmt)
+                    codes, sc, sc2 = quantize_codebook_2d(
+                        w_f32, tfmt, monotonic_redo=args.monotonic_redo, stats_acc=redo_stats
+                    )
                     pack[prefix + ".weight"] = codes.cpu()
                     pack[prefix + ".weight_scale"] = sc.cpu()
                     pack[prefix + ".weight_scale_2"] = sc2.cpu()
@@ -370,13 +463,39 @@ def main() -> None:
             "profile": args.profile,
             "spec": prof,
             "text_only": (not args.keep_vision and not args.keep_mtp),
-            "source": str(src),
+            "source": src.name,
         },
     }
     (dst / "hf_quant_config.json").write_text(json.dumps(out_qcfg, indent=2) + "\n")
     (dst / "atlas_elastic_manifest.json").write_text(
         json.dumps({"profile": args.profile, "total_bytes": total_bytes, "shards": shard_manifest}, indent=2) + "\n"
     )
+    if args.monotonic_redo:
+        tb_cnt = max(1.0, redo_stats["total_blocks"])
+        base_mse = redo_stats["baseline_mse_sum"] / tb_cnt
+        new_mse = redo_stats["redone_mse_sum"] / tb_cnt
+        rel_drop = ((base_mse - new_mse) / base_mse * 100.0) if base_mse > 0.0 else 0.0
+        receipt = {
+            "schema": "atlas.quant_redo_checkpoint_receipt.v1",
+            "model": "Qwen3.8-27B",
+            "profile": args.profile,
+            "monotonic_redo": True,
+            "total_blocks": int(redo_stats["total_blocks"]),
+            "improved_blocks": int(redo_stats["improved_blocks"]),
+            "improved_block_pct": round(redo_stats["improved_blocks"] / tb_cnt * 100.0, 4),
+            "stage3_zero_flip_improved_blocks": int(redo_stats["zero_flip_improved_blocks"]),
+            "stage3_integer_flips": 0,
+            "baseline_mean_mse": base_mse,
+            "redone_mean_mse": new_mse,
+            "rel_mse_reduction_pct": round(rel_drop, 4),
+            "monotonic_non_degrading": new_mse <= base_mse,
+            "total_bytes": total_bytes,
+            "shards": shard_manifest,
+            "elapsed_s": round(time.time() - t0, 2),
+            "certifies_zero_unknowns": False,
+        }
+        (dst / "quant_redo_receipt.json").write_text(json.dumps(receipt, indent=2, sort_keys=True) + "\n")
+        print(f"QUANT_REDO_RECEIPT: {json.dumps(receipt)}", flush=True)
     print(f"DONE: {dst} ({total_bytes / 1e9:.2f} GB, {n_shards} shards, {time.time() - t0:.1f}s)", flush=True)
 
 

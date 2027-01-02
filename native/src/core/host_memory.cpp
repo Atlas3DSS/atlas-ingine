@@ -3,6 +3,7 @@
 
 #include "core/hugepage.h"
 #include "core/weight_pack.h"
+#include "ingine/dormant_reclaim.h"
 
 #include <cuda_runtime.h>
 #include <spdlog/spdlog.h>
@@ -101,6 +102,14 @@ void HostRegion::unregister() noexcept {
         registered_ = false;
         device_     = nullptr;
     }
+}
+
+std::size_t HostRegion::reclaim_dormant_pages(bool enabled) noexcept {
+    if (!enabled || !data_ || size_ == 0 || registered_ || !via_mmap_) {
+        return 0;
+    }
+    const DormantReclaimResult res = ingine::reclaim_dormant_pages(data_, size_, true);
+    return res.ok ? res.advised_bytes : 0;
 }
 
 void HostRegion::release() noexcept {

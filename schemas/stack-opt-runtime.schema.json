@@ -1,0 +1,97 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://atlas.ingine/schemas/stack-opt-runtime.schema.json",
+  "title": "Atlas Stack Optimization Runtime Probe (atlas.stack_opt_runtime.v1)",
+  "description": "Read-only telemetry contract for fail-closed v1.1 kernel hint dispatch, page-aligned dormant buffer reclaim, opt-in YaRN SWA pyramid guardrails, monotonic learner_budget routing, and SpeechPolicy 64/256 foveated selection. General inference stack only; default-OFF identity preserved.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema",
+    "arch",
+    "enabled",
+    "fail_closed_unmeasured",
+    "clean_hints_count",
+    "clean_hints",
+    "confounded_ops_blocked",
+    "max_abs_err_gate",
+    "dormant_reclaim",
+    "yarn_swa",
+    "foveated_speech",
+    "lfg_hook",
+    "live_activation",
+    "certifies_zero_unknowns"
+  ],
+  "properties": {
+    "schema": { "const": "atlas.stack_opt_runtime.v1" },
+    "arch": { "type": "string", "minLength": 1, "maxLength": 32 },
+    "enabled": { "type": "boolean" },
+    "fail_closed_unmeasured": { "type": "boolean" },
+    "clean_hints_count": { "type": "integer", "minimum": 0, "maximum": 64 },
+    "clean_hints": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["arch", "op", "backend", "speedup_x", "max_abs_err", "config_summary", "confound_status"],
+        "properties": {
+          "arch": { "enum": ["sm89", "sm120"] },
+          "op": { "type": "string", "minLength": 1 },
+          "backend": { "enum": ["triton", "pytorch", "flashattn"] },
+          "speedup_x": { "type": "number", "minimum": 1.0 },
+          "max_abs_err": { "type": "number", "minimum": 0.0, "maximum": 0.06 },
+          "config_summary": { "type": "string" },
+          "confound_status": { "const": "clean_microbench_hint" }
+        }
+      }
+    },
+    "confounded_ops_blocked": { "const": true },
+    "max_abs_err_gate": { "const": 0.06 },
+    "dormant_reclaim": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["attempted", "ok", "page_size", "advised_bytes", "guards_bit_exact"],
+      "properties": {
+        "attempted": { "type": "boolean" },
+        "ok": { "type": "boolean" },
+        "page_size": { "type": "integer", "minimum": 0 },
+        "advised_bytes": { "type": "integer", "minimum": 0 },
+        "guards_bit_exact": { "type": "boolean" }
+      }
+    },
+    "yarn_swa": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["applied", "mscale", "layer_windows", "reason"],
+      "properties": {
+        "applied": { "type": "boolean" },
+        "mscale": { "type": "number", "minimum": 1.0 },
+        "layer_windows": { "type": "array", "items": { "type": "integer", "minimum": 1 } },
+        "reason": { "type": "string" }
+      }
+    },
+    "foveated_speech": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["enabled", "group_size", "diffused_count"],
+      "properties": {
+        "enabled": { "type": "boolean" },
+        "group_size": { "type": "integer", "minimum": 0 },
+        "diffused_count": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "lfg_hook": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["active", "brine_vetoed", "hw_arch", "clean_hints_available", "reason"],
+      "properties": {
+        "active": { "type": "boolean" },
+        "brine_vetoed": { "type": "boolean" },
+        "hw_arch": { "type": "string" },
+        "clean_hints_available": { "type": "integer", "minimum": 0 },
+        "reason": { "type": "string" }
+      }
+    },
+    "live_activation": { "const": false },
+    "certifies_zero_unknowns": { "const": false }
+  }
+}

@@ -1461,7 +1461,11 @@ __global__ void __launch_bounds__(128) p2p_allreduce2_kernel(float4* __restrict_
     }
 #else
     *reinterpret_cast<volatile unsigned*>(peer_flag + b) = seq;
-    while (int(*reinterpret_cast<volatile unsigned*>(my_flag + b) - seq) < 0) __nanosleep(32);
+    while (int(*reinterpret_cast<volatile unsigned*>(my_flag + b) - seq) < 0) {
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 700
+      __nanosleep(32);
+#endif
+    }
 #endif
     __threadfence();
   }

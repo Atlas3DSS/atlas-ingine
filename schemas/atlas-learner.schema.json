@@ -1,0 +1,273 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://atlas3dss.local/schemas/atlas-learner.schema.json",
+  "title": "Atlas Learner Atomic Comparison Cell (atlas.learner.v1)",
+  "description": "Strict wire contract for costed, matched integer observations under atlas.learner.v1. Consumers must also verify duplicate-key absence, non-float JSON tokens, unique sample seeds, reference != challenger, source authority, actual pairing, budgets, and independent endpoints.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema",
+    "scope",
+    "samples",
+    "support",
+    "opposition",
+    "state",
+    "floor",
+    "all_positive",
+    "certifies_zero_unknowns"
+  ],
+  "properties": {
+    "schema": {
+      "const": "atlas.learner.v1"
+    },
+    "scope": {
+      "type": "object",
+      "additionalProperties": false,
+      "minProperties": 11,
+      "maxProperties": 11,
+      "required": [
+        "modality",
+        "task",
+        "architecture",
+        "representation",
+        "metric",
+        "unit",
+        "budget",
+        "stage",
+        "anchor",
+        "reference",
+        "challenger"
+      ],
+      "properties": {
+        "modality": { "$ref": "#/$defs/asciiIdentifier" },
+        "task": { "$ref": "#/$defs/asciiIdentifier" },
+        "architecture": { "$ref": "#/$defs/asciiIdentifier" },
+        "representation": { "$ref": "#/$defs/asciiIdentifier" },
+        "metric": { "$ref": "#/$defs/asciiIdentifier" },
+        "unit": { "$ref": "#/$defs/asciiIdentifier" },
+        "budget": { "$ref": "#/$defs/asciiIdentifier" },
+        "stage": { "$ref": "#/$defs/asciiIdentifier" },
+        "anchor": { "$ref": "#/$defs/asciiIdentifier" },
+        "reference": { "$ref": "#/$defs/asciiIdentifier" },
+        "challenger": { "$ref": "#/$defs/asciiIdentifier" }
+      }
+    },
+    "samples": {
+      "type": "array",
+      "minItems": 0,
+      "maxItems": 256,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["seed", "x", "y", "net", "gain", "tax"],
+        "properties": {
+          "seed": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 2147483647
+          },
+          "x": {
+            "type": "integer",
+            "minimum": -2147483647,
+            "maximum": 2147483647
+          },
+          "y": {
+            "type": "integer",
+            "minimum": -2147483647,
+            "maximum": 2147483647
+          },
+          "net": {
+            "type": "integer",
+            "minimum": -4294967294,
+            "maximum": 4294967294
+          },
+          "gain": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 4294967294
+          },
+          "tax": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 4294967294
+          }
+        }
+      }
+    },
+    "support": {
+      "type": "boolean"
+    },
+    "opposition": {
+      "type": "boolean"
+    },
+    "state": {
+      "type": "string",
+      "enum": ["T", "F", "B", "U"]
+    },
+    "floor": {
+      "oneOf": [
+        { "type": "null" },
+        {
+          "type": "integer",
+          "minimum": -4294967294,
+          "maximum": 4294967294
+        }
+      ]
+    },
+    "all_positive": {
+      "type": "boolean"
+    },
+    "certifies_zero_unknowns": {
+      "const": false
+    }
+  },
+  "allOf": [
+    {
+      "if": {
+        "properties": {
+          "support": { "const": true },
+          "opposition": { "const": false }
+        },
+        "required": ["support", "opposition"]
+      },
+      "then": {
+        "properties": { "state": { "const": "T" } }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "support": { "const": false },
+          "opposition": { "const": true }
+        },
+        "required": ["support", "opposition"]
+      },
+      "then": {
+        "properties": { "state": { "const": "F" } }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "support": { "const": true },
+          "opposition": { "const": true }
+        },
+        "required": ["support", "opposition"]
+      },
+      "then": {
+        "properties": { "state": { "const": "B" } }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "support": { "const": false },
+          "opposition": { "const": false }
+        },
+        "required": ["support", "opposition"]
+      },
+      "then": {
+        "properties": { "state": { "const": "U" } }
+      }
+    },
+    {
+      "if": {
+        "properties": { "samples": { "maxItems": 0 } },
+        "required": ["samples"]
+      },
+      "then": {
+        "properties": {
+          "support": { "const": false },
+          "opposition": { "const": false },
+          "state": { "const": "U" },
+          "floor": { "type": "null" },
+          "all_positive": { "const": false }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": { "samples": { "minItems": 1 } },
+        "required": ["samples"]
+      },
+      "then": {
+        "properties": {
+          "floor": { "type": "integer" }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": { "floor": { "type": "integer", "minimum": 1 } },
+        "required": ["floor"]
+      },
+      "then": {
+        "properties": {
+          "support": { "const": true },
+          "opposition": { "const": false },
+          "state": { "const": "T" },
+          "all_positive": { "const": true },
+          "samples": { "minItems": 1 }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": { "floor": { "type": "integer", "maximum": 0 } },
+        "required": ["floor"]
+      },
+      "then": {
+        "properties": {
+          "all_positive": { "const": false }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": { "floor": { "const": 0 } },
+        "required": ["floor"]
+      },
+      "then": {
+        "properties": {
+          "opposition": { "const": false },
+          "all_positive": { "const": false }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": { "floor": { "type": "integer", "maximum": -1 } },
+        "required": ["floor"]
+      },
+      "then": {
+        "properties": {
+          "opposition": { "const": true },
+          "all_positive": { "const": false }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": { "all_positive": { "const": true } },
+        "required": ["all_positive"]
+      },
+      "then": {
+        "properties": {
+          "support": { "const": true },
+          "opposition": { "const": false },
+          "state": { "const": "T" },
+          "floor": { "type": "integer", "minimum": 1 },
+          "samples": { "minItems": 1 }
+        }
+      }
+    }
+  ],
+  "$defs": {
+    "asciiIdentifier": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 64,
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$"
+    }
+  }
+}

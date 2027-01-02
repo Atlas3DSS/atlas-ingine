@@ -199,6 +199,7 @@ if(INGINE_KLEIDIAI_TARGET)
 endif()
 
 target_sources(ingine_core PRIVATE
+  atlas_learner.cpp
   belief_isa.cpp
   direct_range_coder.cpp
   graph_peel.cpp
@@ -211,6 +212,7 @@ target_sources(ingine_core PRIVATE
   plovl_store.cpp
   residual_lattice_gate.cpp
   robot_glass_gate.cpp
+  stack_opt_runtime.cpp
   thermal_kv_multi.cpp
   visual_diphthongs.cpp
   wave37_contracts.cpp

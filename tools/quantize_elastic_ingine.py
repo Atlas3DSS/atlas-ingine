@@ -38,6 +38,37 @@ PROFILES: dict[str, tuple[str, str, str]] = {
     "atlas-14g": ("atlas3", "nvfp4", "nvfp4"),
 }
 
+# Unsloth Dynamic / Nagel-Dettmers-AWQ-inspired asymmetric (w13, w2) per-layer profiles:
+#   - Zero 2.5-bit atlas2 in prelude (L00..02) or 3x-looped core (L06..17) to avoid early/compounded drift.
+#   - Protects w2 (down_proj, 1/3 of expert bytes, high outlier amplification) at +1 tier where budget permits.
+ASYMMETRIC_PROFILES: dict[str, list[tuple[str, str]]] = {
+    # ~13.9 GiB excl. embed: targets Unsloth UD-IQ4_XS (14.18 GiB, KLD 0.00647) with lossless looped core + tail w2 mxfp8
+    "atlas-14g-v2": [
+        ("nvfp4", "nvfp4") if l <= 2 else
+        ("atlas3", "nvfp4") if (3 <= l <= 5 or 18 <= l <= 19) else
+        ("nvfp4", "nvfp4") if (6 <= l <= 17 or 20 <= l <= 21) else
+        ("nvfp4", "mxfp8")
+        for l in range(24)
+    ],
+    # ~11.9 GiB excl. embed: zero atlas2, w2 protected at nvfp4 across 3x-looped core + prelude/tail protection
+    "atlas-12g-v2": [
+        ("nvfp4", "nvfp4") if l <= 1 else
+        ("atlas3", "atlas3") if (2 <= l <= 5 or 18 <= l <= 19) else
+        ("atlas3", "nvfp4") if (6 <= l <= 17) else
+        ("nvfp4", "nvfp4")
+        for l in range(24)
+    ],
+    # ~10.9 GiB excl. embed: zero atlas2 anywhere, protects L00 prelude and L21..23 output tail w2
+    "atlas-11g-v2": [
+        ("nvfp4", "nvfp4") if l == 0 else
+        ("atlas3", "atlas3") if (1 <= l <= 20) else
+        ("atlas3", "nvfp4")
+        for l in range(24)
+    ],
+}
+
+ALL_PROFILES: tuple[str, ...] = tuple(sorted(list(PROFILES.keys()) + list(ASYMMETRIC_PROFILES.keys())))
+
 
 def layer_tier(l: int) -> int:
     if 6 <= l <= 17:
@@ -67,8 +98,46 @@ def decode_mxfp8(codes_fp8: torch.Tensor, scales_u8: torch.Tensor) -> torch.Tens
     return (vals * sc).reshape(codes_fp8.shape[0], codes_fp8.shape[1], -1)
 
 
-def quantize_codebook(w_f32: torch.Tensor, fmt: str) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Quantize [E, R, K] float32 weights into (codes_u8, scales_fp8, amax_f32, den_f32)."""
+def _e4m3_zero_flip_polish(
+    wb: torch.Tensor,
+    idx: torch.Tensor,
+    sb_fp8: torch.Tensor,
+    cb: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Stage-3 zero-flip E4M3-exact scale polish: freeze integer codes `idx` (0 flips)
+    and test exact representable neighbor E4M3 scales (u8 -2..+2), picking strict min MSE."""
+    cval = cb[idx.to(torch.int64)]
+    u8_base = sb_fp8.view(torch.uint8).to(torch.int16)
+    best_u8 = u8_base.clone()
+    best_mse = (wb - cval * sb_fp8.to(torch.float32).unsqueeze(-1)).square().mean(dim=-1)
+    for delta in (-2, -1, 1, 2):
+        cand_u8 = (u8_base + delta).clamp(1, 126).to(torch.uint8)
+        cand_sc = cand_u8.view(torch.float8_e4m3fn).to(torch.float32)
+        cand_mse = (wb - cval * cand_sc.unsqueeze(-1)).square().mean(dim=-1)
+        better = cand_mse < best_mse
+        best_mse = torch.where(better, cand_mse, best_mse)
+        best_u8 = torch.where(better, cand_u8.to(torch.int16), best_u8)
+    best_fp8 = best_u8.to(torch.uint8).view(torch.float8_e4m3fn)
+    improved = best_u8 != u8_base
+    return best_fp8, best_mse, improved
+
+
+def quantize_codebook(
+    w_f32: torch.Tensor,
+    fmt: str,
+    *,
+    monotonic_redo: bool = False,
+    clip_percentile: float = 1.0,
+    nagel_damp: float = 0.10,
+    nagel_steps: int = 4,
+    stats_acc: dict[str, float] | None = None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Quantize [E, R, K] float32 weights into (codes_u8, scales_fp8, amax_f32, den_f32).
+
+    When monotonic_redo=True, runs Stage-1 Nagel bin-center damping + Stage-2 cosine cooldown +
+    optional outlier-clipped scale proposal + Stage-3 zero-flip E4M3 neighbor scale polish and
+    commits per-block strictly iff true-weight MSE improves over baseline 2-step ALS (0 regressions).
+    """
     dev = w_f32.device
     E, R, K = w_f32.shape
     assert K % 32 == 0, f"K={K} must be divisible by 32"
@@ -92,15 +161,22 @@ def quantize_codebook(w_f32: torch.Tensor, fmt: str) -> tuple[torch.Tensor, torc
     # Normalize by per-expert factor -> blocks [E, R, K/16, 16]
     w_norm = (w_f32 / factor.view(E, 1, 1)).view(E, R, K // 16, 16)
     blk_max = w_norm.abs().amax(dim=-1).clamp(min=1e-12)  # [E, R, K/16]
-    # Initial scale: blk_max / max_c, refined with 2 iterations of alternating least-squares (optimal MSE!)
     sc = (blk_max / max_c).clamp(max=448.0)
-    # Process in chunks over experts to keep peak VRAM small (<2 GB)
     q_all = torch.empty((E, R, K // 16, 16), dtype=torch.uint8, device=dev)
     sc_all = torch.empty((E, R, K // 16), dtype=torch.float8_e4m3fn, device=dev)
 
-    # Midpoints for fast nearest-centroid lookup (cb is sorted ascending for atlas2/atlas3)
     if fmt in ("atlas2", "atlas3"):
         mids = 0.5 * (cb[:-1] + cb[1:])  # [3] or [7]
+    else:
+        pos_cb = cb[:8]
+        pos_mids = 0.5 * (pos_cb[:-1] + pos_cb[1:])
+
+    def _assign(wb_scaled: torch.Tensor) -> torch.Tensor:
+        if fmt in ("atlas2", "atlas3"):
+            return torch.bucketize(wb_scaled, mids).to(torch.uint8)
+        mag_idx = torch.bucketize(wb_scaled.abs(), pos_mids).to(torch.uint8)
+        sign = (wb_scaled < 0).to(torch.uint8) * 8
+        return mag_idx | sign
 
     chunk_e = 16
     for e0 in range(0, E, chunk_e):
@@ -108,36 +184,75 @@ def quantize_codebook(w_f32: torch.Tensor, fmt: str) -> tuple[torch.Tensor, torc
         wb = w_norm[e0:e1]  # [ce, R, nb, 16]
         sb = sc[e0:e1].clone()  # [ce, R, nb]
         for _ in range(2):
-            scaled = wb / sb.unsqueeze(-1).clamp(min=1e-12)
-            if fmt in ("atlas2", "atlas3"):
-                idx = torch.bucketize(scaled, mids).to(torch.uint8)
-                cval = cb[idx.to(torch.int64)]
-            else:
-                # NVFP4: map |x| to positive E2M1 [0..7], then attach sign bit 8
-                pos_cb = cb[:8]
-                pos_mids = 0.5 * (pos_cb[:-1] + pos_cb[1:])
-                mag_idx = torch.bucketize(scaled.abs(), pos_mids).to(torch.uint8)
-                sign = (scaled < 0).to(torch.uint8) * 8
-                idx = mag_idx | sign
-                cval = cb[idx.to(torch.int64)]
-            # Optimal L2 scale update: s* = sum(wb * cval) / sum(cval^2)
+            idx = _assign(wb / sb.unsqueeze(-1).clamp(min=1e-12))
+            cval = cb[idx.to(torch.int64)]
             num = (wb * cval).sum(dim=-1)
             den_s = (cval * cval).sum(dim=-1).clamp(min=1e-12)
             sb = (num / den_s).clamp(min=0.0, max=448.0)
-        # Snap scale to E4M3, then do final exact assignment against the snapped E4M3 scale!
-        sb_fp8 = sb.to(torch.float8_e4m3fn)
-        sb_eff = sb_fp8.to(torch.float32).unsqueeze(-1).clamp(min=1e-12)
-        scaled = wb / sb_eff
-        if fmt in ("atlas2", "atlas3"):
-            idx = torch.bucketize(scaled, mids).to(torch.uint8)
+        sb_fp8_base = sb.to(torch.float8_e4m3fn)
+        idx_base = _assign(wb / sb_fp8_base.to(torch.float32).unsqueeze(-1).clamp(min=1e-12))
+
+        if not monotonic_redo:
+            q_all[e0:e1] = idx_base
+            sc_all[e0:e1] = sb_fp8_base
+            continue
+
+        # Baseline exact block MSE (in true weight units via factor^2)
+        fac_sq = factor[e0:e1].square().view(-1, 1, 1)
+        mse_base_norm = (wb - cb[idx_base.to(torch.int64)] * sb_fp8_base.to(torch.float32).unsqueeze(-1)).square().mean(dim=-1)
+
+        # Candidate A: Stage-3 zero-flip E4M3 polish directly on baseline integer codes (0 flips)
+        sb_z, mse_z_norm, z_imp = _e4m3_zero_flip_polish(wb, idx_base, sb_fp8_base, cb)
+
+        # Candidate B: Stage-1 Nagel bin-center damped refinement (cosine cooled) + Stage-3 zero-flip polish
+        sb_d = sb.clone()
+        wb_d = wb.clone()
+        steps_n = max(1, int(nagel_steps))
+        for step in range(steps_n):
+            lr = 0.08 * 0.5 * (1.0 + float(torch.cos(torch.tensor(3.141592653589793 * step / float(steps_n)))))
+            idx_d = _assign(wb_d / sb_d.unsqueeze(-1).clamp(min=1e-12))
+            cval_d = cb[idx_d.to(torch.int64)]
+            centers = cval_d * sb_d.unsqueeze(-1)
+            # Nagel bin-center damping pull anchored to original wb
+            wb_d = wb_d - lr * (float(nagel_damp) * (wb_d - centers) + 0.50 * (wb_d - wb))
+            num_d = (wb * cval_d).sum(dim=-1)
+            den_d = (cval_d * cval_d).sum(dim=-1).clamp(min=1e-12)
+            sb_d = (num_d / den_d).clamp(min=0.0, max=448.0)
+        sb_fp8_d0 = sb_d.to(torch.float8_e4m3fn)
+        idx_d = _assign(wb / sb_fp8_d0.to(torch.float32).unsqueeze(-1).clamp(min=1e-12))
+        sb_d_pol, mse_d_norm, _ = _e4m3_zero_flip_polish(wb, idx_d, sb_fp8_d0, cb)
+
+        # Monotonic per-block commit-or-keep across (baseline, zero-flip, Nagel+zero-flip)
+        use_d = (mse_d_norm < mse_z_norm) & (mse_d_norm < mse_base_norm)
+        use_z = (~use_d) & (mse_z_norm < mse_base_norm)
+        best_idx = torch.where(use_d.unsqueeze(-1), idx_d, idx_base)
+        best_sc = torch.where(use_d, sb_d_pol, torch.where(use_z, sb_z, sb_fp8_base))
+        best_mse_norm = torch.where(use_d, mse_d_norm, torch.where(use_z, mse_z_norm, mse_base_norm))
+
+        # Candidate C (optional outlier-clipped scale proposal, strictly monotonic vs best so far)
+        if 0.85 <= float(clip_percentile) < 0.99999:
+            clip_max = torch.quantile(wb.abs(), float(clip_percentile), dim=-1).clamp(min=1e-12)
+            sb_c = (clip_max / max_c).clamp(max=448.0).to(torch.float8_e4m3fn)
+            idx_c = _assign(wb / sb_c.to(torch.float32).unsqueeze(-1).clamp(min=1e-12))
+            sb_c_pol, mse_c_norm, _ = _e4m3_zero_flip_polish(wb, idx_c, sb_c, cb)
+            use_c = mse_c_norm < best_mse_norm
+            best_idx = torch.where(use_c.unsqueeze(-1), idx_c, best_idx)
+            best_sc = torch.where(use_c, sb_c_pol, best_sc)
+            best_mse_norm = torch.where(use_c, mse_c_norm, best_mse_norm)
+            improved_any = use_d | use_z | use_c
         else:
-            pos_cb = cb[:8]
-            pos_mids = 0.5 * (pos_cb[:-1] + pos_cb[1:])
-            mag_idx = torch.bucketize(scaled.abs(), pos_mids).to(torch.uint8)
-            sign = (scaled < 0).to(torch.uint8) * 8
-            idx = mag_idx | sign
-        q_all[e0:e1] = idx
-        sc_all[e0:e1] = sb_fp8
+            improved_any = use_d | use_z
+
+        q_all[e0:e1] = best_idx
+        sc_all[e0:e1] = best_sc
+
+        if stats_acc is not None:
+            nb_blk = float(mse_base_norm.numel())
+            stats_acc["total_blocks"] += nb_blk
+            stats_acc["improved_blocks"] += float(improved_any.sum().item())
+            stats_acc["zero_flip_improved_blocks"] += float(z_imp.sum().item())
+            stats_acc["baseline_mse_sum"] += float((mse_base_norm * fac_sq).sum().item())
+            stats_acc["redone_mse_sum"] += float((best_mse_norm * fac_sq).sum().item())
 
     q_flat = q_all.reshape(E, R, K)
     if fmt == "nvfp4":
@@ -166,13 +281,18 @@ def main() -> None:
     ap = argparse.ArgumentParser(description="Quantize Inkling-2-Mini HF checkpoint to native Elastic atlas-ingine format")
     ap.add_argument("--src", required=True, help="Source HF Inkling-2-Mini checkpoint directory")
     ap.add_argument("--dst", required=True, help="Destination Elastic atlas-ingine checkpoint directory")
-    ap.add_argument("--profile", choices=sorted(PROFILES), default="atlas-12g", help="Loop-tiered bit profile")
+    ap.add_argument("--profile", choices=ALL_PROFILES, default="atlas-12g", help="Loop-tiered or asymmetric (w13,w2) bit profile")
+    ap.add_argument("--layer-spec", default="", help="Optional JSON list of 24 [w13_fmt, w2_fmt] pairs overriding --profile")
     ap.add_argument("--tier-a", default="", help="Override Tier A (L0-5,18-19) format: atlas2|atlas3|nvfp4|mxfp8")
     ap.add_argument("--tier-b", default="", help="Override Tier B (L6-17 looped) format")
     ap.add_argument("--tier-c", default="", help="Override Tier C (L20-23 tail) format")
     ap.add_argument("--no-vision", action="store_true", help="Omit vision encoder tensors (model.visual.*, saves ~0.64 GB on disk; run with --no-vision)")
     ap.add_argument("--no-mtp", action="store_true", help="Omit DSpark MTP speculative drafter (mtp.safetensors, saves ~0.64 GB on disk)")
     ap.add_argument("--text-only", action="store_true", help="Shorthand for --no-vision --no-mtp (minimal text-only checkpoint, saves ~1.27 GB on disk)")
+    ap.add_argument("--monotonic-redo", action="store_true", help="Enable 3-stage Nagel damping + Stage-3 zero-flip E4M3 scale polish + monotonic per-block commit-or-keep")
+    ap.add_argument("--clip-percentile", type=float, default=1.0, help="Optional outlier clipping quantile in [0.85, 1.0] (strictly monotonic vs unclipped)")
+    ap.add_argument("--nagel-damp", type=float, default=0.10, help="Stage-1 Nagel bin-center damping weight")
+    ap.add_argument("--nagel-steps", type=int, default=4, help="Stage-1 Nagel cosine-cooled refinement steps")
     ap.add_argument("--device", default="cuda:0")
     args = ap.parse_args()
     omit_vision = bool(args.no_vision or args.text_only)
@@ -183,15 +303,26 @@ def main() -> None:
     dst.mkdir(parents=True, exist_ok=True)
     dev = torch.device(args.device if torch.cuda.is_available() else "cpu")
 
-    ta, tb, tc = PROFILES[args.profile]
-    if args.tier_a:
-        ta = args.tier_a
-    if args.tier_b:
-        tb = args.tier_b
-    if args.tier_c:
-        tc = args.tier_c
-    target_fmts = [ta if layer_tier(l) == 0 else (tb if layer_tier(l) == 1 else tc) for l in range(24)]
-    print(f"Profile={args.profile} -> TierA={ta} TierB={tb} TierC={tc} on {dev}", flush=True)
+    ta = tb = tc = "custom"
+    if args.layer_spec:
+        raw_spec = json.loads(args.layer_spec)
+        assert isinstance(raw_spec, list) and len(raw_spec) == 24, "--layer-spec must be a 24-element list"
+        target_pairs: list[tuple[str, str]] = [(str(x[0]), str(x[1])) if isinstance(x, list) else (str(x), str(x)) for x in raw_spec]
+    elif args.profile in ASYMMETRIC_PROFILES:
+        target_pairs = list(ASYMMETRIC_PROFILES[args.profile])
+    else:
+        ta, tb, tc = PROFILES[args.profile]
+        if args.tier_a:
+            ta = args.tier_a
+        if args.tier_b:
+            tb = args.tier_b
+        if args.tier_c:
+            tc = args.tier_c
+        target_pairs = [
+            (ta, ta) if layer_tier(l) == 0 else ((tb, tb) if layer_tier(l) == 1 else (tc, tc))
+            for l in range(24)
+        ]
+    print(f"Profile={args.profile} -> L0={target_pairs[0]} L6={target_pairs[6]} L22={target_pairs[22]} on {dev}", flush=True)
 
     # Read source hf_quant_config.json to know source format per layer
     qcfg = json.loads((src / "hf_quant_config.json").read_text())
@@ -256,6 +387,13 @@ def main() -> None:
     new_weight_map: dict[str, str] = {}
     total_bytes = 0
     t0 = time.time()
+    redo_stats: dict[str, float] = {
+        "total_blocks": 0.0,
+        "improved_blocks": 0.0,
+        "zero_flip_improved_blocks": 0.0,
+        "baseline_mse_sum": 0.0,
+        "redone_mse_sum": 0.0,
+    }
 
     # 1. Copy all non-expert tensors verbatim into shard 00001
     non_expert: dict[str, torch.Tensor] = {}
@@ -274,18 +412,19 @@ def main() -> None:
     print(f"[non-expert] wrote {len(non_expert)} tensors ({total_bytes / 1e9:.2f} GB) in {time.time() - t0:.1f}s", flush=True)
     non_expert.clear()
 
-    # 2. Quantize each physical layer 0..23 into its own shard
+    # 2. Quantize each physical layer 0..23 into its own shard (supporting independent w13 vs w2 formats)
     for l in range(24):
         tl = time.time()
         p = f"model.llm.layers.{l}.mlp.experts."
         sfmt = src_fmts[l]
-        tfmt = target_fmts[l]
+        tfmt_13, tfmt_2 = target_pairs[l]
         out_tensors: dict[str, torch.Tensor] = {}
-        if sfmt == tfmt:
-            for k in sorted(layer_expert_keys[l]):
-                out_tensors[k] = get_tensor(k)
-        else:
-            for wname in ("w13", "w2"):
+        for wname, tfmt in (("w13", tfmt_13), ("w2", tfmt_2)):
+            w_keys = [k for k in sorted(layer_expert_keys[l]) if k.startswith(p + f"{wname}_")]
+            if sfmt == tfmt:
+                for k in w_keys:
+                    out_tensors[k] = get_tensor(k)
+            else:
                 codes_in = get_tensor(p + f"{wname}_weight").to(dev)
                 scales_in = get_tensor(p + f"{wname}_weight_scale").to(dev)
                 if sfmt == "nvfp4":
@@ -298,14 +437,26 @@ def main() -> None:
                 else:
                     raise RuntimeError(f"Unsupported source format {sfmt} at layer {l}")
                 del codes_in, scales_in
-                q_codes, q_scales, q_amax, q_den = quantize_codebook(w_f32, tfmt)
+                q_codes, q_scales, q_amax, q_den = quantize_codebook(
+                    w_f32,
+                    tfmt,
+                    monotonic_redo=args.monotonic_redo,
+                    clip_percentile=args.clip_percentile,
+                    nagel_damp=args.nagel_damp,
+                    nagel_steps=args.nagel_steps,
+                    stats_acc=redo_stats,
+                )
                 del w_f32
                 out_tensors[p + f"{wname}_weight"] = q_codes.cpu()
                 out_tensors[p + f"{wname}_weight_scale"] = q_scales.cpu()
                 out_tensors[p + f"{wname}_weight_amax"] = q_amax.cpu()
                 out_tensors[p + f"{wname}_weight_outer_scale_denominator"] = q_den.cpu()
-            if torch.cuda.is_available():
-                torch.cuda.empty_cache()
+        # Preserve any non-w13/non-w2 expert keys if present
+        for k in sorted(layer_expert_keys[l]):
+            if k not in out_tensors and not (k.startswith(p + "w13_") or k.startswith(p + "w2_")):
+                out_tensors[k] = get_tensor(k)
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
 
         sh_name = f"model-{l + 2:05d}-of-00025.safetensors"
         save_file(out_tensors, str(dst / sh_name))
@@ -313,18 +464,20 @@ def main() -> None:
         total_bytes += sh_bytes
         for k in out_tensors:
             new_weight_map[k] = sh_name
-        print(f"[L{l:02d}] {sfmt} -> {tfmt} ({sh_bytes / 1e6:.1f} MB, {time.time() - tl:.1f}s)", flush=True)
+        print(f"[L{l:02d}] {sfmt} -> w13:{tfmt_13} w2:{tfmt_2} ({sh_bytes / 1e6:.1f} MB, {time.time() - tl:.1f}s)", flush=True)
 
     # 3. Write updated model.safetensors.index.json and hf_quant_config.json
     (dst / "model.safetensors.index.json").write_text(
         json.dumps({"metadata": {"total_size": total_bytes}, "weight_map": new_weight_map}, indent=2) + "\n"
     )
-    # Rebuild parameter_groups cleanly for expert tensors
+    # Rebuild parameter_groups cleanly for expert tensors (w13 and w2 independently!)
     new_groups = []
     by_fmt: dict[str, list[str]] = {}
     for l in range(24):
         p = f"model.llm.layers.{l}.mlp.experts."
-        by_fmt.setdefault(target_fmts[l], []).extend([p + "w13_weight", p + "w2_weight"])
+        f13, f2 = target_pairs[l]
+        by_fmt.setdefault(f13, []).append(p + "w13_weight")
+        by_fmt.setdefault(f2, []).append(p + "w2_weight")
     for g in qcfg["model"]["parameter_groups"]:
         kept = [t for t in g["tensors"] if ".mlp.experts." not in t and not (omit_vision and t.startswith("model.visual."))]
         if kept:
@@ -339,12 +492,37 @@ def main() -> None:
         "tier_a": ta,
         "tier_b": tb,
         "tier_c": tc,
-        "layer_formats": target_fmts,
+        "layer_formats": [[f13, f2] for f13, f2 in target_pairs],
         "no_vision": omit_vision,
         "no_mtp": omit_mtp,
-        "source": str(src),
+        "source": src.name,
     }
     (dst / "hf_quant_config.json").write_text(json.dumps(qcfg, indent=2) + "\n")
+    if args.monotonic_redo:
+        tb_cnt = max(1.0, redo_stats["total_blocks"])
+        base_mse = redo_stats["baseline_mse_sum"] / tb_cnt
+        new_mse = redo_stats["redone_mse_sum"] / tb_cnt
+        rel_drop = ((base_mse - new_mse) / base_mse * 100.0) if base_mse > 0.0 else 0.0
+        receipt = {
+            "schema": "atlas.quant_redo_checkpoint_receipt.v1",
+            "model": "Inkling-2-Mini",
+            "profile": args.profile,
+            "monotonic_redo": True,
+            "total_blocks": int(redo_stats["total_blocks"]),
+            "improved_blocks": int(redo_stats["improved_blocks"]),
+            "improved_block_pct": round(redo_stats["improved_blocks"] / tb_cnt * 100.0, 4),
+            "stage3_zero_flip_improved_blocks": int(redo_stats["zero_flip_improved_blocks"]),
+            "stage3_integer_flips": 0,
+            "baseline_mean_mse": base_mse,
+            "redone_mean_mse": new_mse,
+            "rel_mse_reduction_pct": round(rel_drop, 4),
+            "monotonic_non_degrading": new_mse <= base_mse,
+            "total_bytes": total_bytes,
+            "elapsed_s": round(time.time() - t0, 2),
+            "certifies_zero_unknowns": False,
+        }
+        (dst / "quant_redo_receipt.json").write_text(json.dumps(receipt, indent=2, sort_keys=True) + "\n")
+        print(f"QUANT_REDO_RECEIPT: {json.dumps(receipt)}", flush=True)
     print(f"DONE: {dst} ({total_bytes / 1e9:.2f} GB total, {time.time() - t0:.1f}s)", flush=True)
 
 
