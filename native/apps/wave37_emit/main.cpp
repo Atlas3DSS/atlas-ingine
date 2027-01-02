@@ -701,25 +701,53 @@ int main(int argc, char** argv) {
       std::cout << arr.dump(2) << '\n';
       return 0;
     }
-    if (cmd == "--atlas-learner-decode-stdin") {
-      const std::string raw((std::istreambuf_iterator<char>(std::cin)), std::istreambuf_iterator<char>());
-      const auto cell = ingine::wave37::decode_learner_cell_json(raw);
+    if (cmd == "--atlas-learner-decode-stdin" || cmd == "--atlas-learner-cell-stdin" ||
+        cmd == "--atlas-learner-path-delta-stdin") {
+      std::string raw;
+      raw.reserve(4096);
+      char buf[4096];
+      constexpr std::size_t kCap = ingine::wave37::kAtlasLearnerMaxPayloadBytes;
+      while (std::cin.read(buf, sizeof(buf)) || std::cin.gcount() > 0) {
+        const auto got = static_cast<std::size_t>(std::cin.gcount());
+        if (raw.size() + got > kCap) {
+          throw std::invalid_argument("stdin payload exceeds 131072 bytes");
+        }
+        raw.append(buf, got);
+        if (std::cin.eof()) break;
+      }
+      ingine::wave37::LearnerCell cell;
+      if (cmd == "--atlas-learner-decode-stdin") {
+        cell = ingine::wave37::decode_learner_cell_json(raw);
+      } else if (cmd == "--atlas-learner-cell-stdin") {
+        cell = ingine::wave37::build_learner_cell_from_input_json(raw);
+      } else {
+        cell = ingine::wave37::learner_path_delta_from_input_json(raw);
+      }
       std::cout << ingine::wave37::emit_learner_cell_json(cell).dump(2) << '\n';
       return 0;
     }
     if (cmd == "--atlas-learner-ephemeral-probe") {
-      std::string cname = "ingine";
+      ingine::wave37::LearnerConsumer consumer = ingine::wave37::LearnerConsumer::Ingine;
       bool enabled = false;
       for (int i = 2; i < argc; ++i) {
         const std::string_view arg = argv[i];
-        if (arg == "--consumer" && i + 1 < argc) cname = argv[++i];
-        else if (arg == "--enabled" && i + 1 < argc) {
+        if (arg == "--consumer" && i + 1 < argc) {
+          consumer = ingine::wave37::parse_learner_consumer(argv[++i]);
+        } else if (arg == "--enabled" && i + 1 < argc) {
           const std::string_view v = argv[++i];
-          enabled = (v == "1" || v == "true");
+          if (v == "0" || v == "false") {
+            enabled = false;
+          } else if (v == "1" || v == "true") {
+            enabled = true;
+          } else {
+            throw std::invalid_argument("Invalid --enabled value (expected 0|1|false|true)");
+          }
+        } else {
+          std::cerr << "Unknown --atlas-learner-ephemeral-probe option: " << arg << '\n';
+          return 2;
         }
       }
-      const auto c = ingine::wave37::parse_learner_consumer(cname);
-      std::cout << ingine::wave37::run_learner_ephemeral_probe(c, enabled).dump(2) << '\n';
+      std::cout << ingine::wave37::run_learner_ephemeral_probe(consumer, enabled).dump(2) << '\n';
       return 0;
     }
     if (cmd == "--stack-opt-probe") {
