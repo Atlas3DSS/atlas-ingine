@@ -344,10 +344,20 @@ void test_root_prefix_tokens_safety(const std::filesystem::path& qwen_dir) {
         {"parameters", {{"type", "object"}, {"properties", {{"host", {{"type", "string"}}}}}}}}}}});
   ChatOptions opts;
   opts.enable_thinking = true;
-  const auto r1 = qfmt.render(msgs, Json(), opts);
-  CHECK(r1.root_prefix_tokens == 0 && !r1.ids.empty());
-  const auto r2 = qfmt.render(msgs, tools, opts);
-  CHECK(r2.root_prefix_tokens == 0 && !r2.ids.empty());
+  // Leading system and tool text may be reused, but no part of the user turn may be cached as root.
+  for (const Json& declarations : {Json(), tools}) {
+    const auto rendered = qfmt.render(msgs, declarations, opts);
+    const auto boundary = rendered.text.find("<|im_start|>user\n");
+    CHECK(boundary != std::string::npos && boundary > 0);
+    const auto n = static_cast<std::size_t>(rendered.root_prefix_tokens);
+    CHECK(n > 0 && n < rendered.ids.size());
+    const auto prefix = qfmt.tokenizer().decode_lossy(std::span<const std::int32_t>(rendered.ids.data(), n));
+    CHECK(prefix == rendered.text.substr(0, boundary));
+    CHECK(prefix.find("Be concise.") != std::string::npos);
+    CHECK((prefix.find("Ping target") != std::string::npos) == !declarations.is_null());
+  }
+  const auto user_only = qfmt.render(Json::array({msgs.at(1)}), Json(), opts);
+  CHECK(user_only.root_prefix_tokens == 0 && !user_only.ids.empty());
 
   const std::filesystem::path ink_dir = resolve_inkling_model_dir();
   if (std::filesystem::is_regular_file(ink_dir / "tokenizer.json") &&
