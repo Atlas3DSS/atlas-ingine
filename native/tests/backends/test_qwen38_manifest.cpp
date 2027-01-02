@@ -408,6 +408,50 @@ void test_synthetic_manifest() {
   CHECK_THROWS(Qwen38Manifest::inspect(stray.path, false), std::invalid_argument);
 }
 
+void test_default_pin_selection() {
+  // Sparse files exercise layout detection without storing any model tensors.
+  const auto layout = [](const std::filesystem::path& dir, const auto& spec) {
+    for (const auto& shard : spec.shards) {
+      write_str(dir / shard.filename, "");
+      std::filesystem::resize_file(dir / shard.filename, shard.byte_size);
+    }
+  };
+  TempDir bf16("bf16_4b");
+  write_str(bf16.path / "model.safetensors-00001-of-00002.safetensors", "");
+  write_str(bf16.path / "model.safetensors-00002-of-00002.safetensors", "");
+  CHECK(!qwen38_default_pin_spec_for_dir(bf16.path));
+  for (const char* metadata : {"{}", "{", R"({"atlas_elastic":null})"}) {
+    write_str(bf16.path / "hf_quant_config.json", metadata);
+    CHECK(!qwen38_default_pin_spec_for_dir(bf16.path));
+  }
+
+  TempDir nv("nvfp4_27b");
+  const auto expected = qwen38_27b_nvfp4_pin_spec();
+  layout(nv.path, expected);
+  const auto selected = qwen38_default_pin_spec_for_dir(nv.path);
+  CHECK(selected && selected->config_sha256 == expected.config_sha256);
+  CHECK(selected->shards.size() == expected.shards.size());
+  CHECK(selected->shards.front().sha256 == expected.shards.front().sha256);
+  write_str(nv.path / "hf_quant_config.json", "{}");
+  CHECK(qwen38_default_pin_spec_for_dir(nv.path).has_value());
+  const auto& last = expected.shards.back();
+  std::filesystem::resize_file(nv.path / last.filename, last.byte_size - 1);
+  CHECK(!qwen38_default_pin_spec_for_dir(nv.path));
+
+  for (const auto& [profile, spec] : std::array{
+           std::pair{"atlas-17g", qwen38_27b_atlas_17g_pin_spec()},
+           std::pair{"atlas-14g", qwen38_27b_atlas_14g_pin_spec()},
+           std::pair{"atlas-11g", qwen38_27b_atlas_11g_pin_spec()}}) {
+    TempDir elastic(profile);
+    layout(elastic.path, spec);
+    write_str(elastic.path / "hf_quant_config.json",
+              nlohmann::json{{"atlas_elastic", {{"profile", profile}}}}.dump());
+    const auto pin = qwen38_default_pin_spec_for_dir(elastic.path);
+    CHECK(pin && pin->shards.size() == spec.shards.size());
+    CHECK(pin->shards.front().sha256 == spec.shards.front().sha256);
+  }
+}
+
 void test_real_checkpoints() {
   const std::filesystem::path q27(ingine::test::home_path("dev_genius/models/Qwen3.8-27B-NVFP4-482ca0f"));
   if (std::filesystem::is_directory(q27)) {
@@ -860,6 +904,7 @@ int main() {
   test_config_validation();
   test_synthetic_manifest();
   test_synthetic_atlas_elastic_manifest();
+  test_default_pin_selection();
   test_real_checkpoints();
   test_bounded_streaming_and_same_size_mutation();
   std::printf("qwen38_manifest: PASS\n");
